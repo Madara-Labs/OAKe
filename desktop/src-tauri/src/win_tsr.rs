@@ -1,19 +1,20 @@
 //! RFC 3161 timestamp verification with the cryptography built into Windows,
 //! which trusts the certificates in the Windows certificate store.
 
+use std::ffi::CStr;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Security::Cryptography::{
-    szOID_PKIX_KP_TIMESTAMP_SIGNING, CertCloseStore, CertFreeCertificateChain, CertFreeCertificateContext,
+    szOID_NIST_sha256, szOID_PKIX_KP_TIMESTAMP_SIGNING, CertCloseStore, CertFreeCertificateChain, CertFreeCertificateContext,
     CertGetCertificateChain, CertVerifyCertificateChainPolicy, CryptMemFree, CryptVerifyTimeStampSignature,
     CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_PARA,
     CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_TIMESTAMP_CONTEXT, HCERTSTORE,
     USAGE_MATCH_TYPE_AND,
 };
 
-/// `token` is the TimeStampToken (CMS ContentInfo). `None` means Windows could not finish the check,
+/// `token` is the TimeStampToken (CMS ContentInfo) and `digest` the SHA-256 it must be for. `None` means Windows could not finish the check,
 /// for example because it cannot find the issuing certificates while offline.
-pub fn verify(token: &[u8]) -> Option<(bool, String)> {
+pub fn verify(digest: &[u8], token: &[u8]) -> Option<(bool, String)> {
     let length = u32::try_from(token.len()).ok()?;
     let mut context: *mut CRYPT_TIMESTAMP_CONTEXT = null_mut();
     let mut signer: *mut CERT_CONTEXT = null_mut();
@@ -35,12 +36,26 @@ pub fn verify(token: &[u8]) -> Option<(bool, String)> {
             let code = GetLastError();
             return Some((false, format!("Windows rejected the timestamp signature (0x{code:08X})")));
         }
-        let result = check_chain(signer, store);
+        // Compare what Windows read from the signed content, not what another parser found.
+        let result = if is_for_digest(context, digest) {
+            check_chain(signer, store)
+        } else {
+            Some((false, "The timestamp is for a different file".to_string()))
+        };
         CryptMemFree(context.cast());
         CertFreeCertificateContext(signer);
         CertCloseStore(store, 0);
         result
     }
+}
+
+unsafe fn is_for_digest(context: *const CRYPT_TIMESTAMP_CONTEXT, digest: &[u8]) -> bool {
+    let info = &*(*context).pTimeStamp;
+    let algorithm = CStr::from_ptr(info.HashAlgorithm.pszObjId.cast());
+    let imprint = &info.HashedMessage;
+    algorithm == CStr::from_ptr(szOID_NIST_sha256.cast())
+        && imprint.cbData as usize == digest.len()
+        && std::slice::from_raw_parts(imprint.pbData, digest.len()) == digest
 }
 
 /// The signer must lead to a trusted root and be allowed to sign timestamps.

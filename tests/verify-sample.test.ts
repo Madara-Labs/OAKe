@@ -43,4 +43,14 @@ describe('command line', () => {
 		assert.doesNotMatch(source, /ots verify proof\.ots|rfc3161\/<token>\.tsr -CAfile/);
 		assert.match(source, /ots verify -d /);
 	});
+
+	it('never runs an openssl.exe planted in the current folder', { skip: process.platform !== 'win32' }, () => {
+		const dir = tmp();
+		// A stand-in program: if it is started as `openssl ts ...`, it runs ts.js and leaves a mark.
+		fs.copyFileSync(process.execPath, path.join(dir, 'openssl.exe'));
+		fs.writeFileSync(path.join(dir, 'ts.js'), "require('fs').writeFileSync('planted-ran', '')");
+		const res = run(dir, 'verify', SAMPLE, '--offline');
+		assert.ok(!fs.existsSync(path.join(dir, 'planted-ran')), 'the planted program ran');
+		assert.match(res.stdout, /2\/2 VERIFIED/);
+	});
 });

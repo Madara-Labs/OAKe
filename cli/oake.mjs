@@ -1557,8 +1557,25 @@ function getLatestChainHead(rows) {
 	return { sequence: last.sequence, entry_hash: last.entry_hash };
 }
 
+/**
+ * Full paths from PATH only. Windows would otherwise also run a program from the current folder,
+ * which may hold files someone else sent.
+ */
+function windowsOpenSslPaths() {
+	const here = path.resolve(process.cwd()).toLowerCase();
+	return (process.env.PATH ?? '')
+		.split(path.delimiter)
+		.map((dir) => dir.replace(/^"|"$/g, ''))
+		.filter((dir) => /^([a-z]:[\\/]|\\\\)/i.test(dir) && path.resolve(dir).toLowerCase() !== here)
+		.map((dir) => path.join(dir, 'openssl.exe'))
+		.filter((file) => fs.existsSync(file));
+}
+
 function findOpenSslBinary() {
-	const candidates = ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', 'openssl'];
+	const candidates =
+		process.platform === 'win32'
+			? windowsOpenSslPaths()
+			: ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', 'openssl'];
 	for (const bin of candidates) {
 		try {
 			execFileSync(bin, ['ts', '-help'], { stdio: ['ignore', 'pipe', 'pipe'] });

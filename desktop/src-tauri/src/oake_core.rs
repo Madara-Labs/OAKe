@@ -2969,11 +2969,12 @@ pub fn anchor_files(
 // Offline/Local Proof Bundle Verification
 // ============================================================================
 
-/// Checks a timestamp token's signature and certificate chain. The caller checks that the token
-/// is for the right digest. `None` means this computer could not check it.
+/// Checks that a timestamp token is for this digest, and its signature and certificate chain.
+/// `None` means this computer could not check it.
 #[cfg(windows)]
-fn verify_tsr_signature(_digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, String)> {
-    crate::win_tsr::verify(timestamp_token_der(tsr_bytes)?)
+fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, String)> {
+    let digest = hex::decode(digest_hex).ok()?;
+    crate::win_tsr::verify(&digest, timestamp_token_der(tsr_bytes)?)
 }
 
 /// The signed token inside a TimeStampResp.
@@ -2985,8 +2986,8 @@ fn timestamp_token_der(response: &[u8]) -> Option<&[u8]> {
     root.value.get(status.next_offset..token.next_offset)
 }
 
-/// Checks a timestamp token's signature and certificate chain. The caller checks that the token
-/// is for the right digest. `None` means this computer could not check it.
+/// Checks that a timestamp token is for this digest, and its signature and certificate chain.
+/// `None` means this computer could not check it.
 #[cfg(not(windows))]
 fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, String)> {
     let ca_candidates = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"];
@@ -3648,6 +3649,15 @@ mod timestamp_signature_tests {
         let res = verify_bundle(SAMPLE.to_string(), None).unwrap();
         assert_eq!(res.verdict, "verified", "{:?}", res.tsa_tokens);
         assert!(res.tsa_tokens.iter().all(|t| t.openssl_verified == Some(true)), "{:?}", res.tsa_tokens);
+    }
+
+    #[test]
+    fn a_token_for_another_digest_is_rejected() {
+        let other = "00".repeat(32);
+        for token in sample_tokens() {
+            let res = verify_tsr_signature(&other, &token);
+            assert_eq!(res.as_ref().map(|r| r.0), Some(false), "{res:?}");
+        }
     }
 
     #[test]
