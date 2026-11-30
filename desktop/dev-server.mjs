@@ -1073,7 +1073,7 @@ This bundle (\`application/oake-bundle+zip\`) is 100% self-contained.
 | \`ots.btc_merkle_root\` | \`${btcRoot}\` |
 
 \`\`\`bash
-${(entry.rfc3161_tokens || []).map((t) => `openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem\n`).join('')}ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
+${(entry.rfc3161_tokens || []).filter((t) => /^blob:\/\/tsr\/[A-Za-z0-9_-]+\.tsr$/.test(t.token_ref)).map((t) => `openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem\n`).join('')}ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
 \`\`\`
 `;
 }

@@ -1,11 +1,12 @@
 //! RFC 3161 timestamp verification with the cryptography built into Windows,
 //! which trusts the certificates in the Windows certificate store.
 
+use crate::oake_core::is_timestamping_only;
 use std::ffi::CStr;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Security::Cryptography::{
-    szOID_NIST_sha256, szOID_PKIX_KP_TIMESTAMP_SIGNING, CertCloseStore, CertFreeCertificateChain, CertFreeCertificateContext,
+    szOID_ENHANCED_KEY_USAGE, szOID_NIST_sha256, szOID_PKIX_KP_TIMESTAMP_SIGNING, CertCloseStore, CertFindExtension, CertFreeCertificateChain, CertFreeCertificateContext,
     CertGetCertificateChain, CertVerifyCertificateChainPolicy, CryptMemFree, CryptVerifyTimeStampSignature,
     CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_PARA,
     CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_TIMESTAMP_CONTEXT, HCERTSTORE,
@@ -37,10 +38,12 @@ pub fn verify(digest: &[u8], token: &[u8]) -> Option<(bool, String)> {
             return Some((false, format!("Windows rejected the timestamp signature (0x{code:08X})")));
         }
         // Compare what Windows read from the signed content, not what another parser found.
-        let result = if is_for_digest(context, digest) {
-            check_chain(signer, store)
-        } else {
+        let result = if !is_for_digest(context, digest) {
             Some((false, "The timestamp is for a different file".to_string()))
+        } else if !is_timestamp_signer(signer) {
+            Some((false, "The signing certificate is not a timestamp certificate".to_string()))
+        } else {
+            check_chain(signer, store)
         };
         CryptMemFree(context.cast());
         CertFreeCertificateContext(signer);
@@ -56,6 +59,17 @@ unsafe fn is_for_digest(context: *const CRYPT_TIMESTAMP_CONTEXT, digest: &[u8]) 
     algorithm == CStr::from_ptr(szOID_NIST_sha256.cast())
         && imprint.cbData as usize == digest.len()
         && std::slice::from_raw_parts(imprint.pbData, digest.len()) == digest
+}
+
+/// Windows would also accept a certificate with no stated usage, so require it explicitly.
+unsafe fn is_timestamp_signer(signer: *const CERT_CONTEXT) -> bool {
+    let info = &*(*signer).pCertInfo;
+    let found = CertFindExtension(szOID_ENHANCED_KEY_USAGE, info.cExtension, info.rgExtension);
+    if found.is_null() {
+        return false;
+    }
+    let value = std::slice::from_raw_parts((*found).Value.pbData, (*found).Value.cbData as usize);
+    is_timestamping_only((*found).fCritical != 0, value)
 }
 
 /// The signer must lead to a trusted root and be allowed to sign timestamps.

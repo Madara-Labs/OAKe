@@ -1441,9 +1441,11 @@ async function pollCalendarCommitmentUpgrade(oakeHome, calendarBaseUrl, commitme
 
 function opensslStep(entry) {
 	const digest = entry.artifact_hash.replace(/^sha256:/, '');
-	const commands = (entry.rfc3161_tokens || []).map(
-		(t) => `openssl ts -verify -digest ${digest} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem`
-	);
+	// Entry files can come from other people: only plain names go into a command.
+	const commands = (/^[0-9a-f]{64}$/i.test(digest) ? entry.rfc3161_tokens || [] : []).flatMap((t) => {
+		const name = /^blob:\/\/tsr\/([A-Za-z0-9_-]+\.tsr)$/.exec(t.token_ref)?.[1];
+		return name ? [`openssl ts -verify -digest ${digest} -in rfc3161/${name} -CAfile /etc/ssl/cert.pem`] : [];
+	});
 	if (commands.length === 0) return 'This proof has no timestamp token to check.';
 	return `Needs OpenSSL.
 

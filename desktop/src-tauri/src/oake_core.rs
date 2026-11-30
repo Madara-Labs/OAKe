@@ -1096,6 +1096,22 @@ fn proof_summary(entry: Option<&LedgerEntry>) -> (Vec<String>, String, Option<u6
     (tsas, entry.ots.calendar.clone(), entry.ots.btc_block)
 }
 
+/// The bundle path of a token, or `None` unless its name is safe to paste into a shell.
+/// Entry files can come from other people.
+fn token_file(token_ref: &str) -> Option<String> {
+    let name = token_ref.strip_prefix("blob://tsr/")?;
+    let stem = name.strip_suffix(".tsr")?;
+    let plain = !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    plain.then(|| format!("rfc3161/{name}"))
+}
+
+/// An extended key usage extension that is critical and lists timestamping only (RFC 3161, 2.3).
+#[cfg(any(windows, test))]
+pub(crate) fn is_timestamping_only(critical: bool, value: &[u8]) -> bool {
+    const ONLY: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08];
+    critical && value == ONLY
+}
+
 fn generate_verify_markdown(entry: &LedgerEntry) -> String {
     let btc_block_display = entry
         .ots
@@ -1134,13 +1150,8 @@ fn generate_verify_markdown(entry: &LedgerEntry) -> String {
     let openssl_commands = entry
         .rfc3161_tokens
         .iter()
-        .map(|t| {
-            format!(
-                "openssl ts -verify -digest {} -in {} -CAfile /etc/ssl/cert.pem",
-                digest_hex,
-                t.token_ref.replace("blob://tsr/", "rfc3161/")
-            )
-        })
+        .filter_map(|t| token_file(&t.token_ref))
+        .map(|file| format!("openssl ts -verify -digest {digest_hex} -in {file} -CAfile /etc/ssl/cert.pem"))
         .collect::<Vec<_>>()
         .join("\n");
     let openssl_step = if openssl_commands.is_empty() {
@@ -3081,8 +3092,15 @@ fn assess_bundle(
         Some(_) => "File: matches.".to_string(),
         None => "File: not checked.".to_string(),
     });
-    notes.push(if checked > 0 {
+    let all_checked = checked > 0 && checked == tokens.len();
+    notes.push(if all_checked {
         format!("Timestamp: {} token(s) verified.", checked)
+    } else if checked > 0 {
+        format!(
+            "Timestamp: {} of {} token(s) verified; the rest could not be checked on this computer.",
+            checked,
+            tokens.len()
+        )
     } else if tokens.is_empty() {
         "Timestamp: no token in this proof.".to_string()
     } else {
@@ -3096,7 +3114,7 @@ fn assess_bundle(
         None => "Bitcoin: no confirmed block.".to_string(),
     });
 
-    let verdict = if signature_signed && checked > 0 {
+    let verdict = if signature_signed && all_checked {
         "verified"
     } else {
         "incomplete"
@@ -3507,6 +3525,7 @@ mod verdict_tests {
         assert_eq!(verdict(true, true, None, true, &[token(Some(true))]), "verified");
         assert_eq!(verdict(true, true, None, true, &[]), "incomplete");
         assert_eq!(verdict(true, true, None, true, &[token(None)]), "incomplete");
+        assert_eq!(verdict(true, true, None, true, &[token(Some(true)), token(None)]), "incomplete");
         assert_eq!(verdict(false, false, None, true, &[token(Some(true))]), "incomplete");
     }
 
@@ -3718,4 +3737,30 @@ mod empty_file_and_guide_tests {
     }
 
     const SAMPLE_BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/sample.oake.zip");
+}
+
+#[cfg(test)]
+mod untrusted_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_signer_must_be_for_timestamping_and_nothing_else() {
+        let only = [0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08];
+        let and_email = [
+            0x30, 0x14, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08, 0x06, 0x08, 0x2b, 0x06, 0x01,
+            0x05, 0x05, 0x07, 0x03, 0x04,
+        ];
+        assert!(is_timestamping_only(true, &only));
+        assert!(!is_timestamping_only(false, &only));
+        assert!(!is_timestamping_only(true, &and_email));
+        assert!(!is_timestamping_only(true, &[]));
+    }
+
+    #[test]
+    fn a_token_name_that_is_not_plain_never_reaches_a_command() {
+        assert_eq!(token_file("blob://tsr/01A-digicert-us.tsr").as_deref(), Some("rfc3161/01A-digicert-us.tsr"));
+        for bad in ["blob://tsr/x.tsr; rm -rf ~ #.tsr", "blob://tsr/$(id).tsr", "blob://tsr/a/../b.tsr", "x.tsr", "blob://tsr/.tsr"] {
+            assert_eq!(token_file(bad), None, "{bad}");
+        }
+    }
 }
