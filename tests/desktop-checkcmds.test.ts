@@ -72,7 +72,9 @@ describe('"Check it yourself" commands', () => {
 			C.unzipCommand(path.resolve('tests/fixtures/sample.oake.zip'), id, 'Win32'),
 			...C.timestampCommands(digest, id, ['certum-eu', 'digicert-us'], 'Win32')
 		].join('\n');
-		const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+		// CI starts this from PowerShell 7, whose module path would make Windows PowerShell load the wrong modules.
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
+		const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env, encoding: 'utf8' });
 		assert.equal(out.match(/Verification: OK/g)?.length, 2, out);
 	});
 });
