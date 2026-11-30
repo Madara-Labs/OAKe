@@ -42,8 +42,11 @@ describe('"Check it yourself" commands', () => {
 
 	it('gives Windows an OpenSSL command that uses certificates present on Windows', () => {
 		const [cmd] = C.timestampCommands('ab'.repeat(32), ID, ['digicert-us'], 'Win32');
-		assert.ok(cmd.startsWith("$env:OPENSSL_CONF='NUL'; openssl ts -verify "), cmd);
-		assert.ok(cmd.endsWith('-CAfile "$env:ProgramFiles\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt"'), cmd);
+		assert.ok(cmd.startsWith("$env:OPENSSL_CONF='NUL'; "), cmd);
+		assert.ok(cmd.includes('; openssl ts -verify '), cmd);
+		// Where Git keeps its certificate file differs between versions, so the command searches for it.
+		assert.ok(cmd.includes('Get-ChildItem "$env:ProgramFiles\\Git" -Recurse -Filter ca-bundle.crt'), cmd);
+		assert.ok(cmd.endsWith('-CAfile $ca'), cmd);
 		assert.doesNotMatch(cmd, /\/etc\/ssl\/cert\.pem/);
 	});
 

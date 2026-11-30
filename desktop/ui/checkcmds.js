@@ -27,8 +27,11 @@
 		let roots = /linux/i.test(platform || '') ? '/etc/ssl/certs/ca-certificates.crt' : '/etc/ssl/cert.pem';
 		let setup = '';
 		if (isWindows(platform)) {
-			roots = '"$env:ProgramFiles\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt"';
-			setup = "$env:OPENSSL_CONF='NUL'; "; // some installs point to a settings file that is missing
+			roots = '$ca';
+			// Some OpenSSL installs point to a settings file that is missing. Git's folder layout varies by version.
+			setup =
+				"$env:OPENSSL_CONF='NUL'; " +
+				'$ca = (Get-ChildItem "$env:ProgramFiles\\Git" -Recurse -Filter ca-bundle.crt | Select-Object -First 1).FullName; ';
 		}
 		return (tsaIds || [])
 			.filter((id) => PLAIN.test(id))

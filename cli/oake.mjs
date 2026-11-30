@@ -1453,7 +1453,7 @@ function opensslStep(entry) {
 ${commands.join('\n')}
 \`\`\`
 
-On many Linux systems the certificate file is \`/etc/ssl/certs/ca-certificates.crt\`. On Windows, use PowerShell and the file that comes with Git for Windows: \`-CAfile "$env:ProgramFiles\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt"\`.`;
+On many Linux systems the certificate file is \`/etc/ssl/certs/ca-certificates.crt\`. On Windows, use PowerShell and give \`-CAfile\` the path of the \`ca-bundle.crt\` file inside the Git for Windows folder.`;
 }
 
 function generateVerifyMarkdown(entry) {
