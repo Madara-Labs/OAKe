@@ -53,7 +53,8 @@ pub fn verify(digest: &[u8], token: &[u8]) -> Option<(bool, String)> {
 }
 
 unsafe fn is_for_digest(context: *const CRYPT_TIMESTAMP_CONTEXT, digest: &[u8]) -> bool {
-    let info = &*(*context).pTimeStamp;
+    // Windows packs this structure into one buffer without aligning it.
+    let info = std::ptr::read_unaligned((*context).pTimeStamp);
     let algorithm = CStr::from_ptr(info.HashAlgorithm.pszObjId.cast());
     let imprint = &info.HashedMessage;
     algorithm == CStr::from_ptr(szOID_NIST_sha256.cast())
