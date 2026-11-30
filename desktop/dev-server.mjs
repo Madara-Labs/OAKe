@@ -1073,8 +1073,7 @@ This bundle (\`application/oake-bundle+zip\`) is 100% self-contained.
 | \`ots.btc_merkle_root\` | \`${btcRoot}\` |
 
 \`\`\`bash
-openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in rfc3161/<token>.tsr -CAfile /etc/ssl/cert.pem
-ots verify proof.ots
+${(entry.rfc3161_tokens || []).map((t) => `openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem\n`).join('')}ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
 \`\`\`
 `;
 }
@@ -1461,13 +1460,6 @@ async function handleVerifyBundle(args) {
 
 	const digestHex64 = (entry.artifact_hash || '').replace(/^sha256:/i, '');
 	const tsrNames = Array.from(zipEntries.keys()).filter((k) => k.startsWith('rfc3161/') && k.endsWith('.tsr')).sort();
-	const opensslCommands = tsrNames.map(
-		(name) => `openssl ts -verify -digest ${digestHex64} -in ${name} -CAfile /etc/ssl/cert.pem`
-	);
-	if (opensslCommands.length === 0) {
-		opensslCommands.push(`openssl ts -verify -digest ${digestHex64} -in rfc3161/<token>.tsr -CAfile /etc/ssl/cert.pem`);
-	}
-
 	const otsBytes = zipEntries.get('proof.ots');
 	let otsStatus = entry.ots?.status || 'unknown';
 	if (otsBytes && otsBytes.length > OTS_MAGIC.length + 34) {
@@ -1505,10 +1497,6 @@ async function handleVerifyBundle(args) {
 			serial_number: t.serial_number,
 			token_ref: t.token_ref
 		})),
-		commands: {
-			openssl: opensslCommands,
-			ots: 'ots verify proof.ots'
-		},
 		details: cliOutput || (valid ? 'Cryptographic bundle verification passed.' : 'Bundle verification failed.')
 	};
 }

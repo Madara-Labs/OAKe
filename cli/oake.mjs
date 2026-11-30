@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import tls from 'node:tls';
 
 const OAKE_PROTOCOL_VERSION = 'OAKe-v0.1';
 const GENESIS_PREV_HASH =
@@ -1438,6 +1439,21 @@ async function pollCalendarCommitmentUpgrade(oakeHome, calendarBaseUrl, commitme
 // Local .oake/ Index & Proof Bundle Helpers
 // ============================================================================
 
+function opensslStep(entry) {
+	const digest = entry.artifact_hash.replace(/^sha256:/, '');
+	const commands = (entry.rfc3161_tokens || []).map(
+		(t) => `openssl ts -verify -digest ${digest} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem`
+	);
+	if (commands.length === 0) return 'This proof has no timestamp token to check.';
+	return `Needs OpenSSL.
+
+\`\`\`bash
+${commands.join('\n')}
+\`\`\`
+
+On many Linux systems the certificate file is \`/etc/ssl/certs/ca-certificates.crt\`. On Windows, use PowerShell and the file that comes with Git for Windows: \`-CAfile "$env:ProgramFiles\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt"\`.`;
+}
+
 function generateVerifyMarkdown(entry) {
 	const btcBlockDisplay = entry.ots?.btc_block !== null && entry.ots?.btc_block !== undefined
 		? String(entry.ots.btc_block)
@@ -1483,14 +1499,14 @@ ${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}
 
 ${tsaList}
 
-\`\`\`bash
-openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in rfc3161/<token>.tsr -CAfile /etc/ssl/cert.pem
-\`\`\`
+${opensslStep(entry)}
 
 ## Step 3: Verify \`proof.ots\` Against Bitcoin
 
+Needs the OpenTimestamps client (\`pip install opentimestamps-client\`) and a local Bitcoin node.
+
 \`\`\`bash
-ots verify proof.ots
+ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
 \`\`\`
 `;
 }
@@ -1554,15 +1570,27 @@ function findOpenSslBinary() {
 	return null;
 }
 
+const SYSTEM_CA_FILES = [
+	'/etc/ssl/cert.pem',
+	'/etc/ssl/certs/ca-certificates.crt',
+	'/etc/pki/tls/certs/ca-bundle.crt'
+];
+
 function verifyCmsTsrWithOpenSsl(opensslBin, caFile, digestHex64, tsrBuffer) {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-tsr-'));
 	const tmpTsr = path.join(tmpDir, 'token.tsr');
 	try {
 		fs.writeFileSync(tmpTsr, tsrBuffer);
+		if (!caFile) {
+			// No system certificate file (Windows): use the roots that come with Node.js.
+			caFile = path.join(tmpDir, 'roots.pem');
+			fs.writeFileSync(caFile, tls.rootCertificates.join('\n'));
+		}
+		const env = process.platform === 'win32' ? { ...process.env, OPENSSL_CONF: 'NUL' } : process.env;
 		const out = execFileSync(
 			opensslBin,
 			['ts', '-verify', '-digest', digestHex64, '-in', tmpTsr, '-CAfile', caFile],
-			{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+			{ env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
 		);
 		return { ok: out.includes('Verification: OK'), output: out.trim() };
 	} catch (err) {
@@ -1720,6 +1748,9 @@ async function cmdCapture(positionals, flags, oakeHome) {
 	const payloads = files.map((absPath) => {
 		const canon = inferDefaultCanon(absPath, explicitCanon);
 		const { artifactHash, byteSize } = canonicalizeAndHash(absPath, canon);
+		if (byteSize === 0) {
+			console.error(`Warning: ${oneLine(path.basename(absPath))} is empty. Its proof shows nothing about your work.`);
+		}
 		const clientTs = new Date().toISOString();
 		const signature = signDigest(keyData, artifactHash, canon, clientTs);
 		const absReal = fs.realpathSync(absPath);
@@ -2323,8 +2354,8 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		let cmsVerifyAttempted = false;
 		const cmsFailures = [];
 		if (cmsTsrFiles.length > 0) {
-			const caFile = '/etc/ssl/cert.pem';
-			const opensslBin = fs.existsSync(caFile) ? findOpenSslBinary() : null;
+			const caFile = SYSTEM_CA_FILES.find((file) => fs.existsSync(file)) ?? null;
+			const opensslBin = findOpenSslBinary();
 			if (opensslBin) {
 				cmsVerifyAttempted = true;
 				const digestHex64 = entry.artifact_hash.replace(/^sha256:/i, '').toLowerCase();

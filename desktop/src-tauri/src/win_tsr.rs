@@ -1,0 +1,75 @@
+//! RFC 3161 timestamp verification with the cryptography built into Windows,
+//! which trusts the certificates in the Windows certificate store.
+
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Security::Cryptography::{
+    szOID_PKIX_KP_TIMESTAMP_SIGNING, CertCloseStore, CertFreeCertificateChain, CertFreeCertificateContext,
+    CertGetCertificateChain, CertVerifyCertificateChainPolicy, CryptMemFree, CryptVerifyTimeStampSignature,
+    CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_PARA,
+    CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_TIMESTAMP_CONTEXT, HCERTSTORE,
+    USAGE_MATCH_TYPE_AND,
+};
+
+/// `token` is the TimeStampToken (CMS ContentInfo). `None` means Windows could not finish the check,
+/// for example because it cannot find the issuing certificates while offline.
+pub fn verify(token: &[u8]) -> Option<(bool, String)> {
+    let length = u32::try_from(token.len()).ok()?;
+    let mut context: *mut CRYPT_TIMESTAMP_CONTEXT = null_mut();
+    let mut signer: *mut CERT_CONTEXT = null_mut();
+    let mut store: HCERTSTORE = null_mut();
+
+    // SAFETY: `token` outlives the call, and every returned handle is released below.
+    unsafe {
+        let signed = CryptVerifyTimeStampSignature(
+            token.as_ptr(),
+            length,
+            null(),
+            0,
+            null_mut(),
+            &mut context,
+            &mut signer,
+            &mut store,
+        );
+        if signed == 0 {
+            let code = GetLastError();
+            return Some((false, format!("Windows rejected the timestamp signature (0x{code:08X})")));
+        }
+        let result = check_chain(signer, store);
+        CryptMemFree(context.cast());
+        CertFreeCertificateContext(signer);
+        CertCloseStore(store, 0);
+        result
+    }
+}
+
+/// The signer must lead to a trusted root and be allowed to sign timestamps.
+unsafe fn check_chain(signer: *const CERT_CONTEXT, store: HCERTSTORE) -> Option<(bool, String)> {
+    let mut usage = szOID_PKIX_KP_TIMESTAMP_SIGNING.cast_mut();
+    let mut para: CERT_CHAIN_PARA = std::mem::zeroed();
+    para.cbSize = std::mem::size_of::<CERT_CHAIN_PARA>() as u32;
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    para.RequestedUsage.Usage.cUsageIdentifier = 1;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = &mut usage;
+
+    let mut chain: *mut CERT_CHAIN_CONTEXT = null_mut();
+    if CertGetCertificateChain(null_mut(), signer, null(), store, &para, 0, null(), &mut chain) == 0 {
+        return None;
+    }
+    let partial = (*chain).TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN != 0;
+
+    let mut policy: CERT_CHAIN_POLICY_PARA = std::mem::zeroed();
+    policy.cbSize = std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32;
+    let mut status: CERT_CHAIN_POLICY_STATUS = std::mem::zeroed();
+    status.cbSize = std::mem::size_of::<CERT_CHAIN_POLICY_STATUS>() as u32;
+    let checked = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, chain, &policy, &mut status);
+    CertFreeCertificateChain(chain);
+
+    if checked == 0 || partial {
+        None
+    } else if status.dwError == 0 {
+        Some((true, "Verification: OK".to_string()))
+    } else {
+        Some((false, format!("Windows does not trust the timestamp certificate (0x{:08X})", status.dwError)))
+    }
+}
