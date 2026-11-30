@@ -207,7 +207,7 @@ describe('OAKe CLI (cli/oake.mjs)', () => {
 			}),
 			'utf8'
 		);
-		const nbHashA = runCli(['hash', nbA]).trim();
+		const nbHashA = runCli(['hash', nbA, '--canon', 'ipynb-cells/v1']).trim();
 		const nbHashB = runCli(['hash', nbB, '--canon', 'ipynb-cells/v1']).trim();
 		assert.match(nbHashA, /^sha256:[0-9a-f]{64}$/);
 		assert.equal(nbHashA, nbHashB);

@@ -56,14 +56,14 @@ describe('command line', () => {
 
 	it('puts no command in VERIFY.md for a token name that is not plain', () => {
 		const source = fs.readFileSync('cli/oake.mjs', 'utf8');
-		const body = source.match(/^function opensslStep\(entry\) \{[\s\S]*?^\}/m)?.[0];
+		const body = source.match(/^function opensslStep\(entry, stamped\) \{[\s\S]*?^\}/m)?.[0];
 		assert.ok(body);
 		const step = new Function(`${body}; return opensslStep;`)();
 		const text = step({
 			artifact_hash: `sha256:${'ab'.repeat(32)}`,
 			rfc3161_tokens: [{ token_ref: 'blob://tsr/x.tsr; touch pwned #.tsr' }, { token_ref: 'blob://tsr/01A-digicert-us.tsr' }]
-		});
+		}, `sha256:${'cd'.repeat(32)}`);
 		assert.doesNotMatch(text, /pwned/);
-		assert.match(text, /-in rfc3161\/01A-digicert-us\.tsr /);
+		assert.match(text, /-digest (cd){32} -in rfc3161\/01A-digicert-us\.tsr /);
 	});
 });
