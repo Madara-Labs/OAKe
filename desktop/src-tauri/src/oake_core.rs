@@ -23,6 +23,10 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
+/// Marks proofs whose timestamps cover the signing key and signature, not only the file fingerprint.
+const STAMP_VERSION: &str = "OAKe-stamp/v2";
+/// Roots the timestamp authorities lead to. Same list as the website and the command-line tool.
+const TSA_ROOTS_PEM: &str = include_str!("../tsa-roots.pem");
 const SHA256_OID_BYTES: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 
 const OTS_MAGIC: [u8; 31] = [
@@ -157,6 +161,8 @@ pub struct ProvenanceCommit {
     pub tsa_ids: Vec<String>,
     pub ots_calendar: String,
     pub btc_block: Option<u64>,
+    /// The digest this proof's timestamps cover.
+    pub stamp_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +241,9 @@ pub struct BundleVerifyResult {
     pub received_ts: String,
     pub signature_signed: bool,
     pub signature_valid: bool,
+    /// True when the timestamps cover the signing key and signature.
+    pub key_bound: bool,
+    pub stamp_digest: String,
     pub file_checked: bool,
     pub file_matches: Option<bool>,
     pub ots_header_valid: bool,
@@ -364,6 +373,8 @@ struct LedgerEntry {
     signature: String,
     client_ts: String,
     received_ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
     rfc3161_tokens: Vec<Rfc3161TokenRecord>,
     ots: OtsRecord,
     capture_source: String,
@@ -838,6 +849,31 @@ fn verify_ed25519_signature(
 // Canonicalization & File Classification
 // ============================================================================
 
+fn stamp_payload(hash: &str, canon: &str, client_ts: &str, pubkey: &str, signature: &str) -> String {
+    format!("{STAMP_VERSION}\n{hash}|{canon}|{client_ts}|{pubkey}|{signature}")
+}
+
+/// The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone.
+/// Same rule as `stampedDigest` in `cli/oake.mjs`.
+fn stamped_digest(entry: &LedgerEntry) -> Result<String, String> {
+    match entry.stamp.as_deref() {
+        None => Ok(entry.artifact_hash.clone()),
+        Some(STAMP_VERSION) => Ok(sha256_prefixed(
+            stamp_payload(
+                &entry.artifact_hash,
+                &entry.canonicalization,
+                &entry.client_ts,
+                &entry.user_pubkey,
+                &entry.signature,
+            )
+            .as_bytes(),
+        )),
+        Some(_) => {
+            Err("This proof needs a newer version of OAKe (unknown timestamp version)".to_string())
+        }
+    }
+}
+
 fn validate_canon_method(method: &str) -> Result<(), String> {
     match method {
         "raw-bytes/v1" | "text-normalized/v1" | "ipynb-cells/v1" => Ok(()),
@@ -848,7 +884,7 @@ fn validate_canon_method(method: &str) -> Result<(), String> {
     }
 }
 
-fn infer_default_canon(path: &Path, override_canon: Option<&str>) -> Result<String, String> {
+fn infer_default_canon(override_canon: Option<&str>) -> Result<String, String> {
     if let Some(explicit) = override_canon {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -856,16 +892,7 @@ fn infer_default_canon(path: &Path, override_canon: Option<&str>) -> Result<Stri
             return Ok(trimmed.to_string());
         }
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "ipynb" {
-        Ok("ipynb-cells/v1".to_string())
-    } else {
-        Ok("raw-bytes/v1".to_string())
-    }
+    Ok("raw-bytes/v1".to_string())
 }
 
 fn infer_artifact_kind(path: &Path) -> &'static str {
@@ -1142,10 +1169,17 @@ fn generate_verify_markdown(entry: &LedgerEntry) -> String {
             .join("\n")
     };
 
-    let digest_hex = entry
-        .artifact_hash
-        .strip_prefix("sha256:")
-        .unwrap_or(&entry.artifact_hash);
+    let digest = stamped_digest(entry).unwrap_or_else(|_| entry.artifact_hash.clone());
+    let digest_hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    let explanation = if entry.stamp.is_none() {
+        "The timestamps cover the file fingerprint only. They do not show which key had the file: anyone can sign the same fingerprint with another key.".to_string()
+    } else {
+        format!(
+            "The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.\n\n```text\n{}\n```\n\nResult: `{}`",
+            stamp_payload(&entry.artifact_hash, &entry.canonicalization, &entry.client_ts, &entry.user_pubkey, &entry.signature),
+            digest
+        )
+    };
 
     let openssl_commands = entry
         .rfc3161_tokens
@@ -1160,7 +1194,9 @@ fn generate_verify_markdown(entry: &LedgerEntry) -> String {
         format!(
             "Needs OpenSSL.\n\n```bash\n{}\n```\n\n\
 On many Linux systems the certificate file is `/etc/ssl/certs/ca-certificates.crt`. On Windows, use PowerShell \
-and give `-CAfile` the path of the `ca-bundle.crt` file inside the Git for Windows folder.",
+and give `-CAfile` the path of the `ca-bundle.crt` file inside the Git for Windows folder.\n\n\
+`-CAfile` names the roots you trust. Once a certificate has expired, add `-attime <Unix seconds of gen_time>` \
+to check as of the signing time. This does not check whether a certificate was revoked.",
             openssl_commands
         )
     };
@@ -1186,10 +1222,12 @@ Signed payload:\n\
 ```text\n\
 {}|{}|{}\n\
 ```\n\n\
-## Step 2: Verify `rfc3161/*.tsr` via OpenSSL System Root CAs\n\n\
+## Step 2: Compute the timestamped digest\n\n\
+{}\n\n\
+## Step 3: Verify `rfc3161/*.tsr` with OpenSSL\n\n\
 {}\n\n\
 {}\n\n\
-## Step 3: Verify `proof.ots` Against Bitcoin\n\n\
+## Step 4: Verify `proof.ots` Against Bitcoin\n\n\
 Needs the OpenTimestamps client (`pip install opentimestamps-client`) and a local Bitcoin node.\n\n\
 ```bash\n\
 ots verify -d {} proof.ots\n\
@@ -1207,6 +1245,7 @@ ots verify -d {} proof.ots\n\
         entry.artifact_hash,
         entry.canonicalization,
         entry.client_ts,
+        explanation,
         tsa_list,
         openssl_step,
         digest_hex
@@ -1454,7 +1493,7 @@ fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<String> {
 }
 
 struct ParsedTsrInfo {
-    gen_time: String,
+    gen_time: Option<String>,
     serial_number: String,
     cert_not_after: String,
     policy_oid: Option<String>,
@@ -1490,7 +1529,7 @@ fn parse_rfc3161_timestamp_resp(
 
     let mut rand_serial = [0u8; 12];
     OsRng.fill_bytes(&mut rand_serial);
-    let mut gen_time = now_iso();
+    let mut gen_time = None;
     let mut serial_number = hex::encode_upper(rand_serial);
     let mut policy_oid: Option<String> = None;
     let mut cert_not_after = format_iso_millis(Utc::now() + ChronoDuration::days(365));
@@ -1529,7 +1568,7 @@ fn parse_rfc3161_timestamp_resp(
         }
         let gen_time_tlv = read_der_tlv(tst_info.value, serial_tlv.next_offset)?;
         if let Some(parsed_gen) = parse_asn1_time(gen_time_tlv.tag, gen_time_tlv.value) {
-            gen_time = parsed_gen;
+            gen_time = Some(parsed_gen);
         }
     }
 
@@ -1621,7 +1660,7 @@ fn request_external_rfc3161_token(
     let record = Rfc3161TokenRecord {
         tsa: tsa.tsa.to_string(),
         token_ref: format!("blob://tsr/{}", filename),
-        gen_time: parsed.gen_time,
+        gen_time: parsed.gen_time.unwrap_or_else(now_iso),
         serial_number: parsed.serial_number,
         cert_not_after: parsed.cert_not_after,
         restamped_from: None,
@@ -1636,14 +1675,14 @@ fn request_external_rfc3161_token(
 fn stamp_digest_external_tsas(
     client: &Client,
     entry_id: &str,
-    artifact_hash: &str,
+    stamp_digest: &str,
 ) -> (Vec<(Rfc3161TokenRecord, String, Vec<u8>)>, Vec<String>) {
-    let hex_part = artifact_hash.strip_prefix("sha256:").unwrap_or(artifact_hash);
+    let hex_part = stamp_digest.strip_prefix("sha256:").unwrap_or(stamp_digest);
     let Ok(bytes) = hex::decode(hex_part) else {
-        return (Vec::new(), vec!["Invalid sha256 artifact hash".to_string()]);
+        return (Vec::new(), vec!["Invalid sha256 digest".to_string()]);
     };
     let Ok(digest32): Result<[u8; 32], _> = bytes.try_into() else {
-        return (Vec::new(), vec!["Artifact hash is not 32 bytes".to_string()]);
+        return (Vec::new(), vec!["Digest is not 32 bytes".to_string()]);
     };
 
     let mut results = Vec::new();
@@ -2505,6 +2544,10 @@ fn scan_workspace_ref(path: &str) -> Result<WorkspaceScanResult, String> {
         }
 
         let (tsa_ids, ots_calendar, btc_block) = proof_summary(entry_opt.as_ref());
+        let stamp_digest = entry_opt
+            .as_ref()
+            .and_then(|e| stamped_digest(e).ok())
+            .unwrap_or_else(|| row.artifact_hash.clone());
 
         commits.push(ProvenanceCommit {
             sequence: row.sequence,
@@ -2525,6 +2568,7 @@ fn scan_workspace_ref(path: &str) -> Result<WorkspaceScanResult, String> {
             tsa_ids,
             ots_calendar,
             btc_block,
+            stamp_digest,
         });
     }
 
@@ -2551,7 +2595,7 @@ fn scan_workspace_ref(path: &str) -> Result<WorkspaceScanResult, String> {
         let canon = if let Some(row) = matched_by_hint {
             row.canonicalization.clone()
         } else {
-            infer_default_canon(&abs, None)?
+            infer_default_canon(None)?
         };
 
         let (artifact_hash, byte_size) = canonicalize_and_hash(&abs, &canon)?;
@@ -2635,6 +2679,7 @@ struct PreparedFilePayload {
     canonicalization: String,
     client_ts: String,
     signature: String,
+    stamp_digest: String,
     artifact_kind: String,
     byte_size: u64,
 }
@@ -2677,11 +2722,15 @@ pub fn anchor_files(
         if !seen_rel.insert(rel.clone()) {
             continue;
         }
-        let canon = infer_default_canon(&abs, canon_override.as_deref())?;
+        let canon = infer_default_canon(canon_override.as_deref())?;
         let (artifact_hash, byte_size) = canonicalize_and_hash(&abs, &canon)?;
         let client_ts = now_iso();
         let signature = sign_artifact_payload(&signing_key, &artifact_hash, &canon, &client_ts);
         let artifact_kind = infer_artifact_kind(&abs).to_string();
+        let stamp_digest = sha256_prefixed(
+            stamp_payload(&artifact_hash, &canon, &client_ts, &identity.pubkey, &signature)
+                .as_bytes(),
+        );
 
         prepared.push(PreparedFilePayload {
             relative_path: rel,
@@ -2689,6 +2738,7 @@ pub fn anchor_files(
             canonicalization: canon,
             client_ts,
             signature,
+            stamp_digest,
             artifact_kind,
             byte_size,
         });
@@ -2700,7 +2750,7 @@ pub fn anchor_files(
         .map(|p| p.relative_path.clone())
         .collect();
 
-    let leaf_hashes: Vec<String> = prepared.iter().map(|p| p.artifact_hash.clone()).collect();
+    let leaf_hashes: Vec<String> = prepared.iter().map(|p| p.stamp_digest.clone()).collect();
     let (merkle_root, merkle_paths) = build_merkle_batch(&leaf_hashes)?;
 
     let mut batch_nonce16 = [0u8; 16];
@@ -2786,7 +2836,7 @@ pub fn anchor_files(
 
         let tsr_results = if let Some(ref http) = client {
             let (tokens, tsa_errs) =
-                stamp_digest_external_tsas(http, &entry_id, &item.artifact_hash);
+                stamp_digest_external_tsas(http, &entry_id, &item.stamp_digest);
             if tokens.is_empty() && !tsa_errs.is_empty() {
                 warnings.push(format!(
                     "External RFC 3161 TSAs unreachable for {}: {}",
@@ -2800,7 +2850,7 @@ pub fn anchor_files(
         };
 
         let merkle_path = merkle_paths
-            .get(&item.artifact_hash.to_ascii_lowercase())
+            .get(&item.stamp_digest)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
@@ -2808,7 +2858,7 @@ pub fn anchor_files(
             live_ots_result
         {
             let blob = compose_live_calendar_ots_bytes(
-                &item.artifact_hash,
+                &item.stamp_digest,
                 merkle_path,
                 &batch_nonce16,
                 resp_bytes,
@@ -2830,7 +2880,7 @@ pub fn anchor_files(
                 batch_id
             );
             let blob = compose_provisional_ots_bytes(
-                &item.artifact_hash,
+                &item.stamp_digest,
                 merkle_path,
                 &batch_nonce16,
                 &provisional_uri,
@@ -2896,6 +2946,7 @@ pub fn anchor_files(
             signature: item.signature.clone(),
             client_ts: item.client_ts.clone(),
             received_ts: received_ts.clone(),
+            stamp: Some(STAMP_VERSION.to_string()),
             rfc3161_tokens: rfc3161_records,
             ots: ots_record.clone(),
             capture_source: "manual".to_string(),
@@ -2979,12 +3030,45 @@ pub fn anchor_files(
 // Offline/Local Proof Bundle Verification
 // ============================================================================
 
-/// Checks that a timestamp token is for this digest, and its signature and certificate chain.
+/// Checks that a timestamp token is for this digest, signed by a timestamp certificate that leads to
+/// a trusted root, as of the time written in it. `roots` replaces the shipped roots.
 /// `None` means this computer could not check it.
+fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8], roots: Option<&Path>) -> Option<(bool, String)> {
+    let digest: [u8; 32] = hex::decode(digest_hex).ok()?.try_into().ok()?;
+    let parsed = match parse_rfc3161_timestamp_resp(tsr_bytes, &digest) {
+        Ok(parsed) if parsed.digest_matches => parsed,
+        Ok(_) => return Some((false, "The timestamp is for a different digest".to_string())),
+        Err(e) => return Some((false, e)),
+    };
+    let signed_at = parsed
+        .gen_time
+        .and_then(|time| DateTime::parse_from_rfc3339(&time).ok());
+    let Some(signed_at) = signed_at else {
+        return Some((false, "The timestamp has no readable time".to_string()));
+    };
+    let roots_pem = match roots {
+        Some(path) => fs::read_to_string(path).ok()?,
+        None => TSA_ROOTS_PEM.to_string(),
+    };
+    check_token(digest_hex, &digest, tsr_bytes, signed_at.timestamp(), &roots_pem)
+}
+
+/// Windows has no OpenSSL of its own, so its built-in cryptography is used.
 #[cfg(windows)]
-fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, String)> {
-    let digest = hex::decode(digest_hex).ok()?;
-    crate::win_tsr::verify(&digest, timestamp_token_der(tsr_bytes)?)
+fn check_token(_digest_hex: &str, digest: &[u8], tsr_bytes: &[u8], signed_at: i64, roots_pem: &str) -> Option<(bool, String)> {
+    let roots = pem_certificates(roots_pem)?;
+    crate::win_tsr::verify(digest, timestamp_token_der(tsr_bytes)?, signed_at, &roots)
+}
+
+#[cfg(windows)]
+fn pem_certificates(pem: &str) -> Option<Vec<Vec<u8>>> {
+    pem.split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .map(|block| {
+            let body = block.split("-----END CERTIFICATE-----").next()?;
+            base64_decode(&body.split_whitespace().collect::<String>()).ok()
+        })
+        .collect()
 }
 
 /// The signed token inside a TimeStampResp.
@@ -2996,42 +3080,40 @@ fn timestamp_token_der(response: &[u8]) -> Option<&[u8]> {
     root.value.get(status.next_offset..token.next_offset)
 }
 
-/// Checks that a timestamp token is for this digest, and its signature and certificate chain.
-/// `None` means this computer could not check it.
 #[cfg(not(windows))]
-fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, String)> {
-    let ca_candidates = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"];
-    let ca_file = ca_candidates.iter().find(|p| Path::new(p).exists())?;
+/// LibreSSL, which macOS ships, cannot check certificates as of the signing time and cannot follow
+/// these chains, so it is not used. `OAKE_OPENSSL` names a program to use instead.
+fn find_openssl() -> Option<String> {
+    let candidates = match std::env::var("OAKE_OPENSSL") {
+        Ok(explicit) => vec![explicit],
+        Err(_) => ["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "openssl"]
+            .map(String::from)
+            .to_vec(),
+    };
+    candidates.into_iter().find(|bin| {
+        Command::new(bin)
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"OpenSSL"))
+    })
+}
 
-    let openssl_candidates = ["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "openssl"];
-    let mut found_bin: Option<&str> = None;
-    for bin in openssl_candidates {
-        if let Ok(out) = Command::new(bin).args(["ts", "-help"]).output() {
-            if out.status.success() || !out.stderr.is_empty() {
-                found_bin = Some(bin);
-                break;
-            }
-        }
-    }
-    let bin = found_bin?;
+#[cfg(not(windows))]
+fn check_token(digest_hex: &str, _digest: &[u8], tsr_bytes: &[u8], signed_at: i64, roots_pem: &str) -> Option<(bool, String)> {
+    let bin = find_openssl()?;
+    let at_time = signed_at.to_string();
 
     let tmp_dir = std::env::temp_dir().join(format!("oake-tsr-{}", generate_ulid_at(now_ms())));
-    if fs::create_dir_all(&tmp_dir).is_err() {
-        return None;
-    }
+    fs::create_dir_all(&tmp_dir).ok()?;
     let tmp_tsr = tmp_dir.join("token.tsr");
-    let res = if fs::write(&tmp_tsr, tsr_bytes).is_ok() {
+    let ca_file = tmp_dir.join("roots.pem");
+    let res = if fs::write(&tmp_tsr, tsr_bytes).is_ok() && fs::write(&ca_file, roots_pem).is_ok() {
         Command::new(bin)
-            .args([
-                "ts",
-                "-verify",
-                "-digest",
-                digest_hex,
-                "-in",
-                &tmp_tsr.to_string_lossy(),
-                "-CAfile",
-                ca_file,
-            ])
+            .args(["ts", "-verify", "-digest", digest_hex, "-in"])
+            .arg(&tmp_tsr)
+            .arg("-CAfile")
+            .arg(&ca_file)
+            .args(["-attime", &at_time])
             .output()
             .ok()
             .map(|output| {
@@ -3059,6 +3141,7 @@ fn verify_tsr_signature(digest_hex: &str, tsr_bytes: &[u8]) -> Option<(bool, Str
 fn assess_bundle(
     signature_signed: bool,
     signature_valid: bool,
+    key_bound: bool,
     file_matches: Option<bool>,
     ots_ok: bool,
     token_error: bool,
@@ -3087,6 +3170,14 @@ fn assess_bundle(
     } else {
         "Signature: none.".to_string()
     });
+    notes.push(
+        if key_bound {
+            "Key: covered by the timestamps."
+        } else {
+            "Key: not covered by the timestamps (older proof), so they date the file only."
+        }
+        .to_string(),
+    );
     notes.push(match file_matches {
         Some(_) => "File: matches.".to_string(),
         None => "File: not checked.".to_string(),
@@ -3105,6 +3196,12 @@ fn assess_bundle(
     } else {
         "Timestamp: token signature could not be verified on this computer.".to_string()
     });
+    for token in tokens.iter().filter(|t| t.openssl_verified == Some(true)) {
+        if let Some(ref time) = token.gen_time {
+            let tsa = token.tsa.as_deref().unwrap_or(&token.filename);
+            notes.push(format!("Timestamped: {time} ({tsa})."));
+        }
+    }
     notes.push(match btc_block {
         Some(block) => format!(
             "Bitcoin: block {} is claimed but not checked against Bitcoin (use `ots verify`).",
@@ -3124,6 +3221,15 @@ fn assess_bundle(
 pub fn verify_bundle(
     bundle_path: String,
     original_file_path: Option<String>,
+) -> Result<BundleVerifyResult, String> {
+    verify_bundle_with_roots(bundle_path, original_file_path, None)
+}
+
+/// `roots` replaces the shipped timestamp roots.
+fn verify_bundle_with_roots(
+    bundle_path: String,
+    original_file_path: Option<String>,
+    roots: Option<&Path>,
 ) -> Result<BundleVerifyResult, String> {
     let abs_bundle = expand_user_path(&bundle_path, dirs::home_dir().as_deref());
     if !abs_bundle.is_file() {
@@ -3160,6 +3266,9 @@ pub fn verify_bundle(
     let entry: LedgerEntry = serde_json::from_slice(entry_raw)
         .map_err(|e| format!("Invalid entry.json in bundle: {}", e))?;
 
+    let stamp_digest = stamped_digest(&entry)?;
+    let key_bound = entry.stamp.is_some();
+
     let (signature_signed, signature_valid) = verify_ed25519_signature(
         &entry.user_pubkey,
         &entry.signature,
@@ -3182,7 +3291,7 @@ pub fn verify_bundle(
 
     let (ots_header_valid, ots_digest_matches, ots_steps, ots_btc_block, ots_calendar) =
         if let Some(ots_bytes) = files.get("proof.ots") {
-            let check = inspect_ots_proof(ots_bytes, &entry.artifact_hash);
+            let check = inspect_ots_proof(ots_bytes, &stamp_digest);
             let btc = check.bitcoin.first().map(|b| b.btc_block);
             let cal = check
                 .pending
@@ -3200,10 +3309,9 @@ pub fn verify_bundle(
             (false, false, 0, None, None)
         };
 
-    let digest_hex = entry
-        .artifact_hash
+    let digest_hex = stamp_digest
         .strip_prefix("sha256:")
-        .unwrap_or(&entry.artifact_hash)
+        .unwrap_or(&stamp_digest)
         .to_ascii_lowercase();
     let expected_digest_arr: Option<[u8; 32]> = hex::decode(&digest_hex)
         .ok()
@@ -3225,7 +3333,7 @@ pub fn verify_bundle(
             if let Some(ref exp32) = expected_digest_arr {
                 match parse_rfc3161_timestamp_resp(data, exp32) {
                     Ok(parsed) => {
-                        let openssl_res = verify_tsr_signature(&digest_hex, data);
+                        let openssl_res = verify_tsr_signature(&digest_hex, data, roots);
                         let (openssl_verified, detail) = match openssl_res {
                             Some((ok, msg)) => {
                                 if !ok {
@@ -3240,7 +3348,7 @@ pub fn verify_bundle(
                             tsa: tsa_name,
                             der_valid: true,
                             digest_matches: parsed.digest_matches,
-                            gen_time: Some(parsed.gen_time),
+                            gen_time: parsed.gen_time,
                             serial_number: Some(parsed.serial_number),
                             openssl_verified,
                             detail,
@@ -3282,6 +3390,7 @@ pub fn verify_bundle(
     let (verdict, conclusion) = assess_bundle(
         signature_signed,
         signature_valid,
+        key_bound,
         file_matches,
         ots_header_valid && ots_digest_matches,
         !all_tsrs_ok,
@@ -3301,6 +3410,8 @@ pub fn verify_bundle(
         received_ts: entry.received_ts,
         signature_signed,
         signature_valid,
+        key_bound,
+        stamp_digest,
         file_checked,
         file_matches,
         ots_header_valid,
@@ -3516,7 +3627,7 @@ mod verdict_tests {
     }
 
     fn verdict(signed: bool, sig_ok: bool, file: Option<bool>, ots_ok: bool, tokens: &[TsrCheckSummary]) -> &'static str {
-        assess_bundle(signed, sig_ok, file, ots_ok, false, tokens, None).0
+        assess_bundle(signed, sig_ok, true, file, ots_ok, false, tokens, None).0
     }
 
     #[test]
@@ -3535,12 +3646,12 @@ mod verdict_tests {
         assert_eq!(verdict(true, true, Some(false), true, &good), "failed");
         assert_eq!(verdict(true, true, None, false, &good), "failed");
         assert_eq!(verdict(true, true, None, true, &[token(Some(true)), token(Some(false))]), "failed");
-        assert_eq!(assess_bundle(true, true, None, true, true, &good, None).0, "failed");
+        assert_eq!(assess_bundle(true, true, true, None, true, true, &good, None).0, "failed");
     }
 
     #[test]
     fn bitcoin_attestation_is_reported_as_unchecked() {
-        let (v, text) = assess_bundle(true, true, None, true, false, &[], Some(900_000));
+        let (v, text) = assess_bundle(true, true, true, None, true, false, &[], Some(900_000));
         assert_eq!(v, "incomplete");
         assert!(text.contains("not checked against Bitcoin"), "{text}");
     }
@@ -3673,7 +3784,7 @@ mod timestamp_signature_tests {
     fn a_token_for_another_digest_is_rejected() {
         let other = "00".repeat(32);
         for token in sample_tokens() {
-            let res = verify_tsr_signature(&other, &token);
+            let res = verify_tsr_signature(&other, &token, None);
             assert_eq!(res.as_ref().map(|r| r.0), Some(false), "{res:?}");
         }
     }
@@ -3683,7 +3794,7 @@ mod timestamp_signature_tests {
         for mut token in sample_tokens() {
             let at = token.len() - 20;
             token[at] ^= 1;
-            let res = verify_tsr_signature(DIGEST, &token);
+            let res = verify_tsr_signature(DIGEST, &token, None);
             assert_eq!(res.as_ref().map(|r| r.0), Some(false), "{res:?}");
         }
     }
@@ -3696,7 +3807,7 @@ mod timestamp_signature_tests {
             token[at] ^= 1;
             let mut changed = digest.clone();
             changed[0] ^= 1;
-            let res = verify_tsr_signature(&hex::encode(changed), &token);
+            let res = verify_tsr_signature(&hex::encode(changed), &token, None);
             assert_eq!(res.as_ref().map(|r| r.0), Some(false), "{res:?}");
         }
     }
@@ -3728,8 +3839,10 @@ mod empty_file_and_guide_tests {
         let guide = generate_verify_markdown(&entry);
         let _ = fs::remove_dir_all(&tmp);
 
-        let digest = entry.artifact_hash.trim_start_matches("sha256:");
+        let stamped = stamped_digest(&entry).unwrap();
+        let digest = stamped.trim_start_matches("sha256:");
         assert!(guide.contains(&format!("ots verify -d {digest} proof.ots")), "{guide}");
+        assert!(guide.contains(&format!("openssl ts -verify -digest {digest} -in rfc3161/")), "{guide}");
         assert!(guide.contains("-in rfc3161/01M8ENMY3ZCSSKVNAR6649QPMV-certum-eu.tsr"), "{guide}");
         assert!(guide.contains("-in rfc3161/01M8ENMY3ZCSSKVNAR6649QPMV-digicert-us.tsr"), "{guide}");
         assert!(!guide.contains("<token>"), "{guide}");
@@ -3761,5 +3874,125 @@ mod untrusted_input_tests {
         for bad in ["blob://tsr/x.tsr; rm -rf ~ #.tsr", "blob://tsr/$(id).tsr", "blob://tsr/a/../b.tsr", "x.tsr", "blob://tsr/.tsr"] {
             assert_eq!(token_file(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    // Made by the command-line tool, so these also check that the two agree.
+    fn testdata(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name)
+    }
+
+    fn can_check_tokens() -> bool {
+        #[cfg(windows)]
+        return true;
+        #[cfg(not(windows))]
+        return find_openssl().is_some();
+    }
+
+    fn verify(bundle: &Path, roots: Option<&Path>) -> BundleVerifyResult {
+        verify_bundle_with_roots(bundle.to_string_lossy().into_owned(), None, roots).unwrap()
+    }
+
+    /// Copies a proof, changing its entry.json.
+    fn changed(source: &Path, change: impl Fn(&mut Value)) -> PathBuf {
+        let out = std::env::temp_dir().join(format!("oake-changed-{}.oake.zip", generate_ulid_at(now_ms())));
+        let mut input = ZipArchive::new(fs::File::open(source).unwrap()).unwrap();
+        let mut output = ZipWriter::new(fs::File::create(&out).unwrap());
+        for i in 0..input.len() {
+            let mut file = input.by_index(i).unwrap();
+            let name = file.name().to_string();
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            if name == "entry.json" {
+                let mut entry: Value = serde_json::from_slice(&data).unwrap();
+                change(&mut entry);
+                data = serde_json::to_vec(&entry).unwrap();
+            }
+            output.start_file(name, SimpleFileOptions::default()).unwrap();
+            output.write_all(&data).unwrap();
+        }
+        output.finish().unwrap();
+        out
+    }
+
+    fn resign(entry: &mut Value) {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let pubkey = format!("ed25519:{}", hex::encode(key.verifying_key().to_bytes()));
+        let signature = sign_artifact_payload(
+            &key,
+            entry["artifact_hash"].as_str().unwrap(),
+            entry["canonicalization"].as_str().unwrap(),
+            entry["client_ts"].as_str().unwrap(),
+        );
+        entry["user_pubkey"] = json!(pubkey);
+        entry["signature"] = json!(signature);
+    }
+
+    #[test]
+    fn verifies_a_proof_whose_timestamps_cover_the_key() {
+        if !can_check_tokens() {
+            return;
+        }
+        let res = verify(&testdata("v2.oake.zip"), Some(&testdata("test-root.pem")));
+        assert_eq!(res.verdict, "verified", "{}", res.conclusion);
+        assert!(res.key_bound);
+        assert!(res.conclusion.contains("Timestamped: 20"), "{}", res.conclusion);
+    }
+
+    #[test]
+    fn a_proof_signed_again_with_another_key_fails() {
+        if !can_check_tokens() {
+            return;
+        }
+        let forged = changed(&testdata("v2.oake.zip"), resign);
+        let res = verify(&forged, Some(&testdata("test-root.pem")));
+        let _ = fs::remove_file(&forged);
+        assert!(res.signature_valid);
+        assert_eq!(res.verdict, "failed", "{}", res.conclusion);
+    }
+
+    #[test]
+    fn an_unknown_timestamp_version_is_refused() {
+        let future = changed(&testdata("v2.oake.zip"), |e| e["stamp"] = json!("OAKe-stamp/v9"));
+        let result = verify_bundle(future.to_string_lossy().into_owned(), None);
+        let _ = fs::remove_file(&future);
+        assert!(result.err().unwrap().contains("newer version of OAKe"));
+    }
+
+    #[test]
+    fn older_proofs_verify_against_the_shipped_roots_and_say_the_key_is_not_covered() {
+        if !can_check_tokens() {
+            return;
+        }
+        let res = verify(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/sample.oake.zip"), None);
+        assert_eq!(res.verdict, "verified", "{}", res.conclusion);
+        assert!(!res.key_bound);
+        assert!(res.conclusion.contains("Key: not covered"), "{}", res.conclusion);
+        assert!(res.conclusion.contains("Timestamped: 2026-11-27T14:13:18"), "{}", res.conclusion);
+    }
+
+    #[test]
+    fn saving_stamps_the_key_and_covers_notebook_outputs() {
+        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("oake-stamp-{}", generate_ulid_at(now_ms())));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        std::env::set_var("OAKE_HOME", tmp.join("home"));
+        fs::write(ws.join("run.ipynb"), r#"{"cells":[]}"#).unwrap();
+        let saved = anchor_files(ws.to_string_lossy().into_owned(), vec!["run.ipynb".to_string()], None, None, true).unwrap();
+        assert_eq!(saved.entries[0].canonicalization, "raw-bytes/v1");
+        let bundle = ws.join(&saved.entries[0].bundle_path);
+        let entry = read_entry_from_bundle_file(&bundle).unwrap();
+        let res = verify(&bundle, None);
+        let history = scan_workspace(ws.to_string_lossy().into_owned()).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(entry.stamp.as_deref(), Some(STAMP_VERSION));
+        assert!(res.ots_digest_matches && res.key_bound);
+        assert_ne!(res.stamp_digest, res.artifact_hash);
+        assert_eq!(history.commits[0].stamp_digest, res.stamp_digest);
     }
 }

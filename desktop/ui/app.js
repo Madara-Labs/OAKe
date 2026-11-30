@@ -715,7 +715,7 @@
 			return;
 		}
 
-		const digestHex = (entry.artifact_hash || '').replace(/^sha256:/i, '');
+		const digestHex = (entry.stamp_digest || '').replace(/^sha256:/i, '');
 		const tsaList =
 			Array.isArray(entry.tsa_names) && entry.tsa_names.length > 0
 				? entry.tsa_names
@@ -829,7 +829,7 @@
 			return;
 		}
 
-		const digestHex = (res.artifact_hash || '').replace(/^sha256:/i, '');
+		const digestHex = (res.stamp_digest || '').replace(/^sha256:/i, '');
 		const tokens = res.tokens || res.tsa_tokens || [];
 		const tsaCount = res.tsa_count ?? tokens.length;
 		const btcBlock = res.btc_block ?? res.ots_btc_block ?? null;
@@ -857,6 +857,7 @@
 						<span class="status-badge ${res.signature_valid ? 'badge-new' : res.signature_signed === false ? 'badge-modified' : 'badge-red'}">${res.signature_valid ? 'Valid' : res.signature_signed === false ? 'None' : 'Invalid'}</span>
 					</div>
 					<div class="check-tile-sub font-mono">${escapeHtml(res.user_pubkey || '—')}</div>
+					<div class="check-tile-sub">${res.key_bound ? 'Covered by the timestamps' : 'Not covered by the timestamps: they date the file only'}</div>
 				</div>
 
 				<div class="check-tile">

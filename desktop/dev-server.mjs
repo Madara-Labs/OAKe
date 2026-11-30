@@ -34,6 +34,7 @@ const SKIP_EXTS = new Set(['.log', '.aux', '.pdf']);
 const CANONICALIZATION_METHODS = ['raw-bytes/v1', 'text-normalized/v1', 'ipynb-cells/v1'];
 const GENESIS_PREV_HASH =
 	'sha256:0000000000000000000000000000000000000000000000000000000000000000';
+const STAMP_VERSION = 'OAKe-stamp/v2';
 const SPKI_ED25519_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
@@ -355,11 +356,22 @@ function canonicalizeAndHash(filePath, canonMethod) {
 	throw new Error(`Unsupported canonicalization method: ${canonMethod}`);
 }
 
-function inferDefaultCanon(filePath, explicitCanon) {
+function inferDefaultCanon(explicitCanon) {
 	if (explicitCanon && CANONICALIZATION_METHODS.includes(explicitCanon)) {
 		return explicitCanon;
 	}
-	return path.extname(filePath).toLowerCase() === '.ipynb' ? 'ipynb-cells/v1' : 'raw-bytes/v1';
+	return 'raw-bytes/v1';
+}
+
+/** The digest that gets timestamped. Same rule as `stampedDigest` in `cli/oake.mjs`. */
+function stampedDigest(entry) {
+	if (entry.stamp === undefined) return String(entry.artifact_hash);
+	if (entry.stamp !== STAMP_VERSION) {
+		throw new Error('This proof needs a newer version of OAKe (unknown timestamp version)');
+	}
+	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
+	const payload = `${STAMP_VERSION}\n${artifact_hash}|${canonicalization}|${client_ts}|${user_pubkey}|${signature}`;
+	return `sha256:${sha256Hex(Buffer.from(payload, 'utf8'))}`;
 }
 
 function inferArtifactKind(filePath) {
@@ -515,7 +527,7 @@ function scanWorkspaceInternal(wsPath) {
 					: matchedByHashHint
 				: matchedByPlain || matchedByHashHint || null;
 
-		let canon = inferDefaultCanon(absPath, matchedPathRow?.canonicalization);
+		let canon = inferDefaultCanon(matchedPathRow?.canonicalization);
 		let hashed;
 		try {
 			hashed = canonicalizeAndHash(absPath, canon);
@@ -583,6 +595,7 @@ function scanWorkspaceInternal(wsPath) {
 				client_ts: entry?.client_ts || row.captured_ts || null,
 				published_to: row.published_to || null,
 				bundle_path: absBundle,
+				stamp_digest: entry && (entry.stamp === undefined || entry.stamp === STAMP_VERSION) ? stampedDigest(entry) : row.artifact_hash,
 				relative_bundle_path: relBundle,
 				path_label: resolvedLabel,
 				note: entry?.metadata?.note || notesMap[row.entry_id] || null
@@ -1057,6 +1070,7 @@ async function submitBlindedDigestToCalendars(oakeHome, calendarDigest32) {
 function generateVerifyMarkdown(entry) {
 	const btcBlock = entry.ots?.btc_block ?? 'pending';
 	const btcRoot = entry.ots?.btc_merkle_root ?? 'pending';
+	const digest = stampedDigest(entry).replace(/^sha256:/, '');
 	return `# OAKe Independent Proof Verification Guide
 
 This bundle (\`application/oake-bundle+zip\`) is 100% self-contained.
@@ -1072,8 +1086,15 @@ This bundle (\`application/oake-bundle+zip\`) is 100% self-contained.
 | \`ots.btc_block\` | \`${btcBlock}\` |
 | \`ots.btc_merkle_root\` | \`${btcRoot}\` |
 
+The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.
+
+\`\`\`text
+${entry.stamp}
+${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}
+\`\`\`
+
 \`\`\`bash
-${(entry.rfc3161_tokens || []).filter((t) => /^blob:\/\/tsr\/[A-Za-z0-9_-]+\.tsr$/.test(t.token_ref)).map((t) => `openssl ts -verify -digest ${entry.artifact_hash.replace(/^sha256:/, '')} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem\n`).join('')}ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
+${(entry.rfc3161_tokens || []).filter((t) => /^blob:\/\/tsr\/[A-Za-z0-9_-]+\.tsr$/.test(t.token_ref)).map((t) => `openssl ts -verify -digest ${digest} -in ${t.token_ref.replace('blob://tsr/', 'rfc3161/')} -CAfile /etc/ssl/cert.pem\n`).join('')}ots verify -d ${digest} proof.ots
 \`\`\`
 `;
 }
@@ -1237,7 +1258,7 @@ async function handleAnchorFiles(args) {
 		if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
 			throw new Error(`File not found: ${relPath}`);
 		}
-		const canon = inferDefaultCanon(absPath, canon_override);
+		const canon = inferDefaultCanon(canon_override);
 		const { artifactHash, byteSize } = canonicalizeAndHash(absPath, canon);
 		const clientTs = new Date().toISOString();
 		const sigPayload = `${artifactHash}|${canon}|${clientTs}`;
@@ -1262,7 +1283,9 @@ async function handleAnchorFiles(args) {
 		};
 	});
 
-	const { rootHash, paths: merklePaths } = buildMerkleBatch(payloads.map((p) => p.artifact_hash));
+	for (const payload of payloads) payload.stamp = STAMP_VERSION;
+	const stampDigests = payloads.map(stampedDigest);
+	const { rootHash, paths: merklePaths } = buildMerkleBatch(stampDigests);
 	const batchNonce16 = crypto.randomBytes(16);
 	const batchId = `local-${generateUlid()}`;
 	const calendarDigest32 = crypto
@@ -1287,18 +1310,19 @@ async function handleAnchorFiles(args) {
 	const notesPath = path.join(oakeDir, 'notes.json');
 	const notesMap = readJsonSafe(notesPath, {});
 
-	for (const payload of payloads) {
+	for (const [index, payload] of payloads.entries()) {
+		const stampDigest = stampDigests[index];
 		const now = new Date();
 		const receivedTs = now.toISOString();
 		const entryId = generateUlid(now.getTime());
 
-		const tsrResults = offline ? [] : await stampDigestExternalTsas(entryId, payload.artifact_hash);
-		const merklePath = merklePaths.get(payload.artifact_hash.toLowerCase()) || [];
+		const tsrResults = offline ? [] : await stampDigestExternalTsas(entryId, stampDigest);
+		const merklePath = merklePaths.get(stampDigest) || [];
 
 		let otsBlob;
 		let otsRecord;
 		if (otsLiveResult && otsLiveResult.ok) {
-			otsBlob = composeLiveCalendarOtsBytes(payload.artifact_hash, merklePath, batchNonce16, otsLiveResult.responseBytes);
+			otsBlob = composeLiveCalendarOtsBytes(stampDigest, merklePath, batchNonce16, otsLiveResult.responseBytes);
 			otsRecord = {
 				status: 'pending',
 				proof_ref: `blob://ots/${entryId}.ots`,
@@ -1311,7 +1335,7 @@ async function handleAnchorFiles(args) {
 			};
 		} else {
 			const provisionalUri = `https://alice.btc.calendar.opentimestamps.org/provisional/${batchId}`;
-			otsBlob = composeProvisionalOtsBytes(payload.artifact_hash, merklePath, batchNonce16, provisionalUri);
+			otsBlob = composeProvisionalOtsBytes(stampDigest, merklePath, batchNonce16, provisionalUri);
 			otsRecord = {
 				status: 'provisional',
 				proof_ref: `blob://ots/${entryId}.ots`,
@@ -1349,6 +1373,7 @@ async function handleAnchorFiles(args) {
 			signature: payload.signature,
 			client_ts: payload.client_ts,
 			received_ts: receivedTs,
+			stamp: payload.stamp,
 			rfc3161_tokens: tsrResults.map((t) => t.record),
 			ots: otsRecord,
 			capture_source: payload.capture_source,
@@ -1458,7 +1483,7 @@ async function handleVerifyBundle(args) {
 		cliOutput = [err.stdout, err.stderr].filter(Boolean).join('\n').trim() || err.message;
 	}
 
-	const digestHex64 = (entry.artifact_hash || '').replace(/^sha256:/i, '');
+	const stampDigest = stampedDigest(entry);
 	const tsrNames = Array.from(zipEntries.keys()).filter((k) => k.startsWith('rfc3161/') && k.endsWith('.tsr')).sort();
 	const otsBytes = zipEntries.get('proof.ots');
 	let otsStatus = entry.ots?.status || 'unknown';
@@ -1485,6 +1510,8 @@ async function handleVerifyBundle(args) {
 		client_ts: entry.client_ts,
 		signature_valid: sigCheck.valid,
 		signature_signed: sigCheck.signed,
+		key_bound: entry.stamp === STAMP_VERSION,
+		stamp_digest: stampDigest,
 		file_matches: fileMatches,
 		ots_status: otsStatus,
 		ots_calendar: entry.ots?.calendar || null,

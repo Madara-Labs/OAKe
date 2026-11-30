@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import tls from 'node:tls';
 
 const OAKE_PROTOCOL_VERSION = 'OAKe-v0.1';
+// Marks proofs whose timestamps cover the signing key and signature, not only the file fingerprint.
+const STAMP_VERSION = 'OAKe-stamp/v2';
 const GENESIS_PREV_HASH =
 	'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const CANONICALIZATION_METHODS = ['raw-bytes/v1', 'text-normalized/v1', 'ipynb-cells/v1'];
@@ -32,6 +33,126 @@ const TAG_BITCOIN_ATTESTATION_ALT = Buffer.from('0588960d73d71901', 'hex');
 const OAKE_TRAILER_MARKER = Buffer.from('\x00OAKE_ANCHOR_META\x00', 'utf8');
 const MAX_OTS_OPERAND_LENGTH = 4096;
 const MAX_OTS_TREE_DEPTH = 256;
+
+/**
+ * Roots that the timestamp authorities used here lead to (Certum, DigiCert, Sectigo).
+ * Copied from the Mozilla root list that ships with Node.js.
+ */
+const TSA_ROOTS = [
+	// Certum Trusted Network CA
+	`-----BEGIN CERTIFICATE-----
+MIIDuzCCAqOgAwIBAgIDBETAMA0GCSqGSIb3DQEBBQUAMH4xCzAJBgNVBAYTAlBMMSIwIAYD
+VQQKExlVbml6ZXRvIFRlY2hub2xvZ2llcyBTLkEuMScwJQYDVQQLEx5DZXJ0dW0gQ2VydGlm
+aWNhdGlvbiBBdXRob3JpdHkxIjAgBgNVBAMTGUNlcnR1bSBUcnVzdGVkIE5ldHdvcmsgQ0Ew
+HhcNMDgxMDIyMTIwNzM3WhcNMjkxMjMxMTIwNzM3WjB+MQswCQYDVQQGEwJQTDEiMCAGA1UE
+ChMZVW5pemV0byBUZWNobm9sb2dpZXMgUy5BLjEnMCUGA1UECxMeQ2VydHVtIENlcnRpZmlj
+YXRpb24gQXV0aG9yaXR5MSIwIAYDVQQDExlDZXJ0dW0gVHJ1c3RlZCBOZXR3b3JrIENBMIIB
+IjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4/t9o3K6wvDJFIf1awFO4W5AB7ptJ11/
+91sts1rHUV+rpDKmYYe2bg+G0jACl/jXaVehGDldamR5xgFZrDwxSjh80gTSSyjoIF87B6LM
+TXPb865Px1bVWqeWifrzq2jUI4ZZJ88JJ7ysbnKDHDBy3+Ci6dLhdHUZvSqeexVUBBvXQzmt
+VSjF4hq79MDkrjhJM8x2hZ85RdKknvISjFH4fOQtf/WsX+sWn7Et0brMkUJ3TCXJkDhv2/DM
++44el1k+1WBO5gUo7Ul5E0u6SNsv+XLTOcr+H9g0cvW0QM8xAcPs3hEtF10fuFDRXhmnad4H
+MyjKUJX5p1TLVIZQRan5SQIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBQI
+ds3LB/8k9sXN7buQvOKEN0Z19zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQEFBQADggEB
+AKaorSLOAT2mo/9i0Eidi15ysHhE49wcrwn9I0j6vSrEuVUEtRCjjSfeC4Jj0O7eDDd5QVsi
+srCaQVymcODU0HfLI9MA4GxWL+FpDQ3Zqr8hgVDZBqWo/5U30Kr+4rP1mS1FhIrlQgnXdAIv
+94nYmem8J9RHjboNRhx3zxSkHLmkMcScKHQDNP8zGSal6Q10tz6XxnboJ5ajZt3hrvJBW8qY
+VoNzcOSGGtIxQbovvi0TWnZvTuhOgQ4/WwMioBK+ZlgRSssDxLQqKi2WF+A5VLxI03YnnZot
+BqbJ7DnSq9ufmgsnAjUpsUCV5/nonFWIGUbWtzT1fs45mtk48VH3Tyw=
+-----END CERTIFICATE-----`,
+	// Certum Trusted Network CA 2
+	`-----BEGIN CERTIFICATE-----
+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
+-----END CERTIFICATE-----`,
+	// DigiCert Trusted Root G4
+	`-----BEGIN CERTIFICATE-----
+MIIFkDCCA3igAwIBAgIQBZsbV56OITLiOQe9p3d1XDANBgkqhkiG9w0BAQwFADBiMQswCQYD
+VQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQu
+Y29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQwHhcNMTMwODAxMTIwMDAw
+WhcNMzgwMTE1MTIwMDAwWjBiMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5j
+MRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVk
+IFJvb3QgRzQwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC/5pBzaN675F1KPDAi
+MGkz7MKnJS7JIT3yithZwuEppz1Yq3aaza57G4QNxDAf8xukOBbrVsaXbR2rsnnyyhHS5F/W
+BTxSD1Ifxp4VpX6+n6lXFllVcq9ok3DCsrp1mWpzMpTREEQQLt+C8weE5nQ7bXHiLQwb7iDV
+ySAdYyktzuxeTsiT+CFhmzTrBcZe7FsavOvJz82sNEBfsXpm7nfISKhmV1efVFiODCu3T6cw
+2Vbuyntd463JT17lNecxy9qTXtyOj4DatpGYQJB5w3jHtrHEtWoYOAMQjdjUN6QuBX2I9YI+
+EJFwq1WCQTLX2wRzKm6RAXwhTNS8rhsDdV14Ztk6MUSaM0C/CNdaSaTC5qmgZ92kJ7yhTzm1
+EVgX9yRcRo9k98FpiHaYdj1ZXUJ2h4mXaXpI8OCiEhtmmnTK3kse5w5jrubU75KSOp493ADk
+RSWJtppEGSt+wJS00mFt6zPZxd9LBADMfRyVw4/3IbKyEbe7f/LVjHAsQWCqsWMYRJUadmJ+
+9oCw++hkpjPRiQfhvbfmQ6QYuKZ3AeEPlAwhHbJUKSWJbOUOUlFHdL4mrLZBdd56rF+NP8m8
+00ERElvlEFDrMcXKchYiCd98THU/Y+whX8QgUWtvsauGi0/C1kVfnSD8oR7FwI+isX4KJpn1
+5GkvmB0t9dmpsh3lGwIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB
+hjAdBgNVHQ4EFgQU7NfjgtJxXWRM3y5nP+e6mK4cD08wDQYJKoZIhvcNAQEMBQADggIBALth
+2X2pbL4XxJEbw6GiAI3jZGgPVs93rnD5/ZpKmbnJeFwMDF/k5hQpVgs2SV1EY+CtnJYYZhsj
+DT156W1r1lT40jzBQ0CuHVD1UvyQO7uYmWlrx8GnqGikJ9yd+SeuMIW59mdNOj6PWTkiU0Tr
+yF0Dyu1Qen1iIQqAyHNm0aAFYF/opbSnr6j3bTWcfFqK1qI4mfN4i/RN0iAL3gTujJtHgXIN
+wBQy7zBZLq7gcfJW5GqXb5JQbZaNaHqasjYUegbyJLkJEVDXCLG4iXqEI2FCKeWjzaIgQdfR
+nGTZ6iahixTXTBmyUEFxPT9NcCOGDErcgdLMMpSEDQgJlxxPwO5rIHQw0uA5NBCFIRUBCOhV
+Mt5xSdkoF1BN5r5N0XWs0Mr7QbhDparTwwVETyw2m+L64kW4I1NsBm9nVX9GtUw/bihaeSbS
+pKhil9Ie4u1Ki7wb/UdKDd9nZn6yW0HQO+T0O/QEY+nvwlQAUaCKKsnOeMzV6ocEGLPOr0mI
+r/OSmbaz5mEP0oUA51Aa5BuVnRmhuZyxm7EAHu/QD09CbMkKvO5D+jpxpchNJqU1/YldvIVi
+HTLSoCtU7ZpXwdv6EM8Zt4tKG48BtieVU+i2iW1bvGjUI+iLUaJW+fCmgKDWHrO8Dw9TdSmq
+6hN35N6MgSGtBxBHEa2HPQfRdbzP82Z+
+-----END CERTIFICATE-----`,
+	// USERTrust RSA Certification Authority
+	`-----BEGIN CERTIFICATE-----
+MIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCBiDELMAkG
+A1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4w
+HAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0Eg
+Q2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAwMjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5
+WjCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNl
+eSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJU
+cnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4IC
+DwAwggIKAoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B
+3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkYtJHUYmTb
+f6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/Fp0YvVGONaanZshy
+Z9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2VN3I5xI6Ta5MirdcmrS3ID3K
+fyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT79uq/nROacdrjGCT3sTHDN/hMq7MkztR
+eJVni+49Vv4M0GkPGw/zJSZrM233bkf6c0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+td
+Omw1XNtB1xLaqUkL39iAigmTYo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugT
+ncxbgtNMs+1b/97lc6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE
+9JnnV4eeUB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeE
+Hg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAdBgNVHQ4E
+FgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMB
+Af8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPFUp/L+M+ZBn8b2kMVn54CVVeW
+FPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KOVWKR82kV2LyI48SqC/3vqOlLVSoGIG1V
+eCkZ7l8wXEskEVX/JJpuXior7gtNn3/3ATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jR
+Ra8YFWSQEg9zKC7F4iRO/Fjs8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9s
+pnFixdjQg3IM8WcRiQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwX
+tuhxkYzeSf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZ
+XHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/qS3fuQL3
+9ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRBVXyNWQKV3WKdwrnu
+Wih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aBL6KCq9NjRHDEjf8tM7qtj3u1
+cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfGjjxDah2nGN59PRbxYvnKkKj9
+-----END CERTIFICATE-----`
+];
 
 const SHA256_OID_BYTES = Uint8Array.from([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]);
 
@@ -170,7 +291,7 @@ capture:
   snapshot_interval: 24h
   watch:
     - { path: ~/research, kind: latex, canon: raw-bytes/v1 }
-    - { path: ~/notebooks, kind: notebook, canon: ipynb-cells/v1 }
+    - { path: ~/notebooks, kind: notebook, canon: raw-bytes/v1 }
   ignore: [ "*.log", "*.aux", "*.pdf", ".git/**", "**/node_modules/**" ]
 privacy:
   hash_paths: true
@@ -305,6 +426,17 @@ function verifyEd25519Signature(userPubkey, signature, artifactHash, canonicaliz
 	return { signed: true, valid };
 }
 
+/** The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone. */
+function stampedDigest(entry) {
+	if (entry.stamp === undefined) return String(entry.artifact_hash);
+	if (entry.stamp !== STAMP_VERSION) {
+		throw new Error('This proof needs a newer version of OAKe (unknown timestamp version)');
+	}
+	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
+	const payload = `${STAMP_VERSION}\n${formatSigningPayload(artifact_hash, canonicalization, client_ts)}|${user_pubkey}|${signature}`;
+	return `sha256:${sha256Hex(Buffer.from(payload, 'utf8'))}`;
+}
+
 function sha256Hex(buffer) {
 	return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -364,7 +496,7 @@ function canonicalizeAndHash(filePath, canonMethod) {
 	);
 }
 
-function inferDefaultCanon(filePath, explicitCanon) {
+function inferDefaultCanon(explicitCanon) {
 	if (explicitCanon) {
 		if (!CANONICALIZATION_METHODS.includes(explicitCanon)) {
 			throw new Error(
@@ -373,7 +505,7 @@ function inferDefaultCanon(filePath, explicitCanon) {
 		}
 		return explicitCanon;
 	}
-	return path.extname(filePath).toLowerCase() === '.ipynb' ? 'ipynb-cells/v1' : 'raw-bytes/v1';
+	return 'raw-bytes/v1';
 }
 
 function inferArtifactKind(filePath) {
@@ -724,8 +856,7 @@ function parseRfc3161TimeStampResp(derBytes, expectedDigest32) {
 		throw new Error('TimeStampResp missing timeStampToken');
 	}
 
-	const fallbackIso = new Date().toISOString();
-	let genTime = fallbackIso;
+	let genTime = null;
 	let serialNumber = crypto.randomBytes(12).toString('hex').toUpperCase();
 	let policyOid;
 	let certNotAfter = new Date(Date.now() + 365 * 86_400_000).toISOString();
@@ -837,7 +968,7 @@ async function requestExternalRfc3161Token(tsaDesc, digest32, entryId) {
 	const record = {
 		tsa: tsaDesc.tsa,
 		token_ref: `blob://tsr/${filename}`,
-		gen_time: parsed.genTime,
+		gen_time: parsed.genTime ?? new Date().toISOString(),
 		serial_number: parsed.serialNumber,
 		cert_not_after: parsed.certNotAfter,
 		restamped_from: null,
@@ -848,8 +979,8 @@ async function requestExternalRfc3161Token(tsaDesc, digest32, entryId) {
 	return { record, filename, tsrBytes: respBuf };
 }
 
-async function stampDigestExternalTsas(entryId, artifactHash) {
-	const digest32 = Buffer.from(artifactHash.slice('sha256:'.length), 'hex');
+async function stampDigestExternalTsas(entryId, stampDigest) {
+	const digest32 = Buffer.from(stampDigest.slice('sha256:'.length), 'hex');
 	const results = [];
 	const errors = [];
 
@@ -1439,8 +1570,8 @@ async function pollCalendarCommitmentUpgrade(oakeHome, calendarBaseUrl, commitme
 // Local .oake/ Index & Proof Bundle Helpers
 // ============================================================================
 
-function opensslStep(entry) {
-	const digest = entry.artifact_hash.replace(/^sha256:/, '');
+function opensslStep(entry, stamped) {
+	const digest = stamped.replace(/^sha256:/, '');
 	// Entry files can come from other people: only plain names go into a command.
 	const commands = (/^[0-9a-f]{64}$/i.test(digest) ? entry.rfc3161_tokens || [] : []).flatMap((t) => {
 		const name = /^blob:\/\/tsr\/([A-Za-z0-9_-]+\.tsr)$/.exec(t.token_ref)?.[1];
@@ -1453,7 +1584,9 @@ function opensslStep(entry) {
 ${commands.join('\n')}
 \`\`\`
 
-On many Linux systems the certificate file is \`/etc/ssl/certs/ca-certificates.crt\`. On Windows, use PowerShell and give \`-CAfile\` the path of the \`ca-bundle.crt\` file inside the Git for Windows folder.`;
+On many Linux systems the certificate file is \`/etc/ssl/certs/ca-certificates.crt\`. On Windows, use PowerShell and give \`-CAfile\` the path of the \`ca-bundle.crt\` file inside the Git for Windows folder.
+
+\`-CAfile\` names the roots you trust. Once a certificate has expired, add \`-attime <Unix seconds of gen_time>\` to check as of the signing time. This does not check whether a certificate was revoked.`;
 }
 
 function generateVerifyMarkdown(entry) {
@@ -1470,6 +1603,8 @@ function generateVerifyMarkdown(entry) {
 					)
 					.join('\n')
 			: '- _(none recorded — offline capture or TSA unreachable)_';
+
+	const digest = stampedDigest(entry).replace(/^sha256:/, '');
 
 	return `# OAKe Independent Proof Verification Guide
 
@@ -1497,20 +1632,38 @@ Signed payload:
 ${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}
 \`\`\`
 
-## Step 2: Verify \`rfc3161/*.tsr\` via OpenSSL System Root CAs
+## Step 2: Compute the timestamped digest
+
+${stampExplanation(entry)}
+
+## Step 3: Verify \`rfc3161/*.tsr\` with OpenSSL
 
 ${tsaList}
 
-${opensslStep(entry)}
+${opensslStep(entry, digest)}
 
-## Step 3: Verify \`proof.ots\` Against Bitcoin
+## Step 4: Verify \`proof.ots\` Against Bitcoin
 
 Needs the OpenTimestamps client (\`pip install opentimestamps-client\`) and a local Bitcoin node.
 
 \`\`\`bash
-ots verify -d ${entry.artifact_hash.replace(/^sha256:/, '')} proof.ots
+ots verify -d ${digest} proof.ots
 \`\`\`
 `;
+}
+
+function stampExplanation(entry) {
+	if (entry.stamp === undefined) {
+		return 'The timestamps cover the file fingerprint only. They do not show which key had the file: anyone can sign the same fingerprint with another key.';
+	}
+	return `The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.
+
+\`\`\`text
+${entry.stamp}
+${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}
+\`\`\`
+
+Result: \`${stampedDigest(entry)}\``;
 }
 
 function buildBundleZipBuffer(entry, tsrBlobs, otsBlob) {
@@ -1560,6 +1713,7 @@ function getLatestChainHead(rows) {
 }
 
 /**
+/**
  * Full paths from PATH only. Windows would otherwise also run a program from the current folder,
  * which may hold files someone else sent.
  */
@@ -1573,15 +1727,25 @@ function windowsOpenSslPaths() {
 		.filter((file) => fs.existsSync(file));
 }
 
-function findOpenSslBinary() {
-	const candidates =
-		process.platform === 'win32'
+/** Some Windows OpenSSL installs point to a settings file that is missing. */
+function openSslEnv() {
+	return process.platform === 'win32' ? { ...process.env, OPENSSL_CONF: 'NUL' } : process.env;
+}
+
+/**
+ * Finds OpenSSL. LibreSSL, which macOS ships, cannot check certificates as of the signing time and
+ * cannot follow these chains, so it is not used. `OAKE_OPENSSL` names a program to use instead.
+ */
+function findOpenSsl() {
+	const candidates = process.env.OAKE_OPENSSL
+		? [process.env.OAKE_OPENSSL]
+		: process.platform === 'win32'
 			? windowsOpenSslPaths()
 			: ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', 'openssl'];
 	for (const bin of candidates) {
 		try {
-			execFileSync(bin, ['ts', '-help'], { stdio: ['ignore', 'pipe', 'pipe'] });
-			return bin;
+			const version = execFileSync(bin, ['version'], { env: openSslEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+			if (version.startsWith('OpenSSL')) return bin;
 		} catch {
 			// try next candidate
 		}
@@ -1589,33 +1753,35 @@ function findOpenSslBinary() {
 	return null;
 }
 
-const SYSTEM_CA_FILES = [
-	'/etc/ssl/cert.pem',
-	'/etc/ssl/certs/ca-certificates.crt',
-	'/etc/pki/tls/certs/ca-bundle.crt'
-];
+/** Checks one token against the trusted roots, as of the time written in it. */
+function verifyCmsTsr(openssl, caFile, digestHex64, tsrBuffer) {
+	let genTime = null;
+	try {
+		genTime = parseRfc3161TimeStampResp(tsrBuffer, Buffer.from(digestHex64, 'hex')).genTime;
+	} catch (err) {
+		return { ok: false, genTime: null, output: err.message };
+	}
+	if (!genTime) return { ok: false, genTime: null, output: 'The timestamp has no readable time' };
 
-function verifyCmsTsrWithOpenSsl(opensslBin, caFile, digestHex64, tsrBuffer) {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-tsr-'));
 	const tmpTsr = path.join(tmpDir, 'token.tsr');
 	try {
 		fs.writeFileSync(tmpTsr, tsrBuffer);
-		if (!caFile) {
-			// No system certificate file (Windows): use the roots that come with Node.js.
-			caFile = path.join(tmpDir, 'roots.pem');
-			fs.writeFileSync(caFile, tls.rootCertificates.join('\n'));
+		let roots = caFile;
+		if (!roots) {
+			roots = path.join(tmpDir, 'roots.pem');
+			fs.writeFileSync(roots, `${TSA_ROOTS.join('\n')}\n`);
 		}
-		const env = process.platform === 'win32' ? { ...process.env, OPENSSL_CONF: 'NUL' } : process.env;
+		const atTime = String(Math.floor(Date.parse(genTime) / 1000));
 		const out = execFileSync(
-			opensslBin,
-			['ts', '-verify', '-digest', digestHex64, '-in', tmpTsr, '-CAfile', caFile],
-			{ env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+			openssl,
+			['ts', '-verify', '-digest', digestHex64, '-in', tmpTsr, '-CAfile', roots, '-attime', atTime],
+			{ env: openSslEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
 		);
-		return { ok: out.includes('Verification: OK'), output: out.trim() };
+		return { ok: out.includes('Verification: OK'), genTime, output: out.trim() };
 	} catch (err) {
-		const stderr = err?.stderr ? String(err.stderr).trim() : '';
-		const stdout = err?.stdout ? String(err.stdout).trim() : '';
-		return { ok: false, output: stderr || stdout || (err instanceof Error ? err.message : String(err)) };
+		const output = String(err?.stderr || err?.stdout || err?.message || err).trim();
+		return { ok: false, genTime, output };
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
@@ -1644,7 +1810,7 @@ function parseArgs(argv) {
 				if (
 					next !== undefined &&
 					!next.startsWith('-') &&
-					['canon', 'source', 'repo', 'commit', 'endpoint', 'dir', 'file', 'o'].includes(key)
+					['canon', 'source', 'repo', 'commit', 'endpoint', 'dir', 'file', 'ca-file', 'o'].includes(key)
 				) {
 					flags[key] = next;
 					i++;
@@ -1678,6 +1844,7 @@ Usage:
   oake upgrade [bundle_or_dir] [--dir <project_dir>]
   oake proof <entry_id> [-o <path.oake.zip>] [--endpoint <url>]
   oake verify <bundle.zip | sha256_or_entry_id> [--file <original_artifact>] [--canon ...] [--offline] [--online] [--endpoint <url>]
+                  [--ca-file <roots.pem>]   trust these timestamp roots instead of the built-in ones
   oake settle [--poll] [--simulate] [--restamp] [--force] [--endpoint <url>]
   oake status [--dir <project_dir>] [--endpoint <url>]
   oake install --git [--dir <repo_dir>]
@@ -1705,7 +1872,7 @@ function cmdHash(positionals, flags) {
 	if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
 		throw new Error(`File not found: ${file}`);
 	}
-	const canon = inferDefaultCanon(resolved, typeof flags.canon === 'string' ? flags.canon : undefined);
+	const canon = inferDefaultCanon(typeof flags.canon === 'string' ? flags.canon : undefined);
 	const { artifactHash } = canonicalizeAndHash(resolved, canon);
 	console.log(artifactHash);
 }
@@ -1765,7 +1932,7 @@ async function cmdCapture(positionals, flags, oakeHome) {
 
 	const cwdReal = fs.realpathSync(process.cwd());
 	const payloads = files.map((absPath) => {
-		const canon = inferDefaultCanon(absPath, explicitCanon);
+		const canon = inferDefaultCanon(explicitCanon);
 		const { artifactHash, byteSize } = canonicalizeAndHash(absPath, canon);
 		if (byteSize === 0) {
 			console.error(`Warning: ${oneLine(path.basename(absPath))} is empty. Its proof shows nothing about your work.`);
@@ -1825,10 +1992,11 @@ async function cmdCapture(positionals, flags, oakeHome) {
 	const indexRows = readLocalIndex(indexPath);
 	let head = getLatestChainHead(indexRows);
 
+	for (const payload of payloads) payload.stamp = STAMP_VERSION;
+	const stampDigests = payloads.map(stampedDigest);
+
 	// Build ONE local Merkle batch + 16-byte blinding nonce across all files in this capture invocation
-	const { rootHash, paths: merklePaths } = buildMerkleBatch(
-		payloads.map((p) => p.artifact_hash)
-	);
+	const { rootHash, paths: merklePaths } = buildMerkleBatch(stampDigests);
 	const batchNonce16 = crypto.randomBytes(16);
 	const batchId = `local-${generateUlid()}`;
 	const calendarDigest32 = crypto
@@ -1848,26 +2016,27 @@ async function cmdCapture(positionals, flags, oakeHome) {
 		}
 	}
 
-	for (const payload of payloads) {
+	for (const [index, payload] of payloads.entries()) {
+		const stampDigest = stampDigests[index];
 		const now = new Date();
 		const receivedTs = now.toISOString();
 		const entryId = generateUlid(now.getTime());
 
 		let tsrResults = [];
 		if (!offline) {
-			const tsaRes = await stampDigestExternalTsas(entryId, payload.artifact_hash);
+			const tsaRes = await stampDigestExternalTsas(entryId, stampDigest);
 			tsrResults = tsaRes.tokens;
 			if (tsaRes.errors.length > 0 && tsrResults.length === 0) {
 				console.warn(`Warning: external RFC 3161 TSAs unreachable (${tsaRes.errors.join('; ')})`);
 			}
 		}
 
-		const merklePath = merklePaths.get(payload.artifact_hash.toLowerCase()) || [];
+		const merklePath = merklePaths.get(stampDigest) || [];
 		let otsBlob;
 		let otsRecord;
 		if (otsLiveResult && otsLiveResult.ok) {
 			otsBlob = composeLiveCalendarOtsBytes(
-				payload.artifact_hash,
+				stampDigest,
 				merklePath,
 				batchNonce16,
 				otsLiveResult.responseBytes
@@ -1885,7 +2054,7 @@ async function cmdCapture(positionals, flags, oakeHome) {
 		} else {
 			const provisionalUri = `https://alice.btc.calendar.opentimestamps.org/provisional/${batchId}`;
 			otsBlob = composeProvisionalOtsBytes(
-				payload.artifact_hash,
+				stampDigest,
 				merklePath,
 				batchNonce16,
 				provisionalUri
@@ -1927,6 +2096,7 @@ async function cmdCapture(positionals, flags, oakeHome) {
 			signature: payload.signature,
 			client_ts: payload.client_ts,
 			received_ts: receivedTs,
+			stamp: payload.stamp,
 			rfc3161_tokens: tsrResults.map((t) => t.record),
 			ots: otsRecord,
 			capture_source: payload.capture_source,
@@ -2142,7 +2312,7 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 	const provisionalItems = loaded.filter((item) => item.entry.ots?.status === 'provisional');
 	if (provisionalItems.length > 0) {
 		const { rootHash, paths: merklePaths } = buildMerkleBatch(
-			provisionalItems.map((i) => i.entry.artifact_hash)
+			provisionalItems.map((i) => stampedDigest(i.entry))
 		);
 		const batchNonce16 = crypto.randomBytes(16);
 		const calendarDigest32 = crypto
@@ -2153,9 +2323,9 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 		const submitRes = await submitBlindedDigestToCalendars(oakeHome, calendarDigest32);
 		if (submitRes.ok) {
 			for (const item of provisionalItems) {
-				const merklePath = merklePaths.get(item.entry.artifact_hash.toLowerCase()) || [];
+				const merklePath = merklePaths.get(stampedDigest(item.entry).toLowerCase()) || [];
 				const newOts = composeLiveCalendarOtsBytes(
-					item.entry.artifact_hash,
+					stampedDigest(item.entry),
 					merklePath,
 					batchNonce16,
 					submitRes.responseBytes
@@ -2194,7 +2364,7 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 	);
 	const groups = new Map();
 	for (const item of pendingItems) {
-		const check = inspectOtsProof(item.otsBlob, item.entry.artifact_hash);
+		const check = inspectOtsProof(item.otsBlob, stampedDigest(item.entry));
 		const pendingAtt = check.attestations.find((a) => a.type === 'pending' && a.uri);
 		if (!pendingAtt) continue;
 		const calBaseUrl = matchKnownCalendar(pendingAtt.uri);
@@ -2223,7 +2393,7 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 					group.commitmentHex,
 					pollRes.upgradeBytes
 				);
-				const check = inspectOtsProof(splicedOts, item.entry.artifact_hash);
+				const check = inspectOtsProof(splicedOts, stampedDigest(item.entry));
 				const btcAtt = check.attestations.find((a) => a.type === 'bitcoin');
 				item.otsBlob = splicedOts;
 				item.entry.ots = {
@@ -2343,6 +2513,11 @@ async function cmdVerify(positionals, flags, oakeHome) {
 			entry.client_ts
 		);
 
+		const stampDigest = stampedDigest(entry);
+		const keyBound = entry.stamp === STAMP_VERSION;
+		const caFile = typeof flags['ca-file'] === 'string' ? path.resolve(flags['ca-file']) : null;
+		if (caFile && !fs.existsSync(caFile)) throw new Error(`Root file not found: ${flags['ca-file']}`);
+
 		let fileMatch = null;
 		if (fileFlag) {
 			const canon = canonFlag || entry.canonicalization || 'raw-bytes/v1';
@@ -2351,7 +2526,7 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		}
 
 		const otsBytes = files.get('proof.ots');
-		const otsCheck = inspectOtsProof(otsBytes, entry.artifact_hash);
+		const otsCheck = inspectOtsProof(otsBytes, stampDigest);
 		const tsrFiles = Array.from(files.keys())
 			.filter((k) => k.startsWith('rfc3161/') && k.endsWith('.tsr'))
 			.sort();
@@ -2369,26 +2544,16 @@ async function cmdVerify(positionals, flags, oakeHome) {
 			const buf = files.get(name);
 			return buf && buf.length > 0 && buf[0] === 0x30;
 		});
-		let cmsVerifiedCount = 0;
-		let cmsVerifyAttempted = false;
+		const verifiedTimes = [];
 		const cmsFailures = [];
-		if (cmsTsrFiles.length > 0) {
-			const caFile = SYSTEM_CA_FILES.find((file) => fs.existsSync(file)) ?? null;
-			const opensslBin = findOpenSslBinary();
-			if (opensslBin) {
-				cmsVerifyAttempted = true;
-				const digestHex64 = entry.artifact_hash.replace(/^sha256:/i, '').toLowerCase();
-				for (const name of cmsTsrFiles) {
-					const buf = files.get(name);
-					const res = verifyCmsTsrWithOpenSsl(opensslBin, caFile, digestHex64, buf);
-					if (res.ok) {
-						cmsVerifiedCount++;
-					} else {
-						cmsFailures.push(`${name}: ${res.output}`);
-					}
-				}
-			}
+		const openssl = cmsTsrFiles.length > 0 ? findOpenSsl() : null;
+		const digestHex64 = stampDigest.replace(/^sha256:/i, '').toLowerCase();
+		for (const name of openssl ? cmsTsrFiles : []) {
+			const res = verifyCmsTsr(openssl, caFile, digestHex64, files.get(name));
+			if (res.ok) verifiedTimes.push({ name, genTime: res.genTime });
+			else cmsFailures.push(`${name}: ${res.output}`);
 		}
+		const cmsVerifiedCount = verifiedTimes.length;
 
 		console.log(`Local bundle inspection (${oneLine(bundlePath)}):`);
 		console.log(`  entry_id      : ${oneLine(entry.entry_id)}`);
@@ -2399,6 +2564,12 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		if (fileMatch !== null) {
 			console.log(`  local --file  : ${fileMatch ? 'MATCHES' : 'MISMATCH'}`);
 		}
+		if (entry.canonicalization === 'ipynb-cells/v1') {
+			console.log('  note          : only cell types and text are fingerprinted; outputs are not covered');
+		}
+		console.log(
+			`  key binding   : ${keyBound ? 'timestamps cover the signing key and signature' : 'NONE (older proof: timestamps date the file only, not who had it)'}`
+		);
 		console.log(
 			`  proof.ots     : ${otsBytes ? (otsCheck.validHeader ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}, steps=${otsCheck.steps}` : 'INVALID OTS header') : 'MISSING'}`
 		);
@@ -2415,18 +2586,17 @@ async function cmdVerify(positionals, flags, oakeHome) {
 			);
 		}
 
-		if (cmsVerifyAttempted) {
-			if (cmsVerifiedCount === cmsTsrFiles.length) {
-				console.log(
-					`  rfc3161/*.tsr : ${cmsVerifiedCount}/${cmsTsrFiles.length} VERIFIED via OpenSSL System Root CAs (Verification: OK)`
-				);
-			} else {
-				console.log(
-					`  rfc3161/*.tsr : ${cmsVerifiedCount}/${cmsTsrFiles.length} VERIFIED via OpenSSL System Root CAs (FAILED: ${oneLine(cmsFailures.join('; '))})`
-				);
-			}
+		if (openssl) {
+			const roots = caFile ? 'the roots in --ca-file' : 'the built-in timestamp roots';
+			const problems = cmsFailures.length > 0 ? ` (FAILED: ${oneLine(cmsFailures.join('; '))})` : '';
+			console.log(
+				`  rfc3161/*.tsr : ${cmsVerifiedCount}/${cmsTsrFiles.length} VERIFIED with OpenSSL against ${roots}${problems}`
+			);
 		} else {
-			console.log(`  rfc3161/*.tsr : ${tsrFiles.length} token(s)`);
+			console.log(`  rfc3161/*.tsr : ${tsrFiles.length} token(s)${cmsTsrFiles.length > 0 ? ' (not checked: needs OpenSSL; the LibreSSL that macOS ships cannot do this)' : ''}`);
+		}
+		for (const { name, genTime } of verifiedTimes) {
+			console.log(`  timestamped   : ${genTime} (${oneLine(path.basename(name))})`);
 		}
 		console.log(`  VERIFY.md     : ${hasVerifyMd ? 'present' : 'missing'}`);
 
@@ -2437,7 +2607,7 @@ async function cmdVerify(positionals, flags, oakeHome) {
 			otsCheck.validHeader &&
 			otsCheck.digestMatches &&
 			rootMatchesEntry &&
-			(!cmsVerifyAttempted || cmsVerifiedCount === cmsTsrFiles.length);
+			cmsFailures.length === 0;
 
 		if (online && !offline) {
 			const query =
@@ -2465,7 +2635,7 @@ async function cmdVerify(positionals, flags, oakeHome) {
 				: 'INCOMPLETE';
 		const why = {
 			FAILED: 'a check did not pass',
-			VERIFIED: 'signature and timestamp token checked; Bitcoin is not checked here (use `ots verify`)',
+			VERIFIED: `signature and timestamp token checked${keyBound ? '' : '; the timestamp covers the file only'}; Bitcoin is not checked here (use \`ots verify\`)`,
 			INCOMPLETE: !sigResult.signed
 				? 'the proof is not signed'
 				: 'no timestamp token could be verified, so this does not show when the file existed'
@@ -2495,10 +2665,7 @@ async function cmdVerify(positionals, flags, oakeHome) {
 	}
 
 	if (fileFlag && data.artifact_hash) {
-		const canon = inferDefaultCanon(
-			path.resolve(fileFlag),
-			canonFlag || data.canonicalization
-		);
+		const canon = inferDefaultCanon(canonFlag || data.canonicalization);
 		const { artifactHash } = canonicalizeAndHash(path.resolve(fileFlag), canon);
 		if (artifactHash !== data.artifact_hash) {
 			console.error(`Local file hash mismatch: got ${artifactHash}, expected ${data.artifact_hash}`);

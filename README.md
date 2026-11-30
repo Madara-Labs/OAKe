@@ -12,9 +12,11 @@ OAKe provides verifiable, offline-capable provenance proofs for research artifac
 1. **Local-First `.oake/` Repository & Ed25519 Identity**
    - Stores your Ed25519 signing keypair in `~/.config/oake/id_ed25519.json` (`OAKE_HOME`).
    - Appends hash-chained provenance records to `.oake/index.jsonl` and writes self-contained `.oake/proofs/<entry_id>.oake.zip` proof bundles.
-   - Supports canonical artifact hashing (`raw-bytes/v1`, `text-normalized/v1`, `ipynb-cells/v1`) and path privacy (`sha256:` hashed path hints by default).
+   - Fingerprints a file's exact bytes by default (`raw-bytes/v1`). `text-normalized/v1` ignores line endings and trailing spaces; `ipynb-cells/v1` covers only notebook cell types and text, **not outputs**.
+   - Path privacy: `sha256:` hashed path hints by default.
 
 2. **Dual RFC 3161 X.509 Trusted Timestamping Authorities (TSAs)**
+   - Timestamps cover a SHA-256 digest of the file fingerprint, signing key and signature (`OAKe-stamp/v2`), so a proof re-signed with another key fails. The authorities and calendars never receive the file fingerprint itself.
    - **Primary EU TSA**: Asseco Certum (`http://time.certum.pl`).
    - **Secondary US TSA**: DigiCert Assured ID (`http://timestamp.digicert.com`; automatic failover to Sectigo UK `http://timestamp.sectigo.com`).
 
@@ -137,3 +139,11 @@ Configure these repository secrets in `Madara-Labs/OAKe` to enable automatic sig
 | 0 | VERIFIED | Signature and at least one timestamp token were checked. Bitcoin is not checked; use `ots verify`. |
 | 1 | FAILED | A check did not pass. |
 | 2 | INCOMPLETE | Nothing failed, but the proof is unsigned or no timestamp could be verified. |
+
+## What a verified proof shows
+
+The holder of the signing key had this exact fingerprint stamped by the time printed as `timestamped`. It does not show who wrote the file.
+
+Proofs made before `OAKe-stamp/v2` still verify, but their timestamps cover the file fingerprint only: anyone holding such a proof can sign the same fingerprint with another key and keep the timestamps. `verify` reports this as `key binding : NONE`.
+
+Token checks use the timestamp roots built into OAKe, as of the signing time. Revoked certificates are not detected. The command-line tool needs OpenSSL (not the LibreSSL that macOS ships; set `OAKE_OPENSSL` to choose a program) and accepts other roots with `--ca-file`. The desktop app uses Windows' own cryptography on Windows and OpenSSL elsewhere.
