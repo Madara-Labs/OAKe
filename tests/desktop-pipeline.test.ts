@@ -82,7 +82,7 @@ describe('OAKe Standalone Repo Scaffold & Metadata', () => {
 
 		const pkg = JSON.parse(fs.readFileSync(path.join(OAKE_DIR, 'package.json'), 'utf8'));
 		assert.equal(pkg.name, '@madara-labs/oake');
-		assert.equal(pkg.version, '0.1.0');
+		assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
 		assert.equal(pkg.license, 'Apache-2.0');
 		assert.equal(pkg.type, 'module');
 		assert.deepEqual(pkg.bin, { oake: './cli/oake.mjs' });

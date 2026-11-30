@@ -206,6 +206,7 @@
 					offline: $('anchor-offline').checked
 				});
 				saved += res.anchored_count ?? paths.length;
+				warnAboutEmptyFiles(res.empty_files);
 			} catch (err) {
 				failures.push(`${ws.name}: ${err.message}`);
 			}
@@ -215,6 +216,11 @@
 		if (failures.length > 0) showToast(`Auto-save failed for ${failures.join('; ')}`, 'warn');
 		await refreshActiveWorkspace();
 		renderAllWorkspacePanes();
+	}
+
+	function warnAboutEmptyFiles(files) {
+		if (!files?.length) return;
+		showToast(`Empty file saved: ${files.join(', ')}. Its proof shows nothing about your work.`, 'warn');
 	}
 
 	// =========================================================================
@@ -762,15 +768,12 @@
 
 			<div class="inspector-card">
 				<h4>Check it yourself</h4>
-				<p class="settings-help">Run these in a terminal, in order. The first one unpacks the proof.</p>
+				<p class="settings-help">${escapeHtml(window.OakeCheckCommands.helpText(navigator.platform))}</p>
 				${[
 					window.OakeCheckCommands.unzipCommand(entry.bundle_path, entry.entry_id, navigator.platform),
-					...window.OakeCheckCommands.timestampCommands(digestHex, entry.entry_id, entry.tsa_ids, navigator.platform)
+					...window.OakeCheckCommands.timestampCommands(digestHex, entry.entry_id, entry.tsa_ids, navigator.platform),
+					window.OakeCheckCommands.otsCommand(digestHex)
 				].filter(Boolean).map(commandBox).join('')}
-				<div class="cmd-box font-mono">
-					<code>ots verify proof.ots</code>
-					<button type="button" class="mini-btn" data-copy-cmd="ots verify proof.ots">Copy</button>
-				</div>
 			</div>
 		`;
 
@@ -837,11 +840,6 @@
 		const badgeClass = { verified: 'badge-new', incomplete: 'badge-modified', failed: 'badge-red' }[verdict];
 		const badgeLabel = { verified: 'Pass', incomplete: 'Incomplete', failed: 'Fail' }[verdict];
 		const detailsText = res.details || res.conclusion || '';
-		const opensslList = res.commands?.openssl || [
-			`openssl ts -verify -digest ${digestHex} -in rfc3161/<token>.tsr -CAfile /etc/ssl/cert.pem`
-		];
-		const otsCmd = res.commands?.ots || 'ots verify proof.ots';
-
 		pane.innerHTML = `
 			<div class="verify-banner ${bannerClass}">
 				<div>
@@ -893,25 +891,17 @@
 
 			<div class="inspector-card">
 				<h4>Check it yourself</h4>
-				<p class="settings-help">Run these in a terminal, in order. The first one unpacks the proof.</p>
-				${[window.OakeCheckCommands.unzipCommand(res.bundle_path || $('verify-bundle-path').value.trim(), res.entry_id, navigator.platform)]
-					.filter(Boolean)
-					.map(commandBox)
-					.join('')}
-				${(tsaCount > 0 ? opensslList : [])
-					.map(
-						(cmd) => `
-					<div class="cmd-box font-mono">
-						<code>${escapeHtml(cmd)}</code>
-						<button type="button" class="mini-btn" data-copy-cmd="${escapeHtml(cmd)}">Copy</button>
-					</div>
-				`
-					)
-					.join('')}
-				<div class="cmd-box font-mono">
-					<code>${escapeHtml(otsCmd)}</code>
-					<button type="button" class="mini-btn" data-copy-cmd="${escapeHtml(otsCmd)}">Copy</button>
-				</div>
+				<p class="settings-help">${escapeHtml(window.OakeCheckCommands.helpText(navigator.platform))}</p>
+				${[
+					window.OakeCheckCommands.unzipCommand(res.bundle_path || $('verify-bundle-path').value.trim(), res.entry_id, navigator.platform),
+					...window.OakeCheckCommands.timestampCommands(
+						digestHex,
+						res.entry_id,
+						window.OakeCheckCommands.tokenIds(tokens, res.entry_id),
+						navigator.platform
+					),
+					window.OakeCheckCommands.otsCommand(digestHex)
+				].filter(Boolean).map(commandBox).join('')}
 			</div>
 		`;
 
@@ -956,6 +946,7 @@
 				res.message || `Saved ${res.anchored_count} file(s)`,
 				rateLimited ? 'warn' : 'success'
 			);
+			warnAboutEmptyFiles(res.empty_files);
 			await refreshActiveWorkspace();
 		} catch (err) {
 			showToast(`Save failed: ${err.message}`, 'error');

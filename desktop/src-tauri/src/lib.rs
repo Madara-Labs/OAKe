@@ -1,5 +1,7 @@
 mod oake_core;
 mod updates;
+#[cfg(windows)]
+mod win_tsr;
 
 use oake_core::{
     AnchorBatchResult, BundleVerifyResult, IdentityInfo, PushSummary, WorkspaceScanResult,
