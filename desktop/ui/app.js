@@ -17,6 +17,7 @@
 	);
 	const Autosave = globalThis.OakeAutosave;
 	const Status = globalThis.OakeStatus;
+	const Whimsy = globalThis.OakeWhimsy;
 
 	const KEY_HOURS = 'oake-desktop-autosave-hours';
 	const KEY_LAST = 'oake-desktop-anchor-last';
@@ -229,9 +230,19 @@
 	function toast(message, kind = 'info') {
 		const el = document.createElement('div');
 		el.className = `toast ${kind}`;
-		el.textContent = message;
+		const icon = document.createElement('span');
+		icon.className = 'toast-leaf';
+		icon.setAttribute('aria-hidden', 'true');
+		icon.innerHTML = Whimsy.LEAF_SVG;
+		const text = document.createElement('span');
+		text.textContent = message;
+		el.append(icon, text);
 		$('toasts').appendChild(el);
-		setTimeout(() => el.remove(), kind === 'error' ? 7000 : 4000);
+		const ttl = kind === 'error' ? 7000 : 4000;
+		setTimeout(() => {
+			el.classList.add('is-leaving');
+			setTimeout(() => el.remove(), 260);
+		}, ttl);
 	}
 
 	const ICON = {
@@ -382,7 +393,7 @@
 
 	function dropZone(compact) {
 		return `<section class="dropzone ${compact ? 'compact' : ''}" aria-labelledby="dz-title">
-			${ICON.folder}
+			${Whimsy.heroOakSvg(compact)}
 			<h1 id="dz-title">${compact ? 'Protect another folder' : 'Prove when you made your work'}</h1>
 			${compact ? '' : '<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>'}
 			<button class="btn primary large" type="button" data-action="choose-folder">Add a folder</button>
@@ -391,8 +402,12 @@
 		</section>`;
 	}
 
+	let animateHome = true;
+
 	function renderHome(focus = false) {
+		if (focus) animateHome = true;
 		let body;
+		let footer = '';
 		if (state.folders === null) {
 			body = `<div aria-busy="true" aria-label="Loading your folders"><div class="skeleton"></div><div class="skeleton"></div></div>`;
 		} else if (state.foldersError) {
@@ -400,24 +415,41 @@
 				<button class="btn" type="button" data-action="reload-folders">Try again</button></div>`;
 		} else if (state.folders.length === 0) {
 			body = '';
+			footer = Whimsy.groveFooterHtml(0);
 		} else {
-			body = `<h2 class="section">Your folders</h2><ul class="cards">${state.folders.map(card).join('')}</ul>`;
+			const shouldAnim = animateHome;
+			animateHome = false;
+			body = `<h2 class="section">Your folders</h2><ul class="cards">${state.folders.map((f, i) => card(f, i, shouldAnim)).join('')}</ul>`;
+			footer = Whimsy.groveFooterHtml(state.folders.length);
 		}
 		const compact = state.folders && state.folders.length > 0;
-		setMain(`<div class="page wide">${dropZone(compact)}${body}</div>`, focus);
+		setMain(`<div class="page wide">${dropZone(compact)}${body}${footer}</div>`, focus);
 	}
 
-	function card(f) {
+	function card(f, idx = 0, anim = false) {
 		const name = esc(f.name || baseName(f.path));
 		const missing = f.exists === false;
-		return `<li><button class="card ${missing ? 'missing' : ''}" type="button" data-action="${missing ? 'open-missing' : 'open-folder'}" data-path="${esc(f.path)}">
-			<span class="card-name">${name}</span><span class="card-path">${esc(f.path)}</span>
+		const stage = Whimsy.stageOf({ exists: f.exists, snaps: snapsOf(f.path) });
+		const busy = state.busy.has(f.path) || Boolean(infoOf(f.path).phase);
+		const liAttrs = anim ? ` class="card-anim" style="--i:${Math.min(idx, 8)}"` : '';
+		return `<li${liAttrs}><button class="card ${missing ? 'missing' : ''}" type="button" data-action="${missing ? 'open-missing' : 'open-folder'}" data-path="${esc(f.path)}">
+			<span class="card-head">
+				<span class="card-meta"><span class="card-name">${name}</span><span class="card-path">${esc(f.path)}</span></span>
+				<span title="${esc(stage.label)}">${Whimsy.stageOakSvg(stage, { busy })}</span>
+			</span>
 			<span class="card-status">${statusBlock(f.path, { compact: true })}</span></button></li>`;
 	}
 
 	// ========================================================================
 	// Rendering: folder view
 	// ========================================================================
+
+	function folderOakHtml(fv) {
+		const f = state.folders?.find((x) => x.path === fv.path);
+		const stage = Whimsy.stageOf({ exists: f ? f.exists : true, snaps: fv.snaps });
+		const busy = state.busy.has(fv.path) || Boolean(infoOf(fv.path).phase);
+		return `<button class="fv-oak-btn" type="button" id="fv-oak" data-action="rustle-oak" title="${esc(stage.label)} · click to rustle" aria-label="${esc(stage.label)}, rustle oak leaves">${Whimsy.stageOakSvg(stage, { large: true, busy })}</button>`;
+	}
 
 	function renderFolder(focus = false) {
 		const fv = state.folder;
@@ -426,8 +458,13 @@
 			<button class="back" type="button" data-action="home">${ICON.back}All folders</button>
 			<div class="fv-head">
 				<div class="fv-title">
-					<h1>${esc(fv.name)}</h1>
-					<p class="fv-path">${esc(fv.path)}</p>
+					<div class="fv-title-row">
+						<span id="fv-oak-wrap">${folderOakHtml(fv)}</span>
+						<div class="fv-title-text">
+							<h1>${esc(fv.name)}</h1>
+							<p class="fv-path">${esc(fv.path)}</p>
+						</div>
+					</div>
 				</div>
 				<div class="fv-actions">
 					<button class="icon-btn" type="button" id="btn-menu" data-action="menu" aria-label="More actions" aria-haspopup="menu" aria-expanded="${state.menuOpen}">${ICON.more}</button>
@@ -460,6 +497,8 @@
 	function refreshHead() {
 		const fv = state.folder;
 		if (!fv) return;
+		const oak = $('fv-oak-wrap');
+		if (oak) oak.innerHTML = folderOakHtml(fv);
 		const h = $('fv-status');
 		if (h) h.innerHTML = headHtml(fv);
 		const n = $('notices');
@@ -526,7 +565,7 @@
 			return;
 		}
 		if (!fv.snaps.length) {
-			host.innerHTML = `<div class="empty"><h2>No versions yet</h2><p>OAKe saves the first version as soon as the folder has files in it.</p></div>`;
+			host.innerHTML = `<div class="empty">${Whimsy.emptySproutSvg()}<h2>No versions yet</h2><p>OAKe saves the first version as soon as the folder has files in it.</p></div>`;
 			return;
 		}
 
@@ -537,8 +576,11 @@
 			days[days.length - 1].items.push(s);
 		}
 		const shown = days.slice(0, fv.shownDays);
+		const shouldAnim = !fv.timelineAnimated;
+		fv.timelineAnimated = true;
+		let rowIdx = 0;
 		host.innerHTML = `<div class="timeline">${shown
-			.map((d) => `<section aria-label="${esc(d.label)}"><h3 class="day">${esc(d.label)}</h3><ul class="snaps">${d.items.map(snapRow).join('')}</ul></section>`)
+			.map((d) => `<section aria-label="${esc(d.label)}"><h3 class="day">${esc(d.label)}</h3><ul class="snaps">${d.items.map((s) => snapRow(s, rowIdx++, shouldAnim)).join('')}</ul></section>`)
 			.join('')}</div>${days.length > shown.length
 			? `<div class="more"><button class="btn" type="button" data-action="more-days">Show earlier days (${days.length - shown.length} more)</button></div>`
 			: ''}`;
@@ -546,10 +588,12 @@
 		if (activeId) host.querySelector(`.snap[data-id="${CSS.escape(activeId)}"] .snap-head`)?.focus({ preventScroll: true });
 	}
 
-	function snapRow(s) {
+	function snapRow(s, idx = 0, anim = false) {
 		const open = state.folder.expanded === s.id;
 		const st = s.proof.state;
-		return `<li class="snap" data-id="${esc(s.id)}" data-open="${open}">
+		const animCls = anim && idx < 10 ? ' snap-anim' : '';
+		const animStyle = anim && idx < 10 ? ` style="--i:${idx}"` : '';
+		return `<li class="snap${animCls}"${animStyle} data-id="${esc(s.id)}" data-open="${open}">
 			<span class="node node-${esc(st)}" aria-hidden="true">${st === 'confirmed' ? ICON.check : ''}</span>
 			<button class="snap-head" type="button" data-action="toggle-snap" data-id="${esc(s.id)}" aria-expanded="${open}" aria-controls="panel-${esc(s.sequence)}">
 				<span class="snap-time">${esc(fmtClock(s.taken_at))}</span>
@@ -761,6 +805,11 @@
 			localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
 			if (info.problem?.step === 'timestamp') info.problem = null;
 			if (info.publish === true) await publishSteps(path);
+			if (state.folder?.path === path) {
+				const target = $('fv-oak') || $('fv-status');
+				Whimsy.ringRipple(target);
+				Whimsy.burstLeaves(target, { count: manual ? 10 : 5, acorns: manual ? 2 : 0 });
+			}
 			if (manual) {
 				const latest = Status.newestProven(snapsOf(path));
 				const whenLabel = latest?.proof?.anchored_at ? fmtShort(latest.proof.anchored_at) : '';
@@ -881,6 +930,7 @@
 		info.firstRun = true;
 		await loadFolders();
 		await openFolder(path);
+		Whimsy.burstLeaves($('fv-oak'), { count: 9, acorns: 2 });
 		// The first version, its proof, and its public record, one after another.
 		await saveQuiet(path, { showPhase: true });
 		if (!offlineNow() && (snapsOf(path) || []).length) await proveFolder(path);
@@ -1004,6 +1054,7 @@
 			rows.push(['Bitcoin', p.state === 'confirmed' && p.btc_block != null ? `Block ${p.btc_block}, checked by the public ledger` : p.public_seq != null ? 'Waiting for confirmation' : 'Shown only for published proofs']);
 		}
 		$('drawer').innerHTML = `<div class="dlg">
+			${Whimsy.treeRingSealSvg(p.state)}
 			<button class="icon-btn close" type="button" data-action="close-drawer" aria-label="Close">${ICON.close}</button>
 			<h2 id="drawer-title">Proof for the ${esc(fmtShort(s.taken_at))} version</h2>
 			${chip(p.state)}
@@ -1048,8 +1099,9 @@
 		} else if (f.step === 'done') {
 			state.busyModal = false;
 			showModal(dlg('Version restored',
-				`${ICON.done}<p>${plural(f.result.files_restored, 'file')} restored to a new folder.</p><div class="pathbox">${esc(f.result.destination)}</div>`,
+				`${Whimsy.doneMarkSvg()}<p>${plural(f.result.files_restored, 'file')} restored to a new folder.</p><div class="pathbox">${esc(f.result.destination)}</div>`,
 				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+			Whimsy.burstLeaves(modal(), { count: 8, acorns: 1 });
 		} else {
 			state.busyModal = false;
 			showModal(dlg('Couldn’t restore', `<p role="alert">${esc(f.error)}</p>`,
@@ -1099,10 +1151,11 @@
 		} else if (f.step === 'done') {
 			state.busyModal = false;
 			showModal(dlg('Your replay file is ready',
-				`${ICON.done}<p>It holds ${plural(f.result.snapshots, 'version')} (${esc(bytesLabel(f.result.bytes))}) and the proofs that cover them.</p>
+				`${Whimsy.doneMarkSvg()}<p>It holds ${plural(f.result.snapshots, 'version')} (${esc(bytesLabel(f.result.bytes))}) and the proofs that cover them.</p>
 				<div class="pathbox">${esc(f.result.path)}</div>
 				<p><strong>It never leaves your computer</strong> unless you send it yourself. OAKe doesn’t upload it anywhere.</p>`,
 				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+			Whimsy.burstLeaves(modal(), { count: 8, acorns: 1 });
 		} else {
 			state.busyModal = false;
 			showModal(dlg('Couldn’t save the replay file', `<p role="alert">${esc(f.error)}</p>`,
@@ -1161,10 +1214,15 @@
 				failed: 'This proof doesn’t check out.'
 			}[verdict];
 			const cls = { verified: '', incomplete: 'mid', failed: 'bad' }[verdict];
-			return showModal(dlg(f.name,
+			showModal(dlg(f.name,
 				`<p class="verdict ${cls}" role="status">${esc(text)}</p>
 				<ul class="vlist"><li>${verdict === 'failed' ? `<span class="vmark bad">${ICON.cross}</span>` : `<span class="vmark">${ICON.check}</span>`}
 				<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>`, close));
+			if (verdict === 'verified') {
+				Whimsy.ringRipple(modal());
+				Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
+			}
+			return;
 		}
 		const list = r.snapshots || [];
 		const bad = list.filter((s) => !s.ok).length;
@@ -1176,6 +1234,10 @@
 			`<p class="verdict ${r.ok ? '' : 'bad'}" role="status">${esc(r.ok ? `Every version checks out (${plural(list.length, 'version')}).` : `${plural(bad, 'version')} didn’t check out.`)}</p>
 			${bad ? `<label class="opt"><input type="checkbox" data-action="only-problems" ${f.onlyProblems ? 'checked' : ''}> Show only problems</label>` : ''}
 			<ul class="vlist" tabindex="0" aria-label="Versions">${rows || '<li class="muted">No versions in this file.</li>'}</ul>`, close));
+		if (r.ok) {
+			Whimsy.ringRipple(modal());
+			Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
+		}
 	}
 
 	// ----- Settings -----------------------------------------------------------
@@ -1191,6 +1253,7 @@
 				<label class="opt"><input type="checkbox" id="set-publish-default" ${state.publishDefault ? 'checked' : ''}> <span>Publish proofs of new folders by default<br><span class="small muted">You can still choose for each folder when you add it.</span></span></label>
 			</fieldset>
 			<label class="opt"><input type="checkbox" id="set-offline" ${state.offline ? 'checked' : ''}> <span>Offline mode<br><span class="small muted">Never connect to the internet. Versions are still saved and proven later.</span></span></label>
+			<label class="opt"><input type="checkbox" id="set-whimsy" ${Whimsy.isEnabled() ? 'checked' : ''}> <span>Oak animations<br><span class="small muted">Swaying oaks, drifting autumn leaves, and motion cues.</span></span></label>
 			<fieldset><legend>Updates</legend>
 				<p id="update-status" role="status">Not checked yet.</p>
 				<pre class="update-notes small" id="update-notes" hidden></pre>
@@ -1269,7 +1332,12 @@
 	// ========================================================================
 
 	const ACTIONS = {
-		home: () => { scheduleCooldownRefresh(null); state.view = 'home'; state.folder = null; state.menuOpen = false; render(true); loadFolders(); },
+		home: (el) => {
+			if (state.view === 'home') Whimsy.burstLeaves(el, { count: 5, acorns: 0 });
+			scheduleCooldownRefresh(null); state.view = 'home'; state.folder = null; state.menuOpen = false; render(true); loadFolders();
+		},
+		'rustle-oak': (el) => Whimsy.rustle(el, { count: 8, acorns: 1 }),
+		breeze: (el) => { Whimsy.rustle(el, { count: 4, acorns: 0 }); Whimsy.breezeShower(11); },
 		'choose-folder': chooseFolder,
 		'reload-folders': loadFolders,
 		'open-folder': (el) => openFolder(el.dataset.path),
@@ -1347,6 +1415,7 @@
 		const t = ev.target;
 		if (t.name === 'hours') setHours(Autosave.normalizeHours(t.value));
 		else if (t.id === 'set-offline') setOffline(t.checked);
+		else if (t.id === 'set-whimsy') { Whimsy.setEnabled(t.checked); if (t.checked) Whimsy.burstLeaves(t, { count: 6, acorns: 1 }); }
 		else if (t.id === 'set-publish-default') { state.publishDefault = t.checked; localStorage.setItem(KEY_PUBLISH_DEFAULT, String(t.checked)); }
 		else if (t.name === 'range' && state.flow?.kind === 'export') { state.flow.range = t.value; showExport(); }
 		else if (t.id === 'ex-from') state.flow.from = t.value;
@@ -1438,6 +1507,11 @@
 	setInterval(() => { if (state.view === 'folder') refreshHead(); }, 30_000);
 
 	(async function boot() {
+		Whimsy.init();
+		const brandLeaf = $('brand-leaf');
+		if (brandLeaf) brandLeaf.innerHTML = Whimsy.LEAF_SVG;
+		const dropSlot = $('drop-oak-slot');
+		if (dropSlot) dropSlot.innerHTML = Whimsy.dropOakSvg();
 		render();
 		await setupDragDrop();
 		await loadFolders();

@@ -14,6 +14,7 @@
 		<button class="brand" type="button" data-action="home" aria-label="OAKe, all folders">
 			<img src="./logo.png" alt="" width="24" height="24" />
 			<span>OAKe</span>
+			<span class="brand-leaf" id="brand-leaf" aria-hidden="true"></span>
 		</button>
 		<div class="topbar-end">
 			<span class="pill" id="offline-pill" hidden>Offline mode</span>
@@ -28,6 +29,7 @@
 
 	<div class="drop-overlay" id="drop-overlay" hidden>
 		<div class="drop-card">
+			<div id="drop-oak-slot" aria-hidden="true"></div>
 			<h2>Drop it anywhere</h2>
 			<p>Drop a folder to protect it, or a file someone sent you to check it.</p>
 		</div>
@@ -40,6 +42,7 @@
 
 	<script src="./autosave.js"></script>
 	<script src="./status.js"></script>
+	<script src="./whimsy.js"></script>
 	<script src="./app.js"></script>
 </body>
 </html>
