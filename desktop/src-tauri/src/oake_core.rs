@@ -23,8 +23,10 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-/// Marks proofs whose timestamps cover the signing key and signature, not only the file fingerprint.
-const STAMP_VERSION: &str = "OAKe-stamp/v2";
+/// Marks proofs whose timestamps cover the signing key, the signature and the chain position.
+const STAMP_VERSION: &str = "OAKe-stamp/v3";
+/// Covers the signing key and signature but not the chain position. Still verified.
+const STAMP_VERSION_V2: &str = "OAKe-stamp/v2";
 /// Roots the timestamp authorities lead to. Same list as the website and the command-line tool.
 const TSA_ROOTS_PEM: &str = include_str!("../tsa-roots.pem");
 const SHA256_OID_BYTES: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
@@ -96,6 +98,11 @@ const OTS_CALENDARS: &[(&str, &str)] = &[
 ];
 
 static ULID_STATE: Mutex<(u64, [u8; 10])> = Mutex::new((0, [0u8; 10]));
+
+/// Tests that set OAKE_HOME share one process-wide variable, so every one of them
+/// (here and in `snapshot`) takes this lock for its whole run.
+#[cfg(test)]
+pub(crate) static HOME_LOCK: Mutex<()> = Mutex::new(());
 
 // ============================================================================
 // Public DTOs (JSON contracts for Tauri UI)
@@ -283,7 +290,7 @@ pub struct PushSummary {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredIdentityFile {
+pub(crate) struct StoredIdentityFile {
     pubkey: String,
     #[serde(rename = "privateKeyPem")]
     private_key_pem: String,
@@ -292,24 +299,24 @@ struct StoredIdentityFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredWorkspaceRecord {
+pub(crate) struct StoredWorkspaceRecord {
     path: String,
     added_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LocalIndexRow {
-    sequence: u64,
-    prev_entry_hash: String,
-    entry_hash: String,
-    entry_id: String,
-    artifact_hash: String,
-    canonicalization: String,
-    ots_status: String,
-    tsa_count: usize,
-    published_to: Option<String>,
-    bundle_path: String,
-    captured_ts: String,
+pub(crate) struct LocalIndexRow {
+    pub(crate) sequence: u64,
+    pub(crate) prev_entry_hash: String,
+    pub(crate) entry_hash: String,
+    pub(crate) entry_id: String,
+    pub(crate) artifact_hash: String,
+    pub(crate) canonicalization: String,
+    pub(crate) ots_status: String,
+    pub(crate) tsa_count: usize,
+    pub(crate) published_to: Option<String>,
+    pub(crate) bundle_path: String,
+    pub(crate) captured_ts: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,7 +372,7 @@ struct ChainRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LedgerEntry {
+pub(crate) struct LedgerEntry {
     entry_id: String,
     user_pubkey: String,
     artifact_hash: String,
@@ -412,22 +419,22 @@ struct OtsRateGuardState {
 // Paths, Time, Base64, ULID & Canonical JSON
 // ============================================================================
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-fn format_iso_millis(dt: DateTime<Utc>) -> String {
+pub(crate) fn format_iso_millis(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     format_iso_millis(Utc::now())
 }
 
-fn get_oake_home() -> Result<PathBuf, String> {
+pub(crate) fn get_oake_home() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("OAKE_HOME") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -444,7 +451,7 @@ fn get_oake_home() -> Result<PathBuf, String> {
 }
 
 /// Resolve a path typed by a person: trims it and expands a leading `~`.
-fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
+pub(crate) fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
     let trimmed = input.trim();
     if let Some(home) = home {
         if trimmed == "~" {
@@ -457,7 +464,7 @@ fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn clean_path_string(p: &Path) -> String {
+pub(crate) fn clean_path_string(p: &Path) -> String {
     let raw = p.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -468,7 +475,7 @@ fn clean_path_string(p: &Path) -> String {
     raw
 }
 
-fn normalize_rel_path(rel: &Path) -> String {
+pub(crate) fn normalize_rel_path(rel: &Path) -> String {
     rel.components()
         .filter_map(|c| match c {
             Component::Normal(os) => Some(os.to_string_lossy().to_string()),
@@ -498,7 +505,7 @@ fn resolve_safe_workspace_file(workspace_root: &Path, relative_path: &str) -> Re
     Ok(abs)
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let out = hasher.finalize();
@@ -507,7 +514,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     arr
 }
 
-fn sha256_prefixed(data: &[u8]) -> String {
+pub(crate) fn sha256_prefixed(data: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha256_bytes(data)))
 }
 
@@ -525,7 +532,7 @@ fn encode_40bits_base32(bytes: &[u8], offset: usize) -> String {
     out
 }
 
-fn generate_ulid_at(ts_ms: u64) -> String {
+pub(crate) fn generate_ulid_at(ts_ms: u64) -> String {
     let mut guard = ULID_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (ref mut last_ts, ref mut last_rand) = *guard;
 
@@ -639,7 +646,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn serialize_canonical_json(value: &Value) -> String {
+pub(crate) fn serialize_canonical_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => {
@@ -734,7 +741,7 @@ fn write_new_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut options.open(path)?, contents)
 }
 
-fn load_or_create_identity_internal() -> Result<(StoredIdentityFile, SigningKey, PathBuf), String> {
+pub(crate) fn load_or_create_identity_internal() -> Result<(StoredIdentityFile, SigningKey, PathBuf), String> {
     let oake_home = get_oake_home()?;
     fs::create_dir_all(&oake_home)
         .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
@@ -798,7 +805,7 @@ pub fn get_identity() -> Result<IdentityInfo, String> {
     })
 }
 
-fn sign_artifact_payload(
+pub(crate) fn sign_artifact_payload(
     signing_key: &SigningKey,
     artifact_hash: &str,
     canon: &str,
@@ -849,29 +856,68 @@ fn verify_ed25519_signature(
 // Canonicalization & File Classification
 // ============================================================================
 
-fn stamp_payload(hash: &str, canon: &str, client_ts: &str, pubkey: &str, signature: &str) -> String {
-    format!("{STAMP_VERSION}\n{hash}|{canon}|{client_ts}|{pubkey}|{signature}")
+/// The text that gets timestamped. Version 3 adds the chain position: sequence and previous entry hash.
+fn stamp_payload(
+    stamp: &str,
+    hash: &str,
+    canon: &str,
+    client_ts: &str,
+    pubkey: &str,
+    signature: &str,
+    chain: Option<(u64, &str)>,
+) -> String {
+    let base = format!("{hash}|{canon}|{client_ts}|{pubkey}|{signature}");
+    match chain {
+        Some((sequence, prev)) => format!("{stamp}\n{base}|{sequence}|{prev}"),
+        None => format!("{stamp}\n{base}"),
+    }
+}
+
+/// Same check as `hasChainPosition` in `cli/oake.mjs`.
+fn chain_position_is_valid(sequence: u64, prev_entry_hash: &str) -> bool {
+    sequence >= 1
+        && prev_entry_hash.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// The text a record's timestamps cover, for the stamp versions this tool knows.
+fn stamp_text(entry: &LedgerEntry) -> Result<String, String> {
+    let (hash, canon, ts, pubkey, sig) = (
+        &entry.artifact_hash,
+        &entry.canonicalization,
+        &entry.client_ts,
+        &entry.user_pubkey,
+        &entry.signature,
+    );
+    match entry.stamp.as_deref() {
+        Some(STAMP_VERSION_V2) => Ok(stamp_payload(STAMP_VERSION_V2, hash, canon, ts, pubkey, sig, None)),
+        Some(STAMP_VERSION) => {
+            let chain = &entry.chain;
+            if !chain_position_is_valid(chain.sequence, &chain.prev_entry_hash) {
+                return Err("This proof is missing its chain position".to_string());
+            }
+            Ok(stamp_payload(
+                STAMP_VERSION,
+                hash,
+                canon,
+                ts,
+                pubkey,
+                sig,
+                Some((chain.sequence, chain.prev_entry_hash.as_str())),
+            ))
+        }
+        _ => Err("This proof needs a newer version of OAKe (unknown timestamp version)".to_string()),
+    }
 }
 
 /// The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone.
 /// Same rule as `stampedDigest` in `cli/oake.mjs`.
 fn stamped_digest(entry: &LedgerEntry) -> Result<String, String> {
-    match entry.stamp.as_deref() {
-        None => Ok(entry.artifact_hash.clone()),
-        Some(STAMP_VERSION) => Ok(sha256_prefixed(
-            stamp_payload(
-                &entry.artifact_hash,
-                &entry.canonicalization,
-                &entry.client_ts,
-                &entry.user_pubkey,
-                &entry.signature,
-            )
-            .as_bytes(),
-        )),
-        Some(_) => {
-            Err("This proof needs a newer version of OAKe (unknown timestamp version)".to_string())
-        }
+    if entry.stamp.is_none() {
+        return Ok(entry.artifact_hash.clone());
     }
+    Ok(sha256_prefixed(stamp_text(entry)?.as_bytes()))
 }
 
 fn validate_canon_method(method: &str) -> Result<(), String> {
@@ -912,6 +958,9 @@ fn infer_artifact_kind(path: &Path) -> &'static str {
 }
 
 fn canonicalize_and_hash(file_path: &Path, canon_method: &str) -> Result<(String, u64), String> {
+    if canon_method == crate::snapshot::MANIFEST_CANON {
+        return Err("This proof covers a snapshot of a whole folder, not one file. Check it with a replay.".to_string());
+    }
     validate_canon_method(canon_method)?;
     let raw_bytes = fs::read(file_path)
         .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
@@ -1020,7 +1069,7 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 // Local .oake/index.jsonl & Bundle Reading/Writing
 // ============================================================================
 
-fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, String> {
+pub(crate) fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, String> {
     if !index_path.exists() {
         return Ok(Vec::new());
     }
@@ -1094,7 +1143,7 @@ const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Reads at most `limit` bytes, whatever size the archive claims.
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     reader
         .take(limit + 1)
@@ -1106,7 +1155,7 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
+pub(crate) fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
     let bytes = fs::read(bundle_path).ok()?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
     let entry_file = archive.by_name("entry.json").ok()?;
@@ -1115,7 +1164,7 @@ fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
 }
 
 /// Timestamp authorities, Bitcoin calendar and block recorded in a proof, for display.
-fn proof_summary(entry: Option<&LedgerEntry>) -> (Vec<String>, String, Option<u64>) {
+pub(crate) fn proof_summary(entry: Option<&LedgerEntry>) -> (Vec<String>, String, Option<u64>) {
     let Some(entry) = entry else {
         return (Vec::new(), String::new(), None);
     };
@@ -1174,9 +1223,15 @@ fn generate_verify_markdown(entry: &LedgerEntry) -> String {
     let explanation = if entry.stamp.is_none() {
         "The timestamps cover the file fingerprint only. They do not show which key had the file: anyone can sign the same fingerprint with another key.".to_string()
     } else {
+        let covered = if entry.stamp.as_deref() == Some(STAMP_VERSION) {
+            "the fingerprint, signing key, signature and chain position (sequence and previous entry hash)"
+        } else {
+            "the fingerprint, signing key and signature"
+        };
         format!(
-            "The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.\n\n```text\n{}\n```\n\nResult: `{}`",
-            stamp_payload(&entry.artifact_hash, &entry.canonicalization, &entry.client_ts, &entry.user_pubkey, &entry.signature),
+            "The timestamps cover {}: SHA-256 of these two lines, with no final newline.\n\n```text\n{}\n```\n\nResult: `{}`",
+            covered,
+            stamp_text(entry).unwrap_or_default(),
             digest
         )
     };
@@ -2383,7 +2438,7 @@ fn submit_blinded_digest_to_calendars(
 // Workspace Registry & Scanning
 // ============================================================================
 
-fn load_workspace_records() -> Result<Vec<StoredWorkspaceRecord>, String> {
+pub(crate) fn load_workspace_records() -> Result<Vec<StoredWorkspaceRecord>, String> {
     let oake_home = get_oake_home()?;
     let reg_path = oake_home.join("desktop-workspaces.json");
     if !reg_path.exists() {
@@ -2673,15 +2728,26 @@ fn scan_workspace_ref(path: &str) -> Result<WorkspaceScanResult, String> {
 // Anchor Files (Local Ed25519 + RFC 3161 TSAs + Batched OTS + .oake.zip)
 // ============================================================================
 
-struct PreparedFilePayload {
-    relative_path: String,
-    artifact_hash: String,
-    canonicalization: String,
-    client_ts: String,
-    signature: String,
+pub(crate) struct PreparedFilePayload {
+    pub(crate) relative_path: String,
+    pub(crate) artifact_hash: String,
+    pub(crate) canonicalization: String,
+    pub(crate) client_ts: String,
+    pub(crate) signature: String,
+    pub(crate) artifact_kind: String,
+    pub(crate) byte_size: u64,
+}
+
+/// Where one captured file sits in the chain. Fixed before its timestamps are requested,
+/// because version 3 timestamps cover the sequence and previous entry hash.
+struct ChainPlan {
+    entry_id: String,
+    received_ts: String,
+    sequence: u64,
+    prev_entry_hash: String,
+    entry_hash: String,
+    metadata: EntryMetadata,
     stamp_digest: String,
-    artifact_kind: String,
-    byte_size: u64,
 }
 
 pub fn anchor_files(
@@ -2711,8 +2777,7 @@ pub fn anchor_files(
         }
     }
 
-    let oake_home = get_oake_home()?;
-    let (identity, signing_key, _) = load_or_create_identity_internal()?;
+    let (_, signing_key, _) = load_or_create_identity_internal()?;
 
     let mut prepared = Vec::with_capacity(relative_paths.len());
     let mut seen_rel = HashSet::new();
@@ -2727,10 +2792,6 @@ pub fn anchor_files(
         let client_ts = now_iso();
         let signature = sign_artifact_payload(&signing_key, &artifact_hash, &canon, &client_ts);
         let artifact_kind = infer_artifact_kind(&abs).to_string();
-        let stamp_digest = sha256_prefixed(
-            stamp_payload(&artifact_hash, &canon, &client_ts, &identity.pubkey, &signature)
-                .as_bytes(),
-        );
 
         prepared.push(PreparedFilePayload {
             relative_path: rel,
@@ -2738,19 +2799,116 @@ pub fn anchor_files(
             canonicalization: canon,
             client_ts,
             signature,
-            stamp_digest,
             artifact_kind,
             byte_size,
         });
     }
 
+    anchor_prepared(&root_canon, clean_workspace, repo_name, prepared, note, offline)
+}
+
+/// Signs, timestamps and records already hashed payloads in the workspace's chain.
+/// Shared by file anchoring and snapshot anchoring.
+pub(crate) fn anchor_prepared(
+    root_canon: &Path,
+    clean_workspace: String,
+    repo_name: Option<String>,
+    prepared: Vec<PreparedFilePayload>,
+    note: Option<String>,
+    offline: bool,
+) -> Result<AnchorBatchResult, String> {
+    let oake_home = get_oake_home()?;
+    let (identity, _signing_key, _) = load_or_create_identity_internal()?;
     let empty_files: Vec<String> = prepared
         .iter()
         .filter(|p| p.byte_size == 0)
         .map(|p| p.relative_path.clone())
         .collect();
 
-    let leaf_hashes: Vec<String> = prepared.iter().map(|p| p.stamp_digest.clone()).collect();
+    // Each file's place in the chain is fixed before any timestamp is requested, because
+    // version 3 timestamps cover the sequence and previous entry hash.
+    let oake_dir = root_canon.join(".oake");
+    let proofs_dir = oake_dir.join("proofs");
+    let index_path = oake_dir.join("index.jsonl");
+    fs::create_dir_all(&proofs_dir)
+        .map_err(|e| format!("Failed to create {}: {}", proofs_dir.display(), e))?;
+
+    let existing_rows = read_local_index(&index_path)?;
+    let (mut head_seq, mut head_hash) = match existing_rows.last() {
+        Some(last) => (last.sequence, last.entry_hash.clone()),
+        None => (0, GENESIS_PREV_HASH.to_string()),
+    };
+
+    let clean_note = note
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+
+    let mut chain_plans: Vec<ChainPlan> = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        let ts_ms = now_ms();
+        let received_ts = Utc
+            .timestamp_millis_opt(ts_ms as i64)
+            .single()
+            .map(format_iso_millis)
+            .unwrap_or_else(now_iso);
+        let entry_id = generate_ulid_at(ts_ms);
+        let sequence = head_seq + 1;
+        let prev_entry_hash = head_hash.clone();
+        let path_hint = sha256_prefixed(item.relative_path.as_bytes());
+        let metadata = EntryMetadata {
+            repo: repo_name.clone(),
+            path_hint: Some(path_hint),
+            artifact_kind: Some(item.artifact_kind.clone()),
+            byte_size: Some(item.byte_size),
+            origin: Some("standalone-cli".to_string()),
+            note: clean_note.clone(),
+        };
+
+        let mut core_map = Map::new();
+        core_map.insert("entry_id".to_string(), json!(entry_id));
+        core_map.insert("sequence".to_string(), json!(sequence));
+        core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
+        core_map.insert("user_pubkey".to_string(), json!(identity.pubkey));
+        core_map.insert("artifact_hash".to_string(), json!(item.artifact_hash));
+        core_map.insert(
+            "canonicalization".to_string(),
+            json!(item.canonicalization),
+        );
+        core_map.insert("signature".to_string(), json!(item.signature));
+        core_map.insert("client_ts".to_string(), json!(item.client_ts));
+        core_map.insert("received_ts".to_string(), json!(received_ts));
+        core_map.insert("capture_source".to_string(), json!("manual"));
+        core_map.insert(
+            "metadata".to_string(),
+            serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
+        );
+        let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
+        let stamp_digest = sha256_prefixed(
+            stamp_payload(
+                STAMP_VERSION,
+                &item.artifact_hash,
+                &item.canonicalization,
+                &item.client_ts,
+                &identity.pubkey,
+                &item.signature,
+                Some((sequence, prev_entry_hash.as_str())),
+            )
+            .as_bytes(),
+        );
+        head_seq = sequence;
+        head_hash = entry_hash.clone();
+        chain_plans.push(ChainPlan {
+            entry_id,
+            received_ts,
+            sequence,
+            prev_entry_hash,
+            entry_hash,
+            metadata,
+            stamp_digest,
+        });
+    }
+
+    let leaf_hashes: Vec<String> = chain_plans.iter().map(|p| p.stamp_digest.clone()).collect();
     let (merkle_root, merkle_paths) = build_merkle_batch(&leaf_hashes)?;
 
     let mut batch_nonce16 = [0u8; 16];
@@ -2807,36 +2965,22 @@ pub fn anchor_files(
         }
     }
 
-    let oake_dir = root_canon.join(".oake");
-    let proofs_dir = oake_dir.join("proofs");
-    let index_path = oake_dir.join("index.jsonl");
-    fs::create_dir_all(&proofs_dir)
-        .map_err(|e| format!("Failed to create {}: {}", proofs_dir.display(), e))?;
-
-    let existing_rows = read_local_index(&index_path)?;
-    let (mut head_seq, mut head_hash) = match existing_rows.last() {
-        Some(last) => (last.sequence, last.entry_hash.clone()),
-        None => (0, GENESIS_PREV_HASH.to_string()),
-    };
-
-    let clean_note = note
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-
     let mut anchored_entries = Vec::with_capacity(prepared.len());
 
-    for item in &prepared {
-        let ts_ms = now_ms();
-        let received_ts = Utc
-            .timestamp_millis_opt(ts_ms as i64)
-            .single()
-            .map(format_iso_millis)
-            .unwrap_or_else(now_iso);
-        let entry_id = generate_ulid_at(ts_ms);
+    for (item, plan) in prepared.iter().zip(chain_plans) {
+        let ChainPlan {
+            entry_id,
+            received_ts,
+            sequence,
+            prev_entry_hash,
+            entry_hash,
+            metadata,
+            stamp_digest,
+        } = plan;
 
         let tsr_results = if let Some(ref http) = client {
             let (tokens, tsa_errs) =
-                stamp_digest_external_tsas(http, &entry_id, &item.stamp_digest);
+                stamp_digest_external_tsas(http, &entry_id, &stamp_digest);
             if tokens.is_empty() && !tsa_errs.is_empty() {
                 warnings.push(format!(
                     "External RFC 3161 TSAs unreachable for {}: {}",
@@ -2850,7 +2994,7 @@ pub fn anchor_files(
         };
 
         let merkle_path = merkle_paths
-            .get(&item.stamp_digest)
+            .get(&stamp_digest)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
@@ -2858,7 +3002,7 @@ pub fn anchor_files(
             live_ots_result
         {
             let blob = compose_live_calendar_ots_bytes(
-                &item.stamp_digest,
+                &stamp_digest,
                 merkle_path,
                 &batch_nonce16,
                 resp_bytes,
@@ -2880,7 +3024,7 @@ pub fn anchor_files(
                 batch_id
             );
             let blob = compose_provisional_ots_bytes(
-                &item.stamp_digest,
+                &stamp_digest,
                 merkle_path,
                 &batch_nonce16,
                 &provisional_uri,
@@ -2898,37 +3042,6 @@ pub fn anchor_files(
             (blob, rec)
         };
 
-        let sequence = head_seq + 1;
-        let prev_entry_hash = head_hash.clone();
-        let path_hint = sha256_prefixed(item.relative_path.as_bytes());
-        let metadata = EntryMetadata {
-            repo: repo_name.clone(),
-            path_hint: Some(path_hint),
-            artifact_kind: Some(item.artifact_kind.clone()),
-            byte_size: Some(item.byte_size),
-            origin: Some("standalone-cli".to_string()),
-            note: clean_note.clone(),
-        };
-
-        let mut core_map = Map::new();
-        core_map.insert("entry_id".to_string(), json!(entry_id));
-        core_map.insert("sequence".to_string(), json!(sequence));
-        core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
-        core_map.insert("user_pubkey".to_string(), json!(identity.pubkey));
-        core_map.insert("artifact_hash".to_string(), json!(item.artifact_hash));
-        core_map.insert(
-            "canonicalization".to_string(),
-            json!(item.canonicalization),
-        );
-        core_map.insert("signature".to_string(), json!(item.signature));
-        core_map.insert("client_ts".to_string(), json!(item.client_ts));
-        core_map.insert("received_ts".to_string(), json!(received_ts));
-        core_map.insert("capture_source".to_string(), json!("manual"));
-        core_map.insert(
-            "metadata".to_string(),
-            serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
-        );
-        let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
 
         let rfc3161_records: Vec<Rfc3161TokenRecord> =
             tsr_results.iter().map(|(rec, _, _)| rec.clone()).collect();
@@ -2979,9 +3092,6 @@ pub fn anchor_files(
             captured_ts: received_ts.clone(),
         };
         append_local_index_row(&index_path, &index_row)?;
-
-        head_seq = sequence;
-        head_hash = entry_hash;
 
         anchored_entries.push(AnchoredEntryResult {
             relative_path: item.relative_path.clone(),
@@ -3267,7 +3377,7 @@ fn verify_bundle_with_roots(
         .map_err(|e| format!("Invalid entry.json in bundle: {}", e))?;
 
     let stamp_digest = stamped_digest(&entry)?;
-    let key_bound = entry.stamp.is_some();
+    let key_bound = matches!(entry.stamp.as_deref(), Some(STAMP_VERSION_V2) | Some(STAMP_VERSION));
 
     let (signature_signed, signature_valid) = verify_ed25519_signature(
         &entry.user_pubkey,
@@ -3605,9 +3715,6 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
     })
 }
 
-/// Tests that point OAKE_HOME somewhere else take turns.
-#[cfg(test)]
-static OAKE_HOME_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod verdict_tests {
@@ -3658,7 +3765,7 @@ mod verdict_tests {
 
     #[test]
     fn offline_save_is_not_reported_as_verified() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-verdict-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -3819,7 +3926,7 @@ mod empty_file_and_guide_tests {
 
     #[test]
     fn saving_an_empty_file_is_reported_and_the_guide_names_real_files() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-empty-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -3880,6 +3987,7 @@ mod untrusted_input_tests {
 #[cfg(test)]
 mod stamp_tests {
     use super::*;
+
 
     // Made by the command-line tool, so these also check that the two agree.
     fn testdata(name: &str) -> PathBuf {
@@ -3977,7 +4085,7 @@ mod stamp_tests {
 
     #[test]
     fn saving_stamps_the_key_and_covers_notebook_outputs() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-stamp-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -3994,5 +4102,26 @@ mod stamp_tests {
         assert!(res.ots_digest_matches && res.key_bound);
         assert_ne!(res.stamp_digest, res.artifact_hash);
         assert_eq!(history.commits[0].stamp_digest, res.stamp_digest);
+    }
+
+    #[test]
+    fn a_saved_proof_fails_when_its_chain_position_is_changed() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("oake-chain-{}", generate_ulid_at(now_ms())));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        std::env::set_var("OAKE_HOME", tmp.join("home"));
+        fs::write(ws.join("paper.tex"), "draft").unwrap();
+        let saved = anchor_files(ws.to_string_lossy().into_owned(), vec!["paper.tex".to_string()], None, None, true).unwrap();
+        let bundle = ws.join(&saved.entries[0].bundle_path);
+        assert!(verify(&bundle, None).ots_digest_matches);
+        let sequence = saved.entries[0].sequence;
+        let moved = changed(&bundle, |e| e["chain"]["sequence"] = json!(sequence + 1));
+        let relinked = changed(&bundle, |e| e["chain"]["prev_entry_hash"] = json!(format!("sha256:{}", "ab".repeat(32))));
+        let moved_res = verify(&moved, None);
+        let relinked_res = verify(&relinked, None);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!moved_res.ots_digest_matches);
+        assert!(!relinked_res.ots_digest_matches);
     }
 }

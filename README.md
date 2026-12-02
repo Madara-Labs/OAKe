@@ -16,7 +16,7 @@ OAKe provides verifiable, offline-capable provenance proofs for research artifac
    - Path privacy: `sha256:` hashed path hints by default.
 
 2. **Dual RFC 3161 X.509 Trusted Timestamping Authorities (TSAs)**
-   - Timestamps cover a SHA-256 digest of the file fingerprint, signing key and signature (`OAKe-stamp/v2`), so a proof re-signed with another key fails. The authorities and calendars never receive the file fingerprint itself.
+   - Timestamps cover a SHA-256 digest of the file fingerprint, signing key, signature and the proof's place in its signing key's chain (`OAKe-stamp/v3`), so a proof re-signed with another key, or moved to another position in the chain, fails. The authorities and calendars never receive the file fingerprint itself.
    - **Primary EU TSA**: Asseco Certum (`http://time.certum.pl`).
    - **Secondary US TSA**: DigiCert Assured ID (`http://timestamp.digicert.com`; automatic failover to Sectigo UK `http://timestamp.sectigo.com`).
 
@@ -145,5 +145,7 @@ Configure these repository secrets in `Madara-Labs/OAKe` to enable automatic sig
 The holder of the signing key had this exact fingerprint stamped by the time printed as `timestamped`. It does not show who wrote the file.
 
 Proofs made before `OAKe-stamp/v2` still verify, but their timestamps cover the file fingerprint only: anyone holding such a proof can sign the same fingerprint with another key and keep the timestamps. `verify` reports this as `key binding : NONE`.
+
+Proofs made as `OAKe-stamp/v2` cover the signing key but not the chain position, so their timestamps do not show the order of entries. `verify` prints `chain order` only for `OAKe-stamp/v3` proofs.
 
 Token checks use the timestamp roots built into OAKe, as of the signing time. Revoked certificates are not detected. The command-line tool needs OpenSSL (not the LibreSSL that macOS ships; set `OAKE_OPENSSL` to choose a program) and accepts other roots with `--ca-file`. The desktop app uses Windows' own cryptography on Windows and OpenSSL elsewhere.

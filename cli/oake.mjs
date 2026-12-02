@@ -8,7 +8,12 @@ import zlib from 'node:zlib';
 
 const OAKE_PROTOCOL_VERSION = 'OAKe-v0.1';
 // Marks proofs whose timestamps cover the signing key and signature, not only the file fingerprint.
-const STAMP_VERSION = 'OAKe-stamp/v2';
+const STAMP_VERSION = 'OAKe-stamp/v3';
+// Version 2 covers the key and signature but not the chain position. Still verified.
+const STAMP_VERSION_V2 = 'OAKe-stamp/v2';
+// Key succession: an old key hands over to a new key. Both sign, and the pair is timestamped.
+const SUCCESSION_TYPE = 'OAKe-succession/v1';
+const SUCCESSION_STAMP = 'OAKe-succession-stamp/v1';
 const GENESIS_PREV_HASH =
 	'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const CANONICALIZATION_METHODS = ['raw-bytes/v1', 'text-normalized/v1', 'ipynb-cells/v1'];
@@ -426,15 +431,34 @@ function verifyEd25519Signature(userPubkey, signature, artifactHash, canonicaliz
 	return { signed: true, valid };
 }
 
+/** The text that gets timestamped, for the stamp versions this tool knows. */
+function stampedText(entry) {
+	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
+	const base = `${formatSigningPayload(artifact_hash, canonicalization, client_ts)}|${user_pubkey}|${signature}`;
+	if (entry.stamp === STAMP_VERSION_V2) return `${entry.stamp}\n${base}`;
+	const { sequence, prev_entry_hash } = entry.chain;
+	return `${entry.stamp}\n${base}|${sequence}|${prev_entry_hash}`;
+}
+
 /** The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone. */
 function stampedDigest(entry) {
 	if (entry.stamp === undefined) return String(entry.artifact_hash);
-	if (entry.stamp !== STAMP_VERSION) {
+	if (entry.stamp === STAMP_VERSION && !hasChainPosition(entry.chain)) {
+		throw new Error('This proof is missing its chain position');
+	}
+	if (entry.stamp !== STAMP_VERSION && entry.stamp !== STAMP_VERSION_V2) {
 		throw new Error('This proof needs a newer version of OAKe (unknown timestamp version)');
 	}
-	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
-	const payload = `${STAMP_VERSION}\n${formatSigningPayload(artifact_hash, canonicalization, client_ts)}|${user_pubkey}|${signature}`;
-	return `sha256:${sha256Hex(Buffer.from(payload, 'utf8'))}`;
+	return `sha256:${sha256Hex(Buffer.from(stampedText(entry), 'utf8'))}`;
+}
+
+function hasChainPosition(chain) {
+	return (
+		Number.isSafeInteger(chain?.sequence) &&
+		chain.sequence >= 1 &&
+		typeof chain.prev_entry_hash === 'string' &&
+		/^sha256:[0-9a-f]{64}$/.test(chain.prev_entry_hash)
+	);
 }
 
 function sha256Hex(buffer) {
@@ -1656,11 +1680,14 @@ function stampExplanation(entry) {
 	if (entry.stamp === undefined) {
 		return 'The timestamps cover the file fingerprint only. They do not show which key had the file: anyone can sign the same fingerprint with another key.';
 	}
-	return `The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.
+	const covered =
+		entry.stamp === STAMP_VERSION
+			? 'the fingerprint, signing key, signature and chain position (sequence and previous entry hash)'
+			: 'the fingerprint, signing key and signature';
+	return `The timestamps cover ${covered}: SHA-256 of these two lines, with no final newline.
 
 \`\`\`text
-${entry.stamp}
-${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}
+${stampedText(entry)}
 \`\`\`
 
 Result: \`${stampedDigest(entry)}\``;
@@ -1810,7 +1837,7 @@ function parseArgs(argv) {
 				if (
 					next !== undefined &&
 					!next.startsWith('-') &&
-					['canon', 'source', 'repo', 'commit', 'endpoint', 'dir', 'file', 'ca-file', 'o'].includes(key)
+					['canon', 'source', 'repo', 'commit', 'endpoint', 'dir', 'file', 'ca-file', 'to', 'o'].includes(key)
 				) {
 					flags[key] = next;
 					i++;
@@ -1845,6 +1872,7 @@ Usage:
   oake proof <entry_id> [-o <path.oake.zip>] [--endpoint <url>]
   oake verify <bundle.zip | sha256_or_entry_id> [--file <original_artifact>] [--canon ...] [--offline] [--online] [--endpoint <url>]
                   [--ca-file <roots.pem>]   trust these timestamp roots instead of the built-in ones
+  oake rotate-key --to <folder of the new key> [--offline] [--publish] [--endpoint <url>]
   oake settle [--poll] [--simulate] [--restamp] [--force] [--endpoint <url>]
   oake status [--dir <project_dir>] [--endpoint <url>]
   oake install --git [--dir <repo_dir>]
@@ -1990,10 +2018,41 @@ async function cmdCapture(positionals, flags, oakeHome) {
 	ensureDir(proofsDir);
 
 	const indexRows = readLocalIndex(indexPath);
-	let head = getLatestChainHead(indexRows);
+	const head = getLatestChainHead(indexRows);
 
-	for (const payload of payloads) payload.stamp = STAMP_VERSION;
-	const stampDigests = payloads.map(stampedDigest);
+	// Each entry's place in the chain is fixed before stamping, because version 3 timestamps cover it.
+	const plans = [];
+	let planHead = head;
+	for (const payload of payloads) {
+		payload.stamp = STAMP_VERSION;
+		const now = new Date();
+		const plan = {
+			payload,
+			receivedTs: now.toISOString(),
+			entryId: generateUlid(now.getTime()),
+			sequence: planHead.sequence + 1,
+			prevEntryHash: planHead.entry_hash,
+			cleanMetadata: { ...payload.metadata, origin: 'standalone-cli' }
+		};
+		plan.entryHash = computeEntryChainHash({
+			entry_id: plan.entryId,
+			sequence: plan.sequence,
+			prev_entry_hash: plan.prevEntryHash,
+			user_pubkey: payload.user_pubkey,
+			artifact_hash: payload.artifact_hash,
+			canonicalization: payload.canonicalization,
+			signature: payload.signature,
+			client_ts: payload.client_ts,
+			received_ts: plan.receivedTs,
+			capture_source: payload.capture_source,
+			metadata: plan.cleanMetadata
+		});
+		plans.push(plan);
+		planHead = { sequence: plan.sequence, entry_hash: plan.entryHash };
+	}
+	const stampDigests = plans.map(({ payload, sequence, prevEntryHash }) =>
+		stampedDigest({ ...payload, chain: { sequence, prev_entry_hash: prevEntryHash } })
+	);
 
 	// Build ONE local Merkle batch + 16-byte blinding nonce across all files in this capture invocation
 	const { rootHash, paths: merklePaths } = buildMerkleBatch(stampDigests);
@@ -2016,11 +2075,9 @@ async function cmdCapture(positionals, flags, oakeHome) {
 		}
 	}
 
-	for (const [index, payload] of payloads.entries()) {
+	for (const [index, plan] of plans.entries()) {
+		const { payload, receivedTs, entryId, sequence, prevEntryHash, cleanMetadata, entryHash } = plan;
 		const stampDigest = stampDigests[index];
-		const now = new Date();
-		const receivedTs = now.toISOString();
-		const entryId = generateUlid(now.getTime());
 
 		let tsrResults = [];
 		if (!offline) {
@@ -2070,23 +2127,6 @@ async function cmdCapture(positionals, flags, oakeHome) {
 				upgraded_ts: null
 			};
 		}
-
-		const sequence = head.sequence + 1;
-		const prevEntryHash = head.entry_hash;
-		const cleanMetadata = { ...payload.metadata, origin: 'standalone-cli' };
-		const entryHash = computeEntryChainHash({
-			entry_id: entryId,
-			sequence,
-			prev_entry_hash: prevEntryHash,
-			user_pubkey: payload.user_pubkey,
-			artifact_hash: payload.artifact_hash,
-			canonicalization: payload.canonicalization,
-			signature: payload.signature,
-			client_ts: payload.client_ts,
-			received_ts: receivedTs,
-			capture_source: payload.capture_source,
-			metadata: cleanMetadata
-		});
 
 		const entry = {
 			entry_id: entryId,
@@ -2139,12 +2179,204 @@ async function cmdCapture(positionals, flags, oakeHome) {
 			captured_ts: receivedTs
 		});
 
-		head = { sequence, entry_hash: entryHash };
-
 		console.log(
 			`Captured ${payload.artifact_hash} -> entry_id=${entryId} seq=#${sequence} tsas=${tsrResults.length} ots=${otsRecord.status} bundle=${relBundlePath}${publishedTo ? ` published=${publishedTo}` : ''}`
 		);
 	}
+}
+
+/** The text a key signs in a succession. The old key signs the handover, the new key signs the acceptance. */
+function successionText(role, from, to, createdTs) {
+	return `${SUCCESSION_TYPE} ${role}|${from}|${to}|${createdTs}`;
+}
+
+/** SHA-256 (hex) of the text a succession's timestamps cover. Same rule as `successionDigest` in `src/lib/succession.js`. */
+function successionDigestHex(succession) {
+	const { from_pubkey, to_pubkey, created_ts, from_signature, to_signature } = succession;
+	return sha256Hex(
+		Buffer.from(`${SUCCESSION_STAMP}\n${from_pubkey}|${to_pubkey}|${created_ts}|${from_signature}|${to_signature}`, 'utf8')
+	);
+}
+
+function signText(keyData, text) {
+	return `ed25519:${crypto.sign(null, Buffer.from(text, 'utf8'), keyData.privateKeyPem).toString('hex')}`;
+}
+
+function verifyEd25519Text(pubkey, signature, text) {
+	if (
+		typeof pubkey !== 'string' ||
+		!/^ed25519:[0-9a-f]{64}$/i.test(pubkey) ||
+		typeof signature !== 'string' ||
+		!/^ed25519:[0-9a-f]{128}$/i.test(signature)
+	) {
+		return false;
+	}
+	const keyObject = crypto.createPublicKey({
+		key: Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(pubkey.slice('ed25519:'.length), 'hex')]),
+		format: 'der',
+		type: 'spki'
+	});
+	return crypto.verify(null, Buffer.from(text, 'utf8'), keyObject, Buffer.from(signature.slice('ed25519:'.length), 'hex'));
+}
+
+async function submitSuccessionToEndpoint(zipBuffer, endpoint) {
+	const res = await fetchWithTimeout(
+		`${endpoint}/v1/successions`,
+		{ method: 'POST', headers: { 'Content-Type': 'application/oake-bundle+zip' }, body: zipBuffer },
+		15_000
+	);
+	const data = await res.json().catch(() => ({}));
+	if (!res.ok) {
+		throw new Error(`POST /v1/successions failed (${res.status}): ${data.error || res.statusText}`);
+	}
+	return data;
+}
+
+/** Hands this key over to the key in another OAKe folder. Both keys sign, and the pair is timestamped. */
+async function cmdRotateKey(flags, oakeHome) {
+	const successorHome = typeof flags.to === 'string' ? path.resolve(flags.to) : null;
+	if (!successorHome) {
+		throw new Error(
+			'Usage: oake rotate-key --to <folder of the new key> [--offline] [--publish] [--endpoint <url>]\nMake the new key first with: OAKE_HOME=<folder> oake init'
+		);
+	}
+	if (!fs.existsSync(getKeyFilePath(oakeHome))) throw new Error(`No key found in ${oakeHome}. Run oake init first.`);
+	if (!fs.existsSync(getKeyFilePath(successorHome))) {
+		throw new Error(`No key found in ${successorHome}. Make it first with: OAKE_HOME=${successorHome} oake init`);
+	}
+	const oldKey = JSON.parse(fs.readFileSync(getKeyFilePath(oakeHome), 'utf8'));
+	const newKey = JSON.parse(fs.readFileSync(getKeyFilePath(successorHome), 'utf8'));
+	if (oldKey.pubkey === newKey.pubkey) throw new Error('The new key is the same key as the current one. Choose another key.');
+
+	const createdTs = new Date().toISOString();
+	const succession = {
+		type: SUCCESSION_TYPE,
+		entry_id: generateUlid(),
+		from_pubkey: oldKey.pubkey,
+		to_pubkey: newKey.pubkey,
+		created_ts: createdTs,
+		from_signature: signText(oldKey, successionText('handover', oldKey.pubkey, newKey.pubkey, createdTs)),
+		to_signature: signText(newKey, successionText('accept', oldKey.pubkey, newKey.pubkey, createdTs)),
+		stamp: SUCCESSION_STAMP
+	};
+
+	const digest = `sha256:${successionDigestHex(succession)}`;
+	const offline = Boolean(flags.offline);
+	const tsaRes = offline ? { tokens: [], errors: [] } : await stampDigestExternalTsas(succession.entry_id, digest);
+	if (tsaRes.errors.length > 0 && tsaRes.tokens.length === 0) {
+		console.warn(`Warning: external RFC 3161 TSAs unreachable (${tsaRes.errors.join('; ')})`);
+	}
+
+	const { rootHash, paths: merklePaths } = buildMerkleBatch([digest]);
+	const batchNonce16 = crypto.randomBytes(16);
+	const batchId = `local-${generateUlid()}`;
+	const calendarDigest32 = crypto
+		.createHash('sha256')
+		.update(Buffer.concat([Buffer.from(rootHash.slice('sha256:'.length), 'hex'), batchNonce16]))
+		.digest();
+	const live = offline ? null : await submitBlindedDigestToCalendars(oakeHome, calendarDigest32);
+	const merklePath = merklePaths.get(digest) || [];
+	const otsBlob =
+		live && live.ok
+			? composeLiveCalendarOtsBytes(digest, merklePath, batchNonce16, live.responseBytes)
+			: composeProvisionalOtsBytes(digest, merklePath, batchNonce16, `https://alice.btc.calendar.opentimestamps.org/provisional/${batchId}`);
+
+	const entries = [{ name: 'succession.json', data: Buffer.from(`${JSON.stringify(succession, null, 2)}\n`, 'utf8') }];
+	for (const t of tsaRes.tokens) {
+		entries.push({ name: `rfc3161/${t.filename.replace(/^rfc3161\//, '')}`, data: t.tsrBytes });
+	}
+	entries.push({ name: 'proof.ots', data: otsBlob });
+	const zip = writeZipArchive(entries);
+
+	const dir = path.join(oakeHome, 'successions');
+	ensureDir(dir);
+	const outPath = path.join(dir, `${succession.entry_id}.oake-succession.zip`);
+	fs.writeFileSync(outPath, zip);
+	console.log(`Key handover recorded: ${oldKey.pubkey} -> ${newKey.pubkey}`);
+	console.log(`  saved       : ${outPath}`);
+	console.log(`  timestamps  : ${tsaRes.tokens.length} RFC 3161, ots=${live && live.ok ? 'pending' : 'provisional'}`);
+
+	if (flags.publish) {
+		const endpoint = resolveEndpoint(typeof flags.endpoint === 'string' ? flags.endpoint : undefined, oakeHome);
+		await submitSuccessionToEndpoint(zip, endpoint);
+		console.log(`  published   : ${endpoint}`);
+	}
+}
+
+/** Checks a key handover bundle: both signatures, the timestamped digest, and the timestamp tokens. */
+function verifySuccessionBundle(bundlePath, files, flags) {
+	const succession = JSON.parse(files.get('succession.json').toString('utf8'));
+	const handoverOk = verifyEd25519Text(
+		succession.from_pubkey,
+		succession.from_signature,
+		successionText('handover', succession.from_pubkey, succession.to_pubkey, succession.created_ts)
+	);
+	const acceptOk = verifyEd25519Text(
+		succession.to_pubkey,
+		succession.to_signature,
+		successionText('accept', succession.from_pubkey, succession.to_pubkey, succession.created_ts)
+	);
+	const digest = successionDigestHex(succession);
+	const otsBytes = files.get('proof.ots');
+	const otsCheck = otsBytes ? inspectOtsProof(otsBytes, `sha256:${digest}`) : null;
+	const otsOk = Boolean(otsCheck && otsCheck.validHeader && otsCheck.digestMatches);
+
+	const caFile = typeof flags['ca-file'] === 'string' ? path.resolve(flags['ca-file']) : null;
+	const tsrNames = Array.from(files.keys())
+		.filter((k) => k.startsWith('rfc3161/') && k.endsWith('.tsr'))
+		.sort();
+	const openssl = tsrNames.length > 0 ? findOpenSsl() : null;
+	const verifiedTimes = [];
+	const tsaFailures = [];
+	for (const name of openssl ? tsrNames : []) {
+		const buf = files.get(name);
+		if (!buf || buf[0] !== 0x30) continue;
+		const res = verifyCmsTsr(openssl, caFile, digest, buf);
+		if (res.ok) verifiedTimes.push(res.genTime);
+		else tsaFailures.push(name);
+	}
+
+	const signaturesOk = handoverOk && acceptOk;
+	// Same rule as `timeCheck` in `src/lib/succession.js`: the claimed time is checked against the timestamp.
+	const SKEW_MS = 10 * 60 * 1000;
+	const verifiedAt = verifiedTimes.length ? Math.min(...verifiedTimes.map((t) => Date.parse(t))) : null;
+	const claimedMs = Math.floor(Date.parse(succession.created_ts) / 1000) * 1000;
+	// Same strict form the ledger accepts: UTC, with a 'Z'. Anything else is not a time the rule can check.
+	const claimedValid = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/.test(succession.created_ts) && Number.isFinite(claimedMs);
+	let timeNote = 'not checked (no timestamp verified)';
+	let timeOk = true;
+	if (!claimedValid) {
+		timeOk = false;
+		timeNote = 'MISMATCH: claimed time is not a valid timestamp';
+	} else if (verifiedAt !== null) {
+		if (claimedMs > verifiedAt) {
+			timeOk = false;
+			timeNote = 'MISMATCH: claimed time is after the timestamp';
+		} else if (verifiedAt - claimedMs > SKEW_MS) {
+			timeOk = false;
+			timeNote = 'MISMATCH: claimed time is more than 10 minutes before the timestamp';
+		} else {
+			timeNote = 'OK, the claimed time matches the timestamp';
+		}
+	}
+	let verdict;
+	if (!signaturesOk || !otsCheck || !otsOk || tsaFailures.length > 0 || !timeOk) verdict = 'FAILED';
+	else if (verifiedTimes.length === 0) verdict = 'INCOMPLETE';
+	else verdict = 'VERIFIED';
+
+	const row = (label, value) => console.log(`  ${label.padEnd(19)} : ${value}`);
+	console.log(`Key handover bundle (${oneLine(bundlePath)}):`);
+	row('from', oneLine(succession.from_pubkey));
+	row('to', oneLine(succession.to_pubkey));
+	row('verified time', verifiedAt !== null ? new Date(verifiedAt).toISOString() + ' (from the timestamp)' : 'none verified');
+	row('claimed time', `${oneLine(succession.created_ts)} (written by the signer)`);
+	row('time check', timeNote);
+	row('handover signature', handoverOk ? 'VALID (old key)' : 'INVALID');
+	row('acceptance signature', acceptOk ? 'VALID (new key)' : 'INVALID');
+	row('proof.ots', otsCheck ? (otsCheck.validHeader ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}` : 'INVALID OTS header') : 'MISSING');
+	row('timestamps', `${verifiedTimes.length} verified${tsaFailures.length ? `, ${tsaFailures.length} failed` : ''}`);
+	row('verdict', verdict);
+	process.exitCode = { VERIFIED: 0, FAILED: 1, INCOMPLETE: 2 }[verdict];
 }
 
 function cmdLog(flags) {
@@ -2499,6 +2731,10 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		const zipBuffer = fs.readFileSync(bundlePath);
 		const files = readZipEntries(zipBuffer);
 
+		if (!files.has('entry.json') && files.has('succession.json')) {
+			verifySuccessionBundle(bundlePath, files, flags);
+			return;
+		}
 		const entryRaw = files.get('entry.json');
 		if (!entryRaw) {
 			throw new Error('Invalid proof bundle: missing entry.json');
@@ -2514,7 +2750,8 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		);
 
 		const stampDigest = stampedDigest(entry);
-		const keyBound = entry.stamp === STAMP_VERSION;
+		const keyBound = entry.stamp === STAMP_VERSION_V2 || entry.stamp === STAMP_VERSION;
+		const chainBound = entry.stamp === STAMP_VERSION;
 		const caFile = typeof flags['ca-file'] === 'string' ? path.resolve(flags['ca-file']) : null;
 		if (caFile && !fs.existsSync(caFile)) throw new Error(`Root file not found: ${flags['ca-file']}`);
 
@@ -2570,6 +2807,9 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		console.log(
 			`  key binding   : ${keyBound ? 'timestamps cover the signing key and signature' : 'NONE (older proof: timestamps date the file only, not who had it)'}`
 		);
+		if (chainBound) {
+			console.log('  chain order    : timestamps cover the sequence and previous entry');
+		}
 		console.log(
 			`  proof.ots     : ${otsBytes ? (otsCheck.validHeader ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}, steps=${otsCheck.steps}` : 'INVALID OTS header') : 'MISSING'}`
 		);
@@ -2820,6 +3060,9 @@ async function main() {
 			break;
 		case 'settle':
 			await cmdSettle(flags, oakeHome);
+			break;
+		case 'rotate-key':
+			await cmdRotateKey(flags, oakeHome);
 			break;
 		case 'status':
 			await cmdStatus(flags, oakeHome);

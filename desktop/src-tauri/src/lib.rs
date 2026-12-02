@@ -2,10 +2,15 @@ mod oake_core;
 mod updates;
 #[cfg(windows)]
 mod win_tsr;
+mod snapshot;
 
 use oake_core::{
     AnchorBatchResult, BundleVerifyResult, IdentityInfo, PushSummary, WorkspaceScanResult,
     WorkspaceSummary,
+};
+use snapshot::{
+    ReplayExportResult, ReplayVerifyResult, RestoreResult, SnapshotAnchorResult, SnapshotChanges,
+    SnapshotResult, SnapshotSummary,
 };
 
 /// Run blocking/network OAKe work on a dedicated OS thread outside the Tokio runtime
@@ -76,6 +81,53 @@ async fn push_workspace(workspace_path: String, endpoint: String) -> Result<Push
     run_on_worker_thread(move || oake_core::push_workspace(workspace_path, endpoint)).await
 }
 
+#[tauri::command]
+async fn snapshot_workspace(path: String) -> Result<SnapshotResult, String> {
+    run_on_worker_thread(move || snapshot::snapshot_workspace(path)).await
+}
+
+#[tauri::command]
+async fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
+    run_on_worker_thread(move || snapshot::list_snapshots(path)).await
+}
+
+#[tauri::command]
+async fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotChanges, String> {
+    run_on_worker_thread(move || snapshot::snapshot_changes(path, snapshot_id)).await
+}
+
+#[tauri::command]
+async fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorResult, String> {
+    run_on_worker_thread(move || snapshot::anchor_workspace(path, offline)).await
+}
+
+#[tauri::command]
+async fn restore_snapshot(
+    path: String,
+    snapshot_id: String,
+    destination: String,
+) -> Result<RestoreResult, String> {
+    run_on_worker_thread(move || snapshot::restore_snapshot(path, snapshot_id, destination)).await
+}
+
+#[tauri::command]
+async fn export_replay(
+    path: String,
+    from_snapshot_id: Option<String>,
+    to_snapshot_id: Option<String>,
+    destination_file: String,
+) -> Result<ReplayExportResult, String> {
+    run_on_worker_thread(move || {
+        snapshot::export_replay(path, from_snapshot_id, to_snapshot_id, destination_file)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> {
+    run_on_worker_thread(move || snapshot::verify_replay(replay_path)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -92,6 +144,13 @@ pub fn run() {
             push_workspace,
             updates::check_for_update,
             updates::install_update,
+            snapshot_workspace,
+            list_snapshots,
+            snapshot_changes,
+            anchor_workspace,
+            restore_snapshot,
+            export_replay,
+            verify_replay,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OAKe Desktop");

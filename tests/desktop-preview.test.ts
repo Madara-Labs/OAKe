@@ -11,7 +11,7 @@ const PORT = 3000 + Math.floor(Math.random() * 20000) + 20000;
 const stamped = (e: any) =>
 	crypto
 		.createHash('sha256')
-		.update(`OAKe-stamp/v2\n${e.artifact_hash}|${e.canonicalization}|${e.client_ts}|${e.user_pubkey}|${e.signature}`)
+		.update(`OAKe-stamp/v3\n${e.artifact_hash}|${e.canonicalization}|${e.client_ts}|${e.user_pubkey}|${e.signature}|${e.chain.sequence}|${e.chain.prev_entry_hash}`)
 		.digest('hex');
 
 describe('Desktop preview server saves and checks proofs like the other tools', () => {
@@ -46,7 +46,7 @@ describe('Desktop preview server saves and checks proofs like the other tools', 
 				const files = readZip(fs.readFileSync(bundle));
 				const entry = JSON.parse(files.get('entry.json')!.toString());
 				const digest = stamped(entry);
-				assert.equal(entry.stamp, 'OAKe-stamp/v2');
+				assert.equal(entry.stamp, 'OAKe-stamp/v3');
 				assert.equal(entry.canonicalization, 'raw-bytes/v1');
 				assert.equal(files.get('proof.ots')!.subarray(33, 65).toString('hex'), digest);
 				assert.match(files.get('VERIFY.md')!.toString(), new RegExp(`ots verify -d ${digest} proof\\.ots`));

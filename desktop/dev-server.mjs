@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { wrapMocks } from './dev-mock.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -34,7 +35,9 @@ const SKIP_EXTS = new Set(['.log', '.aux', '.pdf']);
 const CANONICALIZATION_METHODS = ['raw-bytes/v1', 'text-normalized/v1', 'ipynb-cells/v1'];
 const GENESIS_PREV_HASH =
 	'sha256:0000000000000000000000000000000000000000000000000000000000000000';
-const STAMP_VERSION = 'OAKe-stamp/v2';
+const STAMP_VERSION = 'OAKe-stamp/v3';
+const STAMP_VERSION_V2 = 'OAKe-stamp/v2';
+const KEY_BOUND_STAMPS = [STAMP_VERSION_V2, STAMP_VERSION];
 const SPKI_ED25519_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
@@ -363,15 +366,27 @@ function inferDefaultCanon(explicitCanon) {
 	return 'raw-bytes/v1';
 }
 
+/** The text that gets timestamped, for the stamp versions this server knows. */
+function stampedText(entry) {
+	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
+	const base = `${artifact_hash}|${canonicalization}|${client_ts}|${user_pubkey}|${signature}`;
+	if (entry.stamp === STAMP_VERSION_V2) return `${entry.stamp}\n${base}`;
+	const { sequence, prev_entry_hash } = entry.chain;
+	return `${entry.stamp}\n${base}|${sequence}|${prev_entry_hash}`;
+}
+
 /** The digest that gets timestamped. Same rule as `stampedDigest` in `cli/oake.mjs`. */
 function stampedDigest(entry) {
 	if (entry.stamp === undefined) return String(entry.artifact_hash);
-	if (entry.stamp !== STAMP_VERSION) {
+	if (entry.stamp === STAMP_VERSION) {
+		const seq = entry.chain?.sequence;
+		if (!Number.isSafeInteger(seq) || seq < 1 || typeof entry.chain?.prev_entry_hash !== 'string') {
+			throw new Error('This proof is missing its chain position');
+		}
+	} else if (entry.stamp !== STAMP_VERSION_V2) {
 		throw new Error('This proof needs a newer version of OAKe (unknown timestamp version)');
 	}
-	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
-	const payload = `${STAMP_VERSION}\n${artifact_hash}|${canonicalization}|${client_ts}|${user_pubkey}|${signature}`;
-	return `sha256:${sha256Hex(Buffer.from(payload, 'utf8'))}`;
+	return `sha256:${sha256Hex(Buffer.from(stampedText(entry), 'utf8'))}`;
 }
 
 function inferArtifactKind(filePath) {
@@ -595,7 +610,7 @@ function scanWorkspaceInternal(wsPath) {
 				client_ts: entry?.client_ts || row.captured_ts || null,
 				published_to: row.published_to || null,
 				bundle_path: absBundle,
-				stamp_digest: entry && (entry.stamp === undefined || entry.stamp === STAMP_VERSION) ? stampedDigest(entry) : row.artifact_hash,
+				stamp_digest: entry && (entry.stamp === undefined || KEY_BOUND_STAMPS.includes(entry.stamp)) ? stampedDigest(entry) : row.artifact_hash,
 				relative_bundle_path: relBundle,
 				path_label: resolvedLabel,
 				note: entry?.metadata?.note || notesMap[row.entry_id] || null
@@ -1086,11 +1101,10 @@ This bundle (\`application/oake-bundle+zip\`) is 100% self-contained.
 | \`ots.btc_block\` | \`${btcBlock}\` |
 | \`ots.btc_merkle_root\` | \`${btcRoot}\` |
 
-The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.
+The timestamps cover the fingerprint, signing key, signature and chain position (sequence and previous entry hash): SHA-256 of these two lines, with no final newline.
 
 \`\`\`text
-${entry.stamp}
-${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}
+${stampedText(entry)}
 \`\`\`
 
 \`\`\`bash
@@ -1245,7 +1259,7 @@ async function handleAnchorFiles(args) {
 	ensureDir(proofsDir);
 
 	const indexRows = readLocalIndex(indexPath);
-	let head =
+	const head =
 		indexRows.length === 0
 			? { sequence: 0, entry_hash: GENESIS_PREV_HASH }
 			: { sequence: indexRows[indexRows.length - 1].sequence, entry_hash: indexRows[indexRows.length - 1].entry_hash };
@@ -1283,8 +1297,39 @@ async function handleAnchorFiles(args) {
 		};
 	});
 
-	for (const payload of payloads) payload.stamp = STAMP_VERSION;
-	const stampDigests = payloads.map(stampedDigest);
+	// Each entry's place in the chain is fixed before stamping, because version 3 timestamps cover it.
+	const plans = [];
+	let planHead = head;
+	for (const payload of payloads) {
+		payload.stamp = STAMP_VERSION;
+		const now = new Date();
+		const plan = {
+			payload,
+			receivedTs: now.toISOString(),
+			entryId: generateUlid(now.getTime()),
+			sequence: planHead.sequence + 1,
+			prevEntryHash: planHead.entry_hash,
+			cleanMetadata: { ...payload.metadata, origin: 'oake-desktop' }
+		};
+		plan.entryHash = computeEntryChainHash({
+			entry_id: plan.entryId,
+			sequence: plan.sequence,
+			prev_entry_hash: plan.prevEntryHash,
+			user_pubkey: payload.user_pubkey,
+			artifact_hash: payload.artifact_hash,
+			canonicalization: payload.canonicalization,
+			signature: payload.signature,
+			client_ts: payload.client_ts,
+			received_ts: plan.receivedTs,
+			capture_source: payload.capture_source,
+			metadata: plan.cleanMetadata
+		});
+		plans.push(plan);
+		planHead = { sequence: plan.sequence, entry_hash: plan.entryHash };
+	}
+	const stampDigests = plans.map(({ payload, sequence, prevEntryHash }) =>
+		stampedDigest({ ...payload, chain: { sequence, prev_entry_hash: prevEntryHash } })
+	);
 	const { rootHash, paths: merklePaths } = buildMerkleBatch(stampDigests);
 	const batchNonce16 = crypto.randomBytes(16);
 	const batchId = `local-${generateUlid()}`;
@@ -1310,11 +1355,9 @@ async function handleAnchorFiles(args) {
 	const notesPath = path.join(oakeDir, 'notes.json');
 	const notesMap = readJsonSafe(notesPath, {});
 
-	for (const [index, payload] of payloads.entries()) {
+	for (const [index, plan] of plans.entries()) {
+		const { payload, receivedTs, entryId, sequence, prevEntryHash, cleanMetadata, entryHash } = plan;
 		const stampDigest = stampDigests[index];
-		const now = new Date();
-		const receivedTs = now.toISOString();
-		const entryId = generateUlid(now.getTime());
 
 		const tsrResults = offline ? [] : await stampDigestExternalTsas(entryId, stampDigest);
 		const merklePath = merklePaths.get(stampDigest) || [];
@@ -1347,23 +1390,6 @@ async function handleAnchorFiles(args) {
 				upgraded_ts: null
 			};
 		}
-
-		const sequence = head.sequence + 1;
-		const prevEntryHash = head.entry_hash;
-		const cleanMetadata = { ...payload.metadata, origin: 'oake-desktop' };
-		const entryHash = computeEntryChainHash({
-			entry_id: entryId,
-			sequence,
-			prev_entry_hash: prevEntryHash,
-			user_pubkey: payload.user_pubkey,
-			artifact_hash: payload.artifact_hash,
-			canonicalization: payload.canonicalization,
-			signature: payload.signature,
-			client_ts: payload.client_ts,
-			received_ts: receivedTs,
-			capture_source: payload.capture_source,
-			metadata: cleanMetadata
-		});
 
 		const entry = {
 			entry_id: entryId,
@@ -1406,7 +1432,6 @@ async function handleAnchorFiles(args) {
 		};
 		fs.appendFileSync(indexPath, `${JSON.stringify(row)}\n`, 'utf8');
 		if (cleanNote) notesMap[entryId] = cleanNote;
-		head = { sequence, entry_hash: entryHash };
 		createdEntries.push(entry);
 	}
 
@@ -1510,7 +1535,7 @@ async function handleVerifyBundle(args) {
 		client_ts: entry.client_ts,
 		signature_valid: sigCheck.valid,
 		signature_signed: sigCheck.signed,
-		key_bound: entry.stamp === STAMP_VERSION,
+		key_bound: KEY_BOUND_STAMPS.includes(entry.stamp),
 		stamp_digest: stampDigest,
 		file_matches: fileMatches,
 		ots_status: otsStatus,
@@ -1610,7 +1635,9 @@ const COMMAND_MAP = {
 	push_workspace: handlePushWorkspace,
 	upgrade_workspace: handleUpgradeWorkspace,
 	set_auto_snapshot: handleSetAutoSnapshot,
-	browse_directory: handleBrowseDirectory
+	browse_directory: handleBrowseDirectory,
+	// Snapshot / proof / replay commands (and the folder list they hang off) are mocked in memory.
+	...wrapMocks()
 };
 
 // ============================================================================
