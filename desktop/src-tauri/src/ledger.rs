@@ -86,6 +86,14 @@ impl BundleParts {
     pub(crate) fn entry_ots_status(&self) -> String {
         self.entry.ots.status.clone()
     }
+
+    /// Whether this proof file is the proof of `entry_id` for `artifact_hash` in `canonicalization`.
+    /// Proof files sit in the user's folder, so each one is checked against what this computer recorded.
+    pub(crate) fn is_proof_of(&self, entry_id: &str, artifact_hash: &str, canonicalization: &str) -> bool {
+        self.entry.entry_id == entry_id
+            && self.entry.artifact_hash.eq_ignore_ascii_case(artifact_hash)
+            && self.entry.canonicalization == canonicalization
+    }
 }
 
 pub(crate) fn read_bundle(bytes: &[u8]) -> Result<BundleParts, String> {
@@ -383,10 +391,19 @@ pub(crate) enum UpgradeResult {
 /// Moves a proof's Bitcoin part forward: a provisional proof is sent to a calendar, a
 /// pending one is checked for its Bitcoin attestation. The proof file is rewritten in place.
 /// Only the stamped digest (already public in the calendar's batch) is sent.
-pub(crate) fn upgrade_bundle(client: &Client, bundle_path: &Path) -> Result<UpgradeResult, String> {
+/// `expected` is (entry id, fingerprint, canonicalization): a file that isn't that proof is left alone.
+pub(crate) fn upgrade_bundle(
+    client: &Client,
+    bundle_path: &Path,
+    expected: (&str, &str, &str),
+) -> Result<UpgradeResult, String> {
     refuse_link(bundle_path)?;
     let bytes = fs::read(bundle_path).map_err(|e| format!("Failed to read proof: {}", e))?;
-    let BundleParts { mut entry, tokens, ots } = read_bundle(&bytes)?;
+    let parts = read_bundle(&bytes)?;
+    if !parts.is_proof_of(expected.0, expected.1, expected.2) {
+        return Err("This proof file belongs to a different proof".to_string());
+    }
+    let BundleParts { mut entry, tokens, ots } = parts;
     let oake_home = get_oake_home()?;
     let digest = stamped_digest(&entry)?;
 

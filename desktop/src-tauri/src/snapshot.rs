@@ -943,19 +943,17 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     let batch = anchor_prepared(&root, clean_path_string(&root), repo_name, vec![payload], Some(note), offline)?;
     let entry = batch.entries.first();
     if let Some(e) = entry {
-        let tsa_checked = checked_tokens(&root, &e.entry_id, &e.bundle_path);
-        append_trusted_anchor(
-            &store,
-            &TrustedAnchor {
-                manifest_hash: head.manifest_hash.clone(),
-                entry_id: e.entry_id.clone(),
-                bundle_path: e.bundle_path.clone(),
-                captured_ts: e.captured_ts.clone(),
-                tsa_count: e.tsa_count,
-                ots_status: e.ots_status.clone(),
-                tsa_checked: Some(tsa_checked),
-            },
-        )?;
+        let mut anchor = TrustedAnchor {
+            manifest_hash: head.manifest_hash.clone(),
+            entry_id: e.entry_id.clone(),
+            bundle_path: e.bundle_path.clone(),
+            captured_ts: e.captured_ts.clone(),
+            tsa_count: e.tsa_count,
+            ots_status: e.ots_status.clone(),
+            tsa_checked: None,
+        };
+        anchor.tsa_checked = Some(checked_tokens(&root, &anchor));
+        append_trusted_anchor(&store, &anchor)?;
     }
     Ok(SnapshotAnchorResult {
         anchored: entry.is_some(),
@@ -967,14 +965,17 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     })
 }
 
-/// Tokens in a proof file whose signature checks out. 0 if the file can't be read.
-fn checked_tokens(root: &Path, entry_id: &str, bundle_path: &str) -> usize {
-    confined_proof_path(root, entry_id, bundle_path)
-        .ok()
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|b| ledger::read_bundle(&b).ok())
-        .map(|parts| ledger::checked_token_count(&parts))
-        .unwrap_or(0)
+/// The proof file of an anchor, read from the user's folder, or `None` unless it really is
+/// that anchor's proof (same entry, same fingerprint, snapshot format).
+fn anchor_bundle(root: &Path, a: &TrustedAnchor) -> Option<(PathBuf, ledger::BundleParts)> {
+    let path = confined_proof_path(root, &a.entry_id, &a.bundle_path).ok()?;
+    let parts = ledger::read_bundle(&fs::read(&path).ok()?).ok()?;
+    parts.is_proof_of(&a.entry_id, &a.manifest_hash, MANIFEST_CANON).then_some((path, parts))
+}
+
+/// Tokens in an anchor's proof file whose signature checks out. 0 if the file isn't its proof.
+fn checked_tokens(root: &Path, a: &TrustedAnchor) -> usize {
+    anchor_bundle(root, a).map(|(_, parts)| ledger::checked_token_count(&parts)).unwrap_or(0)
 }
 
 pub fn folder_settings(path: String) -> Result<FolderSettings, String> {
@@ -1025,7 +1026,7 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
     // Anchors made before signatures were checked get checked once.
     let mut new_anchor_lines = Vec::new();
     for a in anchors.iter_mut().filter(|a| a.tsa_checked.is_none() && has_tokens(a)) {
-        a.tsa_checked = Some(checked_tokens(&root, &a.entry_id, &a.bundle_path));
+        a.tsa_checked = Some(checked_tokens(&root, a));
         new_anchor_lines.push(a.clone());
     }
 
@@ -1043,7 +1044,8 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
         let client = ledger::http_client()?;
         let now = now_ms();
         for a in &candidates {
-            let Ok(bundle) = confined_proof_path(&root, &a.entry_id, &a.bundle_path) else { continue };
+            // A proof file that isn't this anchor's proof is never upgraded or published.
+            let Some((bundle, _)) = anchor_bundle(&root, a) else { continue };
             let known = published.get(&a.entry_id).cloned();
             if known.as_ref().and_then(|p| p.ledger.as_ref()).and_then(|r| r.ots_status.as_deref()) == Some("upgraded") {
                 continue;
@@ -1051,7 +1053,7 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
             // Bitcoin: only for proofs already on the ledger, so a new proof is published first.
             let mut upgraded_to = None;
             if known.is_some() {
-                if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle) {
+                if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
                     upgraded_to = Some(status);
                 }
             }
@@ -1065,10 +1067,8 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
                 if result.published >= MAX_PUBLISH_PER_SYNC {
                     break;
                 }
-                let parts = match fs::read(&bundle).map_err(|e| e.to_string()).and_then(|b| ledger::read_bundle(&b)) {
-                    Ok(parts) => parts,
-                    Err(_) => continue,
-                };
+                // Read again: an upgrade may have just rewritten it.
+                let Some((_, parts)) = anchor_bundle(&root, a) else { continue };
                 let proof = ledger::public_bundle(&parts)?;
                 match ledger::post_witness(&client, &endpoint, &proof) {
                     Ok(reply) => {
@@ -1776,6 +1776,34 @@ mod tests {
         assert_eq!((problem.kind.as_str(), problem.retry_after_secs, r.unpublished), ("limit", Some(120), 1));
         assert_eq!(list_snapshots(wss.clone()).unwrap()[0].proof.public_seq, None);
         assert_eq!(fake.bodies.lock().unwrap().len(), 1);
+        std::env::remove_var("OAKE_LEDGER");
+    }
+
+    #[test]
+    fn a_proof_file_swapped_for_another_is_never_counted_or_published() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        // Another folder's genuine proof, copied over this folder's proof file.
+        let (other, other_anchor) = proven_folder(&tmp.path().join("other"));
+        let (wss, mut a) = proven_folder(&tmp.path().join("mine"));
+        let theirs = confined_proof_path(Path::new(&other), &other_anchor.entry_id, &other_anchor.bundle_path).unwrap();
+        let mine = confined_proof_path(Path::new(&wss), &a.entry_id, &a.bundle_path).unwrap();
+        fs::copy(&theirs, &mine).unwrap();
+        assert!(anchor_bundle(Path::new(&wss), &a).is_none());
+        assert_eq!(checked_tokens(Path::new(&wss), &a), 0);
+
+        // Even an anchor still waiting for its check stays unproven, and nothing is sent.
+        let store = open_store(&fs::canonicalize(&wss).unwrap()).unwrap();
+        a.tsa_checked = None;
+        append_trusted_anchor(&store, &a).unwrap();
+        let ok = (201, json!({"witnessed": true, "entry_id": a.entry_id, "seq": 41}).to_string());
+        let fake = fake_ledger(ok, "{}".to_string());
+        std::env::set_var("OAKE_LEDGER", &fake.url);
+        set_folder_publish(wss.clone(), true).unwrap();
+        let r = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!((r.published, r.unpublished), (0, 0));
+        assert!(fake.bodies.lock().unwrap().is_empty());
+        assert_eq!(list_snapshots(wss.clone()).unwrap()[0].proof.state, "saved");
         std::env::remove_var("OAKE_LEDGER");
     }
 
