@@ -1186,11 +1186,21 @@ fn append_local_index_row(index_path: &Path, row: &LocalIndexRow) -> Result<(), 
         ensure_real_dir(dir)?;
     }
     refuse_link(index_path)?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    // The check above can race with a link being swapped in, so the open itself refuses one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
         .open(index_path)
         .map_err(|e| format!("Failed to open {}: {}", index_path.display(), e))?;
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        _ => return Err(format!("{} is not a regular file. Remove it and try again.", index_path.display())),
+    }
     let line = format!(
         "{}\n",
         serde_json::to_string(row).map_err(|e| e.to_string())?
@@ -3912,6 +3922,12 @@ mod verdict_tests {
         write_local_index(&index, &rows).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
         assert!(!fs::symlink_metadata(&index).unwrap().file_type().is_symlink());
+
+        // Appending refuses a link too, also in the open itself (see the race note there).
+        fs::remove_file(&index).unwrap();
+        symlink(&victim, &index).unwrap();
+        assert!(append_local_index_row(&index, &rows[0]).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
     }
 }
 
