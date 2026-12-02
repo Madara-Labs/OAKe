@@ -220,10 +220,24 @@ fn valid_repo_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// Writes through a new temporary file, then renames it into place. The temporary file
+/// gets a fresh name and must not exist yet, so a planted file or symlink there is never
+/// written through, and the rename replaces a symlink at `path` rather than its target.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    let tmp = path.with_extension(format!("tmp-{}", generate_ulid_at(now_ms()).to_ascii_lowercase()));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}", tmp.display(), e));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write {}: {}", path.display(), e)
+    })
 }
 
 fn read_repo_id(root: &Path) -> Option<String> {
@@ -242,6 +256,10 @@ fn read_repo_id(root: &Path) -> Option<String> {
 fn open_store(root: &Path) -> Result<Store, String> {
     isolate_git();
     let oake_dir = root.join(".oake");
+    // A .oake that points elsewhere would make OAKe write outside the folder.
+    if fs::symlink_metadata(&oake_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a link to another place. Remove it and try again.", oake_dir.display()));
+    }
     fs::create_dir_all(&oake_dir)
         .map_err(|e| format!("Failed to create {}: {}", oake_dir.display(), e))?;
     let id_path = oake_dir.join("repo-id");
@@ -1507,6 +1525,37 @@ mod tests {
         fs::write(planted.join("a.txt"), "x").unwrap();
         snapshot_workspace(s(&planted)).unwrap();
         assert_ne!(id_of(&planted), "chosen-by-someone-else");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_planted_in_dot_oake_are_never_written_through() {
+        use std::os::unix::fs::symlink;
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+
+        // .oake/repo-id and the old fixed temporary name both point at another file.
+        let ws = tmp.path().join("received");
+        fs::create_dir_all(ws.join(".oake")).unwrap();
+        fs::write(ws.join("a.txt"), "x").unwrap();
+        symlink(&victim, ws.join(".oake/repo-id")).unwrap();
+        symlink(&victim, ws.join(".oake/repo-id.tmp")).unwrap();
+        snapshot_workspace(ws.to_string_lossy().to_string()).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!fs::symlink_metadata(ws.join(".oake/repo-id")).unwrap().file_type().is_symlink());
+
+        // A .oake that is itself a link is refused.
+        let other = tmp.path().join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        let ws2 = tmp.path().join("linked");
+        fs::create_dir_all(&ws2).unwrap();
+        fs::write(ws2.join("a.txt"), "x").unwrap();
+        symlink(&other, ws2.join(".oake")).unwrap();
+        assert!(snapshot_workspace(ws2.to_string_lossy().to_string()).is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
     }
 }
 
