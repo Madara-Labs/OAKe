@@ -255,6 +255,95 @@ function resolveProjectRoot(explicitDir) {
 	return findMarkerUpwards(cwd, '.oake') || findMarkerUpwards(cwd, '.git') || cwd;
 }
 
+// A folder's .oake can come from someone else (a shared or downloaded folder), so OAKe
+// never follows a link in it: a planted link could make OAKe read a device that never
+// ends, or append to or overwrite one of the user's files elsewhere.
+
+/** Creates `dir` if missing; refuses it if it is a link or not a folder. Parents are not created. */
+function ensureRealDir(dir) {
+	let st = null;
+	try {
+		st = fs.lstatSync(dir);
+	} catch {
+		try {
+			fs.mkdirSync(dir);
+			return;
+		} catch (err) {
+			if (err.code !== 'EEXIST') throw err;
+			st = fs.lstatSync(dir);
+		}
+	}
+	if (st.isSymbolicLink()) throw new Error(`${dir} is a link to another place. Remove it and try again.`);
+	if (!st.isDirectory()) throw new Error(`${dir} is not a folder. Remove it and try again.`);
+}
+
+/** Creates <root>/.oake and <root>/.oake/proofs, refusing either if it is a link. */
+function ensureLocalRepoDirs(projectRoot) {
+	const { oakeDir, proofsDir } = getLocalRepoPaths(projectRoot);
+	ensureRealDir(oakeDir);
+	ensureRealDir(proofsDir);
+}
+
+/** Refuses `file` if it exists and is a link or anything other than a regular file. */
+function refuseLink(file) {
+	let st;
+	try {
+		st = fs.lstatSync(file);
+	} catch {
+		return;
+	}
+	if (st.isSymbolicLink()) throw new Error(`${file} is a link to another place. Remove it and try again.`);
+	if (!st.isFile()) throw new Error(`${file} is not a regular file. Remove it and try again.`);
+}
+
+/** Refuses `dir` if it exists and is a link. */
+function refuseLinkedFolder(dir) {
+	try {
+		if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`${dir} is a link to another place. Remove it and try again.`);
+	} catch (err) {
+		if (err.code !== 'ENOENT') throw err;
+	}
+}
+
+/** True for a real directory, not a link to one. */
+function isRealDir(dir) {
+	try {
+		return fs.lstatSync(dir).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/** The *.oake.zip files directly in `proofsDir`, skipping links: a linked proof could be any file. */
+function listProofFiles(proofsDir) {
+	if (!isRealDir(proofsDir)) {
+		if (fs.existsSync(proofsDir)) throw new Error(`${proofsDir} is a link to another place. Remove it and try again.`);
+		return [];
+	}
+	return fs
+		.readdirSync(proofsDir, { withFileTypes: true })
+		.filter((d) => d.isFile() && d.name.endsWith('.oake.zip'))
+		.map((d) => d.name)
+		.sort()
+		.map((name) => path.join(proofsDir, name));
+}
+
+/**
+ * Writes through a new temporary file, then renames it into place. The temporary file gets a
+ * fresh name and must not exist yet ('wx'), so a planted file or link there is never written
+ * through, and the rename replaces a link at `file` rather than its target.
+ */
+function writeFileAtomic(file, data) {
+	const tmp = `${file}.tmp-${crypto.randomBytes(8).toString('hex')}`;
+	try {
+		fs.writeFileSync(tmp, data, { flag: 'wx' });
+		fs.renameSync(tmp, file);
+	} catch (err) {
+		fs.rmSync(tmp, { force: true });
+		throw err;
+	}
+}
+
 function getLocalRepoPaths(projectRoot) {
 	const oakeDir = path.join(projectRoot, '.oake');
 	const proofsDir = path.join(oakeDir, 'proofs');
@@ -1709,6 +1798,8 @@ function buildBundleZipBuffer(entry, tsrBlobs, otsBlob) {
 }
 
 function readLocalIndex(indexPath) {
+	refuseLinkedFolder(path.dirname(indexPath));
+	refuseLink(indexPath);
 	if (!fs.existsSync(indexPath)) return [];
 	const raw = fs.readFileSync(indexPath, 'utf8');
 	const rows = [];
@@ -1721,14 +1812,21 @@ function readLocalIndex(indexPath) {
 }
 
 function writeLocalIndex(indexPath, rows) {
-	ensureDir(path.dirname(indexPath));
+	ensureRealDir(path.dirname(indexPath));
 	const content = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : '');
-	fs.writeFileSync(indexPath, content, 'utf8');
+	writeFileAtomic(indexPath, content);
 }
 
 function appendLocalIndexRow(indexPath, row) {
-	ensureDir(path.dirname(indexPath));
-	fs.appendFileSync(indexPath, `${JSON.stringify(row)}\n`, 'utf8');
+	ensureRealDir(path.dirname(indexPath));
+	refuseLink(indexPath);
+	const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW = 0 } = fs.constants;
+	const fd = fs.openSync(indexPath, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o644);
+	try {
+		fs.writeSync(fd, `${JSON.stringify(row)}\n`);
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 
 function getLatestChainHead(rows) {
@@ -2015,7 +2113,7 @@ async function cmdCapture(positionals, flags, oakeHome) {
 	// Standalone Local-First Mode (.oake/ repository)
 	const projectRoot = resolveProjectRoot(typeof flags.dir === 'string' ? flags.dir : undefined);
 	const { proofsDir, indexPath } = getLocalRepoPaths(projectRoot);
-	ensureDir(proofsDir);
+	ensureLocalRepoDirs(projectRoot);
 
 	const indexRows = readLocalIndex(indexPath);
 	const head = getLatestChainHead(indexRows);
@@ -2156,7 +2254,7 @@ async function cmdCapture(positionals, flags, oakeHome) {
 
 		const bundleFilename = `${entryId}.oake.zip`;
 		const bundleAbsPath = path.join(proofsDir, bundleFilename);
-		fs.writeFileSync(bundleAbsPath, zipBuffer);
+		fs.writeFileSync(bundleAbsPath, zipBuffer, { flag: 'wx' });
 
 		let publishedTo = null;
 		if (publish) {
@@ -2433,14 +2531,8 @@ async function cmdPush(positionals, flags, oakeHome) {
 	const bundles = [];
 	if (explicitBundlePath) {
 		bundles.push(explicitBundlePath);
-	} else if (fs.existsSync(proofsDir)) {
-		const files = fs
-			.readdirSync(proofsDir)
-			.filter((name) => name.endsWith('.oake.zip'))
-			.sort();
-		for (const name of files) {
-			bundles.push(path.join(proofsDir, name));
-		}
+	} else {
+		bundles.push(...listProofFiles(proofsDir));
 	}
 
 	if (bundles.length === 0) {
@@ -2505,14 +2597,8 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 	const bundlePaths = [];
 	if (explicitBundlePath) {
 		bundlePaths.push(explicitBundlePath);
-	} else if (fs.existsSync(proofsDir)) {
-		const files = fs
-			.readdirSync(proofsDir)
-			.filter((name) => name.endsWith('.oake.zip'))
-			.sort();
-		for (const name of files) {
-			bundlePaths.push(path.join(proofsDir, name));
-		}
+	} else {
+		bundlePaths.push(...listProofFiles(proofsDir));
 	}
 
 	if (bundlePaths.length === 0) {
@@ -2570,7 +2656,7 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 					batch_id: submitRes.commitmentHex || item.entry.ots.batch_id
 				};
 				const updatedZip = buildBundleZipBuffer(item.entry, item.tsrBlobs, newOts);
-				fs.writeFileSync(item.bundlePath, updatedZip);
+				writeFileAtomic(item.bundlePath, updatedZip);
 
 				const row = indexRows.find((r) => r.entry_id === item.entry.entry_id);
 				if (row) {
@@ -2636,7 +2722,7 @@ async function cmdUpgrade(positionals, flags, oakeHome) {
 					upgraded_ts: upgradedTs
 				};
 				const updatedZip = buildBundleZipBuffer(item.entry, item.tsrBlobs, splicedOts);
-				fs.writeFileSync(item.bundlePath, updatedZip);
+				writeFileAtomic(item.bundlePath, updatedZip);
 
 				const row = indexRows.find((r) => r.entry_id === item.entry.entry_id);
 				if (row) {

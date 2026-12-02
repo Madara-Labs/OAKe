@@ -12,10 +12,10 @@
 //!   hashes no longer match and replay fails, by design.
 
 use crate::oake_core::{
-    anchor_prepared, clean_path_string, expand_user_path, format_iso_millis, generate_ulid_at,
+    anchor_prepared, clean_path_string, ensure_real_dir, expand_user_path, format_iso_millis, generate_ulid_at,
     get_oake_home, load_or_create_identity_internal, normalize_rel_path, now_iso, now_ms,
     read_limited, serialize_canonical_json, sha256_prefixed, sign_artifact_payload,
-    verify_bundle, PreparedFilePayload,
+    verify_bundle, write_atomic, PreparedFilePayload,
 };
 use git2::{ObjectType, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
@@ -220,28 +220,14 @@ fn valid_repo_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Writes through a new temporary file, then renames it into place. The temporary file
-/// gets a fresh name and must not exist yet, so a planted file or symlink there is never
-/// written through, and the rename replaces a symlink at `path` rather than its target.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp-{}", generate_ulid_at(now_ms()).to_ascii_lowercase()));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to write {}: {}", tmp.display(), e));
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to write {}: {}", path.display(), e)
-    })
-}
-
 fn read_repo_id(root: &Path) -> Option<String> {
-    let id = fs::read_to_string(root.join(".oake").join("repo-id")).ok()?;
+    let path = root.join(".oake").join("repo-id");
+    // Only a small regular file counts; a link or device there is ignored and replaced.
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    let id = fs::read_to_string(&path).ok()?;
     let id = id.trim();
     valid_repo_id(id).then(|| id.to_string())
 }
@@ -257,11 +243,7 @@ fn open_store(root: &Path) -> Result<Store, String> {
     isolate_git();
     let oake_dir = root.join(".oake");
     // A .oake that points elsewhere would make OAKe write outside the folder.
-    if fs::symlink_metadata(&oake_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!("{} is a link to another place. Remove it and try again.", oake_dir.display()));
-    }
-    fs::create_dir_all(&oake_dir)
-        .map_err(|e| format!("Failed to create {}: {}", oake_dir.display(), e))?;
+    ensure_real_dir(&oake_dir)?;
     let id_path = oake_dir.join("repo-id");
     let repos = get_oake_home()?.join("repos");
     let root_str = root.to_string_lossy().to_string();
