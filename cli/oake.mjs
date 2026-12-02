@@ -8,7 +8,9 @@ import zlib from 'node:zlib';
 
 const OAKE_PROTOCOL_VERSION = 'OAKe-v0.1';
 // Marks proofs whose timestamps cover the signing key and signature, not only the file fingerprint.
-const STAMP_VERSION = 'OAKe-stamp/v2';
+const STAMP_VERSION = 'OAKe-stamp/v3';
+// Version 2 covers the key and signature but not the chain position. Still verified.
+const STAMP_VERSION_V2 = 'OAKe-stamp/v2';
 const GENESIS_PREV_HASH =
 	'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const CANONICALIZATION_METHODS = ['raw-bytes/v1', 'text-normalized/v1', 'ipynb-cells/v1'];
@@ -426,15 +428,34 @@ function verifyEd25519Signature(userPubkey, signature, artifactHash, canonicaliz
 	return { signed: true, valid };
 }
 
+/** The text that gets timestamped, for the stamp versions this tool knows. */
+function stampedText(entry) {
+	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
+	const base = `${formatSigningPayload(artifact_hash, canonicalization, client_ts)}|${user_pubkey}|${signature}`;
+	if (entry.stamp === STAMP_VERSION_V2) return `${entry.stamp}\n${base}`;
+	const { sequence, prev_entry_hash } = entry.chain;
+	return `${entry.stamp}\n${base}|${sequence}|${prev_entry_hash}`;
+}
+
 /** The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone. */
 function stampedDigest(entry) {
 	if (entry.stamp === undefined) return String(entry.artifact_hash);
-	if (entry.stamp !== STAMP_VERSION) {
+	if (entry.stamp === STAMP_VERSION && !hasChainPosition(entry.chain)) {
+		throw new Error('This proof is missing its chain position');
+	}
+	if (entry.stamp !== STAMP_VERSION && entry.stamp !== STAMP_VERSION_V2) {
 		throw new Error('This proof needs a newer version of OAKe (unknown timestamp version)');
 	}
-	const { artifact_hash, canonicalization, client_ts, user_pubkey, signature } = entry;
-	const payload = `${STAMP_VERSION}\n${formatSigningPayload(artifact_hash, canonicalization, client_ts)}|${user_pubkey}|${signature}`;
-	return `sha256:${sha256Hex(Buffer.from(payload, 'utf8'))}`;
+	return `sha256:${sha256Hex(Buffer.from(stampedText(entry), 'utf8'))}`;
+}
+
+function hasChainPosition(chain) {
+	return (
+		Number.isSafeInteger(chain?.sequence) &&
+		chain.sequence >= 1 &&
+		typeof chain.prev_entry_hash === 'string' &&
+		/^sha256:[0-9a-f]{64}$/.test(chain.prev_entry_hash)
+	);
 }
 
 function sha256Hex(buffer) {
@@ -1656,11 +1677,14 @@ function stampExplanation(entry) {
 	if (entry.stamp === undefined) {
 		return 'The timestamps cover the file fingerprint only. They do not show which key had the file: anyone can sign the same fingerprint with another key.';
 	}
-	return `The timestamps cover the fingerprint, signing key and signature: SHA-256 of these two lines, with no final newline.
+	const covered =
+		entry.stamp === STAMP_VERSION
+			? 'the fingerprint, signing key, signature and chain position (sequence and previous entry hash)'
+			: 'the fingerprint, signing key and signature';
+	return `The timestamps cover ${covered}: SHA-256 of these two lines, with no final newline.
 
 \`\`\`text
-${entry.stamp}
-${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}
+${stampedText(entry)}
 \`\`\`
 
 Result: \`${stampedDigest(entry)}\``;
@@ -1990,10 +2014,41 @@ async function cmdCapture(positionals, flags, oakeHome) {
 	ensureDir(proofsDir);
 
 	const indexRows = readLocalIndex(indexPath);
-	let head = getLatestChainHead(indexRows);
+	const head = getLatestChainHead(indexRows);
 
-	for (const payload of payloads) payload.stamp = STAMP_VERSION;
-	const stampDigests = payloads.map(stampedDigest);
+	// Each entry's place in the chain is fixed before stamping, because version 3 timestamps cover it.
+	const plans = [];
+	let planHead = head;
+	for (const payload of payloads) {
+		payload.stamp = STAMP_VERSION;
+		const now = new Date();
+		const plan = {
+			payload,
+			receivedTs: now.toISOString(),
+			entryId: generateUlid(now.getTime()),
+			sequence: planHead.sequence + 1,
+			prevEntryHash: planHead.entry_hash,
+			cleanMetadata: { ...payload.metadata, origin: 'standalone-cli' }
+		};
+		plan.entryHash = computeEntryChainHash({
+			entry_id: plan.entryId,
+			sequence: plan.sequence,
+			prev_entry_hash: plan.prevEntryHash,
+			user_pubkey: payload.user_pubkey,
+			artifact_hash: payload.artifact_hash,
+			canonicalization: payload.canonicalization,
+			signature: payload.signature,
+			client_ts: payload.client_ts,
+			received_ts: plan.receivedTs,
+			capture_source: payload.capture_source,
+			metadata: plan.cleanMetadata
+		});
+		plans.push(plan);
+		planHead = { sequence: plan.sequence, entry_hash: plan.entryHash };
+	}
+	const stampDigests = plans.map(({ payload, sequence, prevEntryHash }) =>
+		stampedDigest({ ...payload, chain: { sequence, prev_entry_hash: prevEntryHash } })
+	);
 
 	// Build ONE local Merkle batch + 16-byte blinding nonce across all files in this capture invocation
 	const { rootHash, paths: merklePaths } = buildMerkleBatch(stampDigests);
@@ -2016,11 +2071,9 @@ async function cmdCapture(positionals, flags, oakeHome) {
 		}
 	}
 
-	for (const [index, payload] of payloads.entries()) {
+	for (const [index, plan] of plans.entries()) {
+		const { payload, receivedTs, entryId, sequence, prevEntryHash, cleanMetadata, entryHash } = plan;
 		const stampDigest = stampDigests[index];
-		const now = new Date();
-		const receivedTs = now.toISOString();
-		const entryId = generateUlid(now.getTime());
 
 		let tsrResults = [];
 		if (!offline) {
@@ -2070,23 +2123,6 @@ async function cmdCapture(positionals, flags, oakeHome) {
 				upgraded_ts: null
 			};
 		}
-
-		const sequence = head.sequence + 1;
-		const prevEntryHash = head.entry_hash;
-		const cleanMetadata = { ...payload.metadata, origin: 'standalone-cli' };
-		const entryHash = computeEntryChainHash({
-			entry_id: entryId,
-			sequence,
-			prev_entry_hash: prevEntryHash,
-			user_pubkey: payload.user_pubkey,
-			artifact_hash: payload.artifact_hash,
-			canonicalization: payload.canonicalization,
-			signature: payload.signature,
-			client_ts: payload.client_ts,
-			received_ts: receivedTs,
-			capture_source: payload.capture_source,
-			metadata: cleanMetadata
-		});
 
 		const entry = {
 			entry_id: entryId,
@@ -2138,8 +2174,6 @@ async function cmdCapture(positionals, flags, oakeHome) {
 			bundle_path: relBundlePath,
 			captured_ts: receivedTs
 		});
-
-		head = { sequence, entry_hash: entryHash };
 
 		console.log(
 			`Captured ${payload.artifact_hash} -> entry_id=${entryId} seq=#${sequence} tsas=${tsrResults.length} ots=${otsRecord.status} bundle=${relBundlePath}${publishedTo ? ` published=${publishedTo}` : ''}`
@@ -2514,7 +2548,8 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		);
 
 		const stampDigest = stampedDigest(entry);
-		const keyBound = entry.stamp === STAMP_VERSION;
+		const keyBound = entry.stamp === STAMP_VERSION_V2 || entry.stamp === STAMP_VERSION;
+		const chainBound = entry.stamp === STAMP_VERSION;
 		const caFile = typeof flags['ca-file'] === 'string' ? path.resolve(flags['ca-file']) : null;
 		if (caFile && !fs.existsSync(caFile)) throw new Error(`Root file not found: ${flags['ca-file']}`);
 
@@ -2570,6 +2605,9 @@ async function cmdVerify(positionals, flags, oakeHome) {
 		console.log(
 			`  key binding   : ${keyBound ? 'timestamps cover the signing key and signature' : 'NONE (older proof: timestamps date the file only, not who had it)'}`
 		);
+		if (chainBound) {
+			console.log('  chain order    : timestamps cover the sequence and previous entry');
+		}
 		console.log(
 			`  proof.ots     : ${otsBytes ? (otsCheck.validHeader ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}, steps=${otsCheck.steps}` : 'INVALID OTS header') : 'MISSING'}`
 		);

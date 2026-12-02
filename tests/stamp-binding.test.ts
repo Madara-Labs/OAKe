@@ -14,11 +14,13 @@ const NETWORK = pathToFileURL(path.resolve('tests/helpers/fake-network.mjs')).hr
 const SAMPLE = path.resolve('tests/fixtures/sample.oake.zip');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-binding-'));
 
-/** The digest a version 2 proof timestamps, written out here so the tool cannot define it for us. */
+/** The digest a version 3 proof timestamps, written out here so the tool cannot define it for us. */
 const stamped = (e: any) =>
 	crypto
 		.createHash('sha256')
-		.update(`OAKe-stamp/v2\n${e.artifact_hash}|${e.canonicalization}|${e.client_ts}|${e.user_pubkey}|${e.signature}`)
+		.update(
+			`OAKe-stamp/v3\n${e.artifact_hash}|${e.canonicalization}|${e.client_ts}|${e.user_pubkey}|${e.signature}|${e.chain.sequence}|${e.chain.prev_entry_hash}`
+		)
 		.digest('hex');
 
 function resign(entry: any) {
@@ -66,7 +68,7 @@ describe('timestamps cover the signing key', () => {
 	it('stamps a digest of the fingerprint, key and signature', () => {
 		const files = proof.files();
 		const entry = entryOf(files);
-		assert.equal(entry.stamp, 'OAKe-stamp/v2');
+		assert.equal(entry.stamp, 'OAKe-stamp/v3');
 		assert.equal(otsDigest(files), stamped(entry));
 		assert.match(files.get('VERIFY.md')!.toString(), new RegExp(`-digest ${stamped(entry)} `));
 		assert.match(files.get('VERIFY.md')!.toString(), new RegExp(`ots verify -d ${stamped(entry)} proof\\.ots`));
@@ -84,6 +86,24 @@ describe('timestamps cover the signing key', () => {
 		assert.equal(res.status, 1, res.stdout);
 		assert.match(res.stdout, /verdict\s+: FAILED/);
 		assert.doesNotMatch(res.stdout, /timestamped\s+:/);
+	});
+
+	it('fails a proof whose chain position was changed', () => {
+		const res = verify(ws.save('moved.oake.zip', changeEntry(fs.readFileSync(proof.bundle), (e) => (e.chain.sequence += 1))));
+		assert.equal(res.status, 1, res.stdout);
+		assert.match(res.stdout, /verdict\s+: FAILED/);
+	});
+
+	it('fails a proof whose previous entry hash was changed', () => {
+		const other = `sha256:${'ab'.repeat(32)}`;
+		const res = verify(ws.save('relinked.oake.zip', changeEntry(fs.readFileSync(proof.bundle), (e) => (e.chain.prev_entry_hash = other))));
+		assert.equal(res.status, 1, res.stdout);
+		assert.match(res.stdout, /verdict\s+: FAILED/);
+	});
+
+	it('says that the timestamps cover the chain position', () => {
+		const res = verify(proof.bundle);
+		assert.match(res.stdout, /chain order\s+: timestamps cover the sequence and previous entry/);
 	});
 
 	it('fails a proof with the version marker removed', () => {
