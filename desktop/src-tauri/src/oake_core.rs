@@ -3969,8 +3969,6 @@ mod untrusted_input_tests {
 mod stamp_tests {
     use super::*;
 
-    /// Tests that set OAKE_HOME share one process-wide variable, so they take turns.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // Made by the command-line tool, so these also check that the two agree.
     fn testdata(name: &str) -> PathBuf {
@@ -4089,7 +4087,7 @@ mod stamp_tests {
 
     #[test]
     fn a_saved_proof_fails_when_its_chain_position_is_changed() {
-        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-chain-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
