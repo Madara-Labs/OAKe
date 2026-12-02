@@ -12,7 +12,7 @@ schedule is due, `anchor_workspace` then `sync_proofs`; otherwise `sync_proofs` 
 waiting to be published (after a problem, no sooner than its retry time) or, every 30 min, while
 a published proof waits for Bitcoin. "Prove now" in the folder view (and folder menu) runs the same
 `anchor_workspace` → `sync_proofs` flow on demand, resets the folder's scheduled interval, and enforces
-a 1-minute UI cooldown between manual proofs. Nothing that goes over the network runs in offline mode.
+a 1-minute UI cooldown after any proof (matching the backend's 60 s OpenTimestamps calendar cooldown). Nothing that goes over the network runs in offline mode.
 
 | Command | Args | Used for |
 |---|---|---|

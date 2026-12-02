@@ -187,6 +187,12 @@ describe('Desktop UI wording', () => {
 		assert.match(app, /data-action="prove-now"[^>]*>Prove now<\/button>/);
 		assert.doesNotMatch(app, /data-action="prove-now"[^>]*>[^<]*timestamp/i);
 	});
+
+	it('records the 1-minute cooldown after automatic calendar proofs too, and notes provisional Bitcoin status', () => {
+		const app = fs.readFileSync('desktop/ui/app.js', 'utf8');
+		assert.match(app, /if \(manual \|\| anchorRes\?\.ots_status !== 'provisional'\)/);
+		assert.match(app, /Bitcoin couldn’t be submitted yet — OAKe will try again later\./);
+	});
 });
 
 describe('Desktop preview mock', () => {

@@ -741,7 +741,9 @@
 				return;
 			}
 			const now = Date.now();
-			if (manual) {
+			// Any proof that submitted to an OTS calendar shares the backend's 60 s calendar cooldown;
+			// manual proofs always start the 1-minute UI cooldown so users can't spam Prove now.
+			if (manual || anchorRes?.ots_status !== 'provisional') {
 				state.manualLast = now;
 				localStorage.setItem(KEY_MANUAL_LAST, String(now));
 			}
@@ -763,6 +765,9 @@
 				const latest = Status.newestProven(snapsOf(path));
 				const whenLabel = latest?.proof?.anchored_at ? fmtShort(latest.proof.anchored_at) : '';
 				const prefix = whenLabel ? `Proven ${whenLabel}.` : 'Proven.';
+				const btcLater = anchorRes?.ots_status === 'provisional'
+					? ' Bitcoin couldn’t be submitted yet — OAKe will try again later.'
+					: '';
 				if (info.publish === true) {
 					if (info.problem?.step === 'publish') {
 						const retryTime = info.problem.retryAt ? fmtClock(new Date(info.problem.retryAt).toISOString()) : '';
@@ -773,12 +778,12 @@
 								: `${prefix} Not published yet — OAKe will try again later.`
 						};
 					} else if (latest?.proof?.public_url) {
-						outcome = { kind: 'info', text: `${prefix} Public record published.` };
+						outcome = { kind: 'info', text: `${prefix} Public record published.${btcLater}` };
 					} else {
-						outcome = { kind: 'info', text: `${prefix} Kept on this computer.` };
+						outcome = { kind: 'info', text: `${prefix} Kept on this computer.${btcLater}` };
 					}
 				} else {
-					outcome = { kind: 'info', text: `${prefix} Kept on this computer.` };
+					outcome = { kind: 'info', text: `${prefix} Kept on this computer.${btcLater}` };
 				}
 			}
 		} finally {

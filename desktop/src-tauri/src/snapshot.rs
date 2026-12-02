@@ -280,12 +280,35 @@ fn read_repo_id(root: &Path) -> Option<String> {
     valid_repo_id(id).then(|| id.to_string())
 }
 
+fn find_store_by_root(repos: &Path, root_str: &str) -> Option<String> {
+    let entries = fs::read_dir(repos).ok()?;
+    let mut matches: Vec<(usize, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !valid_repo_id(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        if fs::read_to_string(dir.join("root")).ok().as_deref() == Some(root_str) {
+            let count = fs::read_to_string(dir.join("snapshots.jsonl"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            matches.push((count, name));
+        }
+    }
+    matches.sort();
+    matches.pop().map(|(_, id)| id)
+}
+
 /// Which store a folder uses. The folder's own `.oake/repo-id` is only a hint, since
 /// anyone can write it and copying a folder copies it. Each store records the folder
 /// it belongs to (`<store>/root`), and the hint is used only when:
 /// - this computer made that store, and
 /// - the store belongs to this folder, or its folder has moved here (the old place
 ///   no longer names this store).
+/// If the hint doesn't match a store in this `OAKE_HOME` (for example `.oake/repo-id`
+/// was deleted or overwritten while testing with another `OAKE_HOME`), we still
+/// reconnect to an existing store in this `OAKE_HOME` whose `root` is this exact path.
 /// Otherwise, for example for a copy of a protected folder, the folder gets a new store.
 fn open_store(root: &Path) -> Result<Store, String> {
     isolate_git();
@@ -301,11 +324,17 @@ fn open_store(root: &Path) -> Result<Store, String> {
     });
     let repo_id = match reuse {
         Some(id) => id,
-        None => {
-            let fresh = generate_ulid_at(now_ms()).to_ascii_lowercase();
-            write_atomic(&id_path, format!("{}\n", fresh).as_bytes())?;
-            fresh
-        }
+        None => match find_store_by_root(&repos, &root_str) {
+            Some(existing) => {
+                write_atomic(&id_path, format!("{}\n", existing).as_bytes())?;
+                existing
+            }
+            None => {
+                let fresh = generate_ulid_at(now_ms()).to_ascii_lowercase();
+                write_atomic(&id_path, format!("{}\n", fresh).as_bytes())?;
+                fresh
+            }
+        },
     };
     let dir = repos.join(&repo_id);
     fs::create_dir_all(dir.join("manifests"))
@@ -2016,6 +2045,19 @@ mod tests {
         fs::write(planted.join("a.txt"), "x").unwrap();
         snapshot_workspace(s(&planted)).unwrap();
         assert_ne!(id_of(&planted), "chosen-by-someone-else");
+
+        // Re-opening a folder in its original OAKE_HOME recovers its history even if
+        // another OAKE_HOME (e.g. a temp test home) overwrote .oake/repo-id in between.
+        let main_home = tmp.path().join("home");
+        let temp_home = tmp.path().join("temp-home");
+        std::env::set_var("OAKE_HOME", &temp_home);
+        snapshot_workspace(s(&moved)).unwrap();
+        let temp_id = id_of(&moved);
+        assert_ne!(temp_id, first_id);
+
+        std::env::set_var("OAKE_HOME", &main_home);
+        assert_eq!(list_snapshots(s(&moved)).unwrap().len(), 2);
+        assert_eq!(id_of(&moved), first_id);
     }
 
     #[cfg(unix)]
