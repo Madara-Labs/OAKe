@@ -2341,9 +2341,14 @@ function verifySuccessionBundle(bundlePath, files, flags) {
 	const SKEW_MS = 10 * 60 * 1000;
 	const verifiedAt = verifiedTimes.length ? Math.min(...verifiedTimes.map((t) => Date.parse(t))) : null;
 	const claimedMs = Math.floor(Date.parse(succession.created_ts) / 1000) * 1000;
+	// Same strict form the ledger accepts: UTC, with a 'Z'. Anything else is not a time the rule can check.
+	const claimedValid = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/.test(succession.created_ts) && Number.isFinite(claimedMs);
 	let timeNote = 'not checked (no timestamp verified)';
 	let timeOk = true;
-	if (verifiedAt !== null) {
+	if (!claimedValid) {
+		timeOk = false;
+		timeNote = 'MISMATCH: claimed time is not a valid timestamp';
+	} else if (verifiedAt !== null) {
 		if (claimedMs > verifiedAt) {
 			timeOk = false;
 			timeNote = 'MISMATCH: claimed time is after the timestamp';
