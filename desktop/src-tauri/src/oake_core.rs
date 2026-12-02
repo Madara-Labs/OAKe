@@ -1069,7 +1069,82 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 // Local .oake/index.jsonl & Bundle Reading/Writing
 // ============================================================================
 
+// A folder's .oake can come from someone else (a shared or downloaded folder), so OAKe
+// never follows a link in it: a planted link could make OAKe read a device that never
+// ends, or append to or overwrite one of the user's files elsewhere.
+
+/// Creates `dir` if it is missing. Refuses it if it is a link or not a folder. The parent
+/// must already be checked, since this does not create missing parents.
+pub(crate) fn ensure_real_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("{} is a link to another place. Remove it and try again.", dir.display()))
+        }
+        Ok(m) if !m.is_dir() => Err(format!("{} is not a folder. Remove it and try again.", dir.display())),
+        Ok(_) => Ok(()),
+        Err(_) => match fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure_real_dir(dir),
+            Err(e) => Err(format!("Failed to create {}: {}", dir.display(), e)),
+        },
+    }
+}
+
+/// Creates `<root>/.oake` and `<root>/.oake/proofs`, refusing either if it is a link.
+pub(crate) fn ensure_local_repo_dirs(root: &Path) -> Result<(), String> {
+    let oake_dir = root.join(".oake");
+    ensure_real_dir(&oake_dir)?;
+    ensure_real_dir(&oake_dir.join("proofs"))
+}
+
+/// Refuses `path` if it exists and is a link or anything other than a regular file.
+pub(crate) fn refuse_link(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("{} is a link to another place. Remove it and try again.", path.display()))
+        }
+        Ok(m) if !m.is_file() => Err(format!("{} is not a regular file. Remove it and try again.", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Writes through a new temporary file, then renames it into place. The temporary file
+/// gets a fresh name and must not exist yet, so a planted file or link there is never
+/// written through, and the rename replaces a link at `path` rather than its target.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp-{}", generate_ulid_at(now_ms()).to_ascii_lowercase()));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}", tmp.display(), e));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write {}: {}", path.display(), e)
+    })
+}
+
+/// Writes a file that must not exist yet. Never follows a link.
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
 pub(crate) fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, String> {
+    if let Some(dir) = index_path.parent() {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link to another place. Remove it and try again.", dir.display()));
+        }
+    }
+    refuse_link(index_path)?;
     if !index_path.exists() {
         return Ok(Vec::new());
     }
@@ -1095,29 +1170,37 @@ pub(crate) fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, 
 }
 
 fn write_local_index(index_path: &Path, rows: &[LocalIndexRow]) -> Result<(), String> {
-    if let Some(parent) = index_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+    if let Some(dir) = index_path.parent() {
+        ensure_real_dir(dir)?;
     }
     let mut content = String::new();
     for row in rows {
         content.push_str(&serde_json::to_string(row).map_err(|e| e.to_string())?);
         content.push('\n');
     }
-    fs::write(index_path, content)
-        .map_err(|e| format!("Failed to write {}: {}", index_path.display(), e))
+    write_atomic(index_path, content.as_bytes())
 }
 
 fn append_local_index_row(index_path: &Path, row: &LocalIndexRow) -> Result<(), String> {
-    if let Some(parent) = index_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+    if let Some(dir) = index_path.parent() {
+        ensure_real_dir(dir)?;
     }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    refuse_link(index_path)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    // The check above can race with a link being swapped in, so the open itself refuses one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
         .open(index_path)
         .map_err(|e| format!("Failed to open {}: {}", index_path.display(), e))?;
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        _ => return Err(format!("{} is not a regular file. Remove it and try again.", index_path.display())),
+    }
     let line = format!(
         "{}\n",
         serde_json::to_string(row).map_err(|e| e.to_string())?
@@ -2830,8 +2913,7 @@ pub(crate) fn anchor_prepared(
     let oake_dir = root_canon.join(".oake");
     let proofs_dir = oake_dir.join("proofs");
     let index_path = oake_dir.join("index.jsonl");
-    fs::create_dir_all(&proofs_dir)
-        .map_err(|e| format!("Failed to create {}: {}", proofs_dir.display(), e))?;
+    ensure_local_repo_dirs(root_canon)?;
 
     let existing_rows = read_local_index(&index_path)?;
     let (mut head_seq, mut head_hash) = match existing_rows.last() {
@@ -3074,8 +3156,7 @@ pub(crate) fn anchor_prepared(
         let zip_bytes = build_bundle_zip_bytes(&entry, &tsr_blobs, &ots_blob)?;
         let bundle_filename = format!("{}.oake.zip", entry_id);
         let bundle_abs = proofs_dir.join(&bundle_filename);
-        fs::write(&bundle_abs, &zip_bytes)
-            .map_err(|e| format!("Failed to write {}: {}", bundle_abs.display(), e))?;
+        write_new_file(&bundle_abs, &zip_bytes)?;
 
         let rel_bundle_path = format!(".oake/proofs/{}", bundle_filename);
         let index_row = LocalIndexRow {
@@ -3572,10 +3653,17 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
     let mut rows = read_local_index(&index_path)?;
 
     let mut bundle_paths = Vec::new();
+    if fs::symlink_metadata(root_canon.join(".oake")).is_ok_and(|m| m.file_type().is_symlink())
+        || fs::symlink_metadata(&proofs_dir).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!("{} is a link to another place. Remove it and try again.", proofs_dir.display()));
+    }
     if proofs_dir.is_dir() {
         let mut names: Vec<String> = fs::read_dir(&proofs_dir)
             .map_err(|e| format!("Failed to read {}: {}", proofs_dir.display(), e))?
             .filter_map(|e| e.ok())
+            // A linked proof could be any file of the user's; only real files are sent.
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.ends_with(".oake.zip") {
@@ -3778,6 +3866,68 @@ mod verdict_tests {
         let _ = fs::remove_dir_all(&tmp);
         assert!(!res.valid);
         assert_eq!(res.verdict, "incomplete");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_planted_in_dot_oake_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let victim = tmp.path().join("victim.txt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let save = |ws: &Path| {
+            fs::write(ws.join("paper.tex"), "draft").unwrap();
+            anchor_files(ws.to_string_lossy().to_string(), vec!["paper.tex".to_string()], None, None, true)
+        };
+
+        // index.jsonl linked to another file: refused, and the file is untouched.
+        fs::write(&victim, "keep me").unwrap();
+        let ws = tmp.path().join("index-link");
+        fs::create_dir_all(ws.join(".oake/proofs")).unwrap();
+        symlink(&victim, ws.join(".oake/index.jsonl")).unwrap();
+        assert!(save(&ws).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // index.jsonl linked to a device that never ends: refused at once.
+        let ws = tmp.path().join("index-device");
+        fs::create_dir_all(ws.join(".oake")).unwrap();
+        symlink("/dev/zero", ws.join(".oake/index.jsonl")).unwrap();
+        assert!(read_local_index(&ws.join(".oake/index.jsonl")).is_err());
+
+        // .oake or .oake/proofs linked to another folder: refused, nothing written there.
+        for (name, link) in [("oake-link", ".oake"), ("proofs-link", ".oake/proofs")] {
+            let ws = tmp.path().join(name);
+            fs::create_dir_all(&ws).unwrap();
+            if link == ".oake/proofs" {
+                fs::create_dir_all(ws.join(".oake")).unwrap();
+            }
+            symlink(&outside, ws.join(link)).unwrap();
+            assert!(save(&ws).is_err(), "{}", link);
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{}", link);
+        }
+
+        // A normal folder still works, and rewriting the index replaces a link
+        // instead of writing through it.
+        let ws = tmp.path().join("normal");
+        fs::create_dir_all(&ws).unwrap();
+        save(&ws).unwrap();
+        let index = ws.join(".oake/index.jsonl");
+        let rows = read_local_index(&index).unwrap();
+        assert_eq!(rows.len(), 1);
+        fs::remove_file(&index).unwrap();
+        symlink(&victim, &index).unwrap();
+        write_local_index(&index, &rows).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!fs::symlink_metadata(&index).unwrap().file_type().is_symlink());
+
+        // Appending refuses a link too, also in the open itself (see the race note there).
+        fs::remove_file(&index).unwrap();
+        symlink(&victim, &index).unwrap();
+        assert!(append_local_index_row(&index, &rows[0]).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
     }
 }
 
