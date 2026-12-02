@@ -2337,8 +2337,25 @@ function verifySuccessionBundle(bundlePath, files, flags) {
 	}
 
 	const signaturesOk = handoverOk && acceptOk;
+	// Same rule as `timeCheck` in `src/lib/succession.js`: the claimed time is checked against the timestamp.
+	const SKEW_MS = 10 * 60 * 1000;
+	const verifiedAt = verifiedTimes.length ? Math.min(...verifiedTimes.map((t) => Date.parse(t))) : null;
+	const claimedMs = Math.floor(Date.parse(succession.created_ts) / 1000) * 1000;
+	let timeNote = 'not checked (no timestamp verified)';
+	let timeOk = true;
+	if (verifiedAt !== null) {
+		if (claimedMs > verifiedAt) {
+			timeOk = false;
+			timeNote = 'MISMATCH: claimed time is after the timestamp';
+		} else if (verifiedAt - claimedMs > SKEW_MS) {
+			timeOk = false;
+			timeNote = 'MISMATCH: claimed time is more than 10 minutes before the timestamp';
+		} else {
+			timeNote = 'OK, the claimed time matches the timestamp';
+		}
+	}
 	let verdict;
-	if (!signaturesOk || !otsCheck || !otsOk || tsaFailures.length > 0) verdict = 'FAILED';
+	if (!signaturesOk || !otsCheck || !otsOk || tsaFailures.length > 0 || !timeOk) verdict = 'FAILED';
 	else if (verifiedTimes.length === 0) verdict = 'INCOMPLETE';
 	else verdict = 'VERIFIED';
 
@@ -2346,7 +2363,9 @@ function verifySuccessionBundle(bundlePath, files, flags) {
 	console.log(`Key handover bundle (${oneLine(bundlePath)}):`);
 	row('from', oneLine(succession.from_pubkey));
 	row('to', oneLine(succession.to_pubkey));
-	row('created', oneLine(succession.created_ts));
+	row('verified time', verifiedAt !== null ? new Date(verifiedAt).toISOString() + ' (from the timestamp)' : 'none verified');
+	row('claimed time', `${oneLine(succession.created_ts)} (written by the signer)`);
+	row('time check', timeNote);
 	row('handover signature', handoverOk ? 'VALID (old key)' : 'INVALID');
 	row('acceptance signature', acceptOk ? 'VALID (new key)' : 'INVALID');
 	row('proof.ots', otsCheck ? (otsCheck.validHeader ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}` : 'INVALID OTS header') : 'MISSING');
