@@ -153,6 +153,8 @@ h2.section { font: 600 20px/1.3 var(--head); margin: 40px 0 16px; }
 .menu button { display: block; width: 100%; text-align: left; padding: 8px 12px; border: 0; background: none; border-radius: 6px; cursor: pointer; }
 .menu button:hover, .menu button:focus-visible { background: var(--surface-2); }
 .menu button.danger { color: var(--danger); }
+.menu button[disabled] { opacity: 0.45; cursor: not-allowed; }
+.menu button[disabled]:hover { background: none; }
 .menu hr { border: 0; border-top: 1px solid var(--line); margin: 6px 0; }
 
 .notice { display: flex; gap: 12px; align-items: flex-start; margin-top: 20px; padding: 12px 14px; border-radius: var(--radius); background: var(--surface-2); color: var(--ink-2); font-size: 14px; }
@@ -270,6 +272,7 @@ legend { font-weight: 600; margin-bottom: 6px; padding: 0; }
 	.snap-head { flex-wrap: wrap; gap: 4px 12px; }
 	.snap-summary { flex-basis: 100%; order: 3; }
 	.drawer { width: 100vw; border-radius: 0; }
+	.fv-prove { flex-basis: 100%; align-items: flex-start; text-align: left; }
 }
 
 .update-notes {
@@ -291,6 +294,18 @@ legend { font-weight: 600; margin-bottom: 6px; padding: 0; }
 .card-status .status { margin-top: 0; font-size: 14px; }
 .card-status .status-sub { font-size: 13px; }
 #fv-status { margin-top: 14px; }
+.fv-status-row {
+	display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+	gap: 12px 24px;
+}
+.fv-status-main { flex: 1 1 320px; min-width: 0; }
+.fv-status-main .status { margin-top: 6px; }
+.fv-prove {
+	flex: 0 1 300px;
+	display: flex; flex-direction: column; align-items: flex-end; text-align: right;
+	gap: 6px;
+}
+.prove-note { font-size: 13px; color: var(--ink-3); line-height: 1.4; }
 .steps { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
 .step { display: flex; align-items: center; gap: 10px; color: var(--ink-3); }
 .step.active { color: var(--ink); font-weight: 600; }

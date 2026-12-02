@@ -75,6 +75,7 @@ describe('Desktop folder status', () => {
 			assert.ok(S.problemText({ step: 'publish', kind, retryAt: NOW }).length > 20, kind);
 		}
 		assert.match(S.problemText({ step: 'timestamp', retryAt: NOW }), /timestamp services .* still being saved/);
+		assert.match(S.problemText({ step: 'timestamp', kind: 'limit', retryAt: NOW }), /wait a moment.*OAKe will try again around /);
 		const saved = S.folderStatus({ ...base, snaps: [snap('a', proof('saved'))], problem: { step: 'timestamp', retryAt: NOW } });
 		assert.equal(saved.text, 'Saved, not proven yet');
 	});
@@ -84,6 +85,70 @@ describe('Desktop folder status', () => {
 		assert.equal(S.retryAt({ retry_after_secs: 3600 }, NOW), NOW + HOUR);
 		assert.equal(S.nextProofAt(0, 0, NOW), null);
 		assert.equal(S.nextProofAt(6, NOW - HOUR, NOW), NOW + 5 * HOUR);
+	});
+});
+
+describe('Prove now availability', () => {
+	const changed = [snap('b', proof('saved')), snap('a', proof('timestamped', { public_seq: 1, public_url: 'u' }))];
+	const readyBase = { exists: true, snaps: changed, publish: true, phase: null, busy: false, offline: false, manualProofAt: 0, now: NOW };
+
+	it('is enabled when changes are waiting, with a plain caption matching publish state', () => {
+		const pub = S.proveNowState(readyBase);
+		assert.equal(pub.disabled, false);
+		assert.equal(pub.reason, null);
+		assert.equal(pub.note, 'Gets proof of time for the folder as it is now, and publishes its public record.');
+
+		for (const publish of [false, null]) {
+			const priv = S.proveNowState({ ...readyBase, publish });
+			assert.equal(priv.disabled, false);
+			assert.equal(priv.note, 'Gets proof of time for the folder as it is now, and keeps it on this computer.');
+		}
+
+		const firstOnly = S.proveNowState({ ...readyBase, snaps: [snap('a', proof('saved'))] });
+		assert.equal(firstOnly.disabled, false);
+	});
+
+	it('is disabled offline, while running, or for missing, loading, or empty folders', () => {
+		const off = S.proveNowState({ ...readyBase, offline: true });
+		assert.equal(off.disabled, true);
+		assert.equal(off.reason, 'offline');
+		assert.equal(off.note, 'Not available offline.');
+
+		for (const phase of ['saving', 'timestamping', 'publishing']) {
+			const run = S.proveNowState({ ...readyBase, phase });
+			assert.equal(run.disabled, true);
+			assert.equal(run.reason, 'running');
+		}
+		assert.equal(S.proveNowState({ ...readyBase, busy: true }).reason, 'running');
+		assert.equal(S.proveNowState({ ...readyBase, exists: false }).reason, 'missing');
+		assert.equal(S.proveNowState({ ...readyBase, snaps: null }).reason, 'loading');
+		assert.equal(S.proveNowState({ ...readyBase, snaps: [] }).reason, 'empty');
+	});
+
+	it('is disabled when nothing has changed since the last proof', () => {
+		for (const state of ['timestamped', 'confirmed']) {
+			const st = S.proveNowState({ ...readyBase, snaps: [snap('a', proof(state))] });
+			assert.equal(st.disabled, true);
+			assert.equal(st.reason, 'unchanged');
+			assert.match(st.note, /^Already proven: nothing has changed since .+\.$/);
+		}
+	});
+
+	it('enforces a 1-minute cooldown after a manual proof and re-enables once it expires', () => {
+		const during = S.proveNowState({ ...readyBase, manualProofAt: NOW - 20_000, now: NOW });
+		assert.equal(during.disabled, true);
+		assert.equal(during.reason, 'cooldown');
+		assert.equal(during.cooldownUntil, NOW + 40_000);
+		assert.match(during.note, /^Wait a minute before proving again \(ready at .+\)\.$/);
+
+		const after = S.proveNowState({ ...readyBase, manualProofAt: NOW - 60_000, now: NOW });
+		assert.equal(after.disabled, false);
+		assert.equal(after.reason, null);
+		assert.equal(after.cooldownUntil, null);
+
+		// Clock skew backwards does not trap the button forever.
+		const skewed = S.proveNowState({ ...readyBase, manualProofAt: NOW + 5 * 60_000, now: NOW });
+		assert.equal(skewed.disabled, false);
 	});
 });
 
@@ -116,6 +181,12 @@ describe('Desktop UI wording', () => {
 		const html = fs.readFileSync('desktop/ui/index.html', 'utf8');
 		assert.ok(html.indexOf('status.js') > 0 && html.indexOf('status.js') < html.indexOf('app.js'));
 	});
+
+	it('labels the manual proof button "Prove now" without using the word "timestamp"', () => {
+		const app = fs.readFileSync('desktop/ui/app.js', 'utf8');
+		assert.match(app, /data-action="prove-now"[^>]*>Prove now<\/button>/);
+		assert.doesNotMatch(app, /data-action="prove-now"[^>]*>[^<]*timestamp/i);
+	});
 });
 
 describe('Desktop preview mock', () => {
@@ -132,5 +203,19 @@ describe('Desktop preview mock', () => {
 		assert.equal((await h.sync_proofs({ path: lab.path, offline: true })).published, 0);
 		const r = await h.sync_proofs({ path: lab.path, offline: false });
 		assert.ok(r.published > 0 && r.unpublished === 0);
+	});
+
+	it('returns anchored: false when nothing changed since the last proof', async () => {
+		const { mockHandlers: h } = await import('../desktop/dev-mock.mjs');
+		const added = await h.add_workspace({ path: '~/Documents/Prove now test' });
+		try {
+			const first = await h.anchor_workspace({ path: added.path, offline: false });
+			assert.equal(first.anchored, true);
+			const second = await h.anchor_workspace({ path: added.path, offline: false });
+			assert.equal(second.anchored, false);
+			assert.equal(second.covers_snapshots, 0);
+		} finally {
+			await h.remove_workspace({ path: added.path });
+		}
 	});
 });

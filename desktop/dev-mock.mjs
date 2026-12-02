@@ -9,6 +9,7 @@
  *   MOCK_FAIL=anchor_workspace  comma list of commands that always fail
  *   MOCK_EMPTY=1                start with no protected folders
  *   MOCK_LEDGER=limit           publishing fails the way the ledger can: offline | busy | limit | full | refused
+ *   MOCK_ANCHOR=unchanged       anchor_workspace returns anchored: false (unchanged) or throws a rate limit (limit)
  *   MOCK_FAIL=sync_proofs       publishing throws (as if the backend failed)
  * Folders: "Thesis drafts" publishes (older proofs confirmed on Bitcoin, the newest waiting),
  * "Lab notebook 2026" hasn't chosen yet (shows the publish question), the third has gone.
@@ -21,6 +22,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const LATENCY = Number(process.env.MOCK_LATENCY || 120);
 const LEDGER_PROBLEM = process.env.MOCK_LEDGER || '';
+const ANCHOR_MODE = process.env.MOCK_ANCHOR || '';
 const LEDGER = 'https://madaralabs.cc';
 let nextSeq = 101;
 const FAIL = new Set((process.env.MOCK_FAIL || '').split(',').map((s) => s.trim()).filter(Boolean));
@@ -265,8 +267,11 @@ export const mockHandlers = {
 	async anchor_workspace({ path, offline }) {
 		const f = getFolder(path);
 		if (offline) return { anchored: false, entry_id: null, snapshot_id: null, covers_snapshots: 0, ots_status: 'skipped', tsas: [] };
+		const headId = f.snaps.at(-1)?.id ?? null;
+		if (ANCHOR_MODE === 'limit') throw new Error('Rate limit: timestamp cooldown active, try again in a minute');
+		if (ANCHOR_MODE === 'unchanged') return { anchored: false, entry_id: null, snapshot_id: headId, covers_snapshots: 0, ots_status: 'none', tsas: [] };
 		const uncovered = f.snaps.filter((s) => proofOf(f, s).state === 'saved');
-		if (!uncovered.length) return { anchored: false, entry_id: null, snapshot_id: null, covers_snapshots: 0, ots_status: 'none', tsas: [] };
+		if (!uncovered.length) return { anchored: false, entry_id: null, snapshot_id: headId, covers_snapshots: 0, ots_status: 'none', tsas: [] };
 		const entry = ulid(f.rand);
 		f.anchors.push({ at: Date.now(), entry, last: uncovered.at(-1).id });
 		return { anchored: true, entry_id: entry, snapshot_id: uncovered.at(-1).id, covers_snapshots: uncovered.length, ots_status: 'pending', tsas: ['FreeTSA', 'DigiCert'] };

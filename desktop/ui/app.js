@@ -20,6 +20,7 @@
 
 	const KEY_HOURS = 'oake-desktop-autosave-hours';
 	const KEY_LAST = 'oake-desktop-anchor-last';
+	const KEY_MANUAL_LAST = 'oake-desktop-manual-last';
 	const KEY_OFFLINE = 'oake-desktop-offline';
 	const KEY_PUBLISH_DEFAULT = 'oake-desktop-publish-default';
 
@@ -42,6 +43,7 @@
 		offline: localStorage.getItem(KEY_OFFLINE) === 'true',
 		publishDefault: localStorage.getItem(KEY_PUBLISH_DEFAULT) !== 'false',
 		anchorLast: readJson(KEY_LAST, {}),
+		manualLast: Number(localStorage.getItem(KEY_MANUAL_LAST)) || 0,
 		busy: new Set(), // folders with a proof or publish running
 		busyModal: false,
 		flow: null // the dialog currently open: { kind, ... }
@@ -281,6 +283,33 @@
 		});
 	}
 
+	function proveNowOf(path) {
+		const f = state.folders?.find((x) => x.path === path);
+		const info = infoOf(path);
+		return Status.proveNowState({
+			exists: f ? f.exists : true,
+			snaps: snapsOf(path) ?? null,
+			publish: info.publish,
+			phase: info.phase,
+			busy: state.busy.has(path),
+			offline: offlineNow(),
+			manualProofAt: state.manualLast,
+			now: Date.now()
+		});
+	}
+
+	let cooldownTimer = null;
+	function scheduleCooldownRefresh(untilMs) {
+		clearTimeout(cooldownTimer);
+		cooldownTimer = null;
+		if (!untilMs) return;
+		const delay = Math.max(250, untilMs - Date.now() + 100);
+		cooldownTimer = setTimeout(() => {
+			cooldownTimer = null;
+			if (state.view === 'folder') refreshHead();
+		}, delay);
+	}
+
 	/** The public record of the newest proven version, as { seq, url }, or null. */
 	function recordOf(path) {
 		const p = Status.newestProven(snapsOf(path))?.proof;
@@ -417,7 +446,15 @@
 	function headHtml(fv) {
 		const info = infoOf(fv.path);
 		if (info.firstRun) return firstRunSteps(fv.path);
-		return statusBlock(fv.path);
+		const pn = proveNowOf(fv.path);
+		scheduleCooldownRefresh(pn.cooldownUntil);
+		return `<div class="fv-status-row">
+			<div class="fv-status-main">${statusBlock(fv.path)}</div>
+			<div class="fv-prove">
+				<button class="btn" type="button" data-action="prove-now" data-path="${esc(fv.path)}" ${pn.disabled ? 'disabled' : ''}>Prove now</button>
+				<p class="prove-note">${esc(pn.note)}</p>
+			</div>
+		</div>`;
 	}
 
 	function refreshHead() {
@@ -430,11 +467,14 @@
 	}
 
 	function menuHtml() {
-		const info = infoOf(state.folder.path);
+		const path = state.folder.path;
+		const info = infoOf(path);
+		const pn = proveNowOf(path);
 		const publishItem = info.publish === true
 			? '<button role="menuitem" type="button" data-action="publish-off">Stop publishing proofs</button>'
 			: '<button role="menuitem" type="button" data-action="publish-on">Publish proofs publicly…</button>';
 		return `<div class="menu" role="menu" aria-label="Folder actions">
+			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}" ${pn.disabled ? 'disabled' : ''}>Prove now</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
 			${publishItem}
 			<button role="menuitem" type="button" data-action="settings">Settings</button>
@@ -659,31 +699,100 @@
 	}
 
 	/**
-	 * The automatic flow for one folder: get proof of time for the current version, then
+	 * The proof flow for one folder: save the current state and get proof of time, then
 	 * publish it if the folder publishes. Runs once at a time per folder.
+	 * When `manual` is true, also enforces the UI cooldown and shows a summary toast.
 	 */
-	async function proveFolder(path) {
+	async function proveFolder(path, { manual = false } = {}) {
 		if (state.busy.has(path) || offlineNow()) return;
 		state.busy.add(path);
 		const info = infoOf(path);
+		let outcome = null;
 		try {
 			setPhase(path, 'timestamping');
+			let anchorRes;
 			try {
-				await call('anchor_workspace', { path, offline: false });
-				state.anchorLast[path] = Date.now();
-				localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
-				if (info.problem?.step === 'timestamp') info.problem = null;
+				anchorRes = await call('anchor_workspace', { path, offline: false });
 			} catch (err) {
-				info.problem = { step: 'timestamp', retryAt: Status.retryAt(null, Date.now()), message: err.message };
+				const raw = String((err && err.cause && err.cause.message) || err.message || '').toLowerCase();
+				const kind = /rate|cooldown|too soon|too many/.test(raw) ? 'limit' : 'error';
+				info.problem = { step: 'timestamp', kind, retryAt: Status.retryAt(null, Date.now()), message: err.message };
+				if (manual) {
+					const retryTime = fmtClock(new Date(info.problem.retryAt).toISOString());
+					outcome = {
+						kind: 'error',
+						text: kind === 'limit'
+							? `Couldn’t prove right now — OAKe will try again around ${retryTime}.`
+							: 'Couldn’t get proof of time right now. Your work is still saved.'
+					};
+				}
 				return;
 			}
 			await refreshSnaps(path);
+			if (anchorRes && anchorRes.anchored === false) {
+				if (manual) {
+					const prev = Status.newestProven(snapsOf(path));
+					const at = prev?.proof?.anchored_at ? fmtClock(prev.proof.anchored_at) : '';
+					outcome = {
+						kind: 'info',
+						text: at ? `Nothing changed since the last proof, ${at}.` : 'Nothing changed since the last proof.'
+					};
+				}
+				return;
+			}
+			const now = Date.now();
+			if (manual) {
+				state.manualLast = now;
+				localStorage.setItem(KEY_MANUAL_LAST, String(now));
+			}
+			const snaps = snapsOf(path) || [];
+			const head = snaps[0];
+			const headProven = Boolean(head && head.proof && (head.proof.state === 'timestamped' || head.proof.state === 'confirmed'));
+			if (!headProven) {
+				info.problem = { step: 'timestamp', kind: 'error', retryAt: Status.retryAt(null, now), message: '' };
+				if (manual) {
+					outcome = { kind: 'error', text: 'Couldn’t get proof of time right now. Your work is still saved.' };
+				}
+				return;
+			}
+			state.anchorLast[path] = now;
+			localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
+			if (info.problem?.step === 'timestamp') info.problem = null;
 			if (info.publish === true) await publishSteps(path);
+			if (manual) {
+				const latest = Status.newestProven(snapsOf(path));
+				const whenLabel = latest?.proof?.anchored_at ? fmtShort(latest.proof.anchored_at) : '';
+				const prefix = whenLabel ? `Proven ${whenLabel}.` : 'Proven.';
+				if (info.publish === true) {
+					if (info.problem?.step === 'publish') {
+						const retryTime = info.problem.retryAt ? fmtClock(new Date(info.problem.retryAt).toISOString()) : '';
+						outcome = {
+							kind: 'info',
+							text: retryTime
+								? `${prefix} Not published yet — OAKe will try again around ${retryTime}.`
+								: `${prefix} Not published yet — OAKe will try again later.`
+						};
+					} else if (latest?.proof?.public_url) {
+						outcome = { kind: 'info', text: `${prefix} Public record published.` };
+					} else {
+						outcome = { kind: 'info', text: `${prefix} Kept on this computer.` };
+					}
+				} else {
+					outcome = { kind: 'info', text: `${prefix} Kept on this computer.` };
+				}
+			}
 		} finally {
 			state.busy.delete(path);
 			info.firstRun = false;
 			setPhase(path, null);
+			if (outcome) toast(outcome.text, outcome.kind);
 		}
+	}
+
+	async function proveNow(path) {
+		if (state.menuOpen) { state.menuOpen = false; renderFolder(); }
+		if (proveNowOf(path).disabled) return;
+		await proveFolder(path, { manual: true });
 	}
 
 	/** Publishes proofs not yet on the ledger, and reads Bitcoin progress back. */
@@ -1155,7 +1264,7 @@
 	// ========================================================================
 
 	const ACTIONS = {
-		home: () => { state.view = 'home'; state.folder = null; state.menuOpen = false; render(true); loadFolders(); },
+		home: () => { scheduleCooldownRefresh(null); state.view = 'home'; state.folder = null; state.menuOpen = false; render(true); loadFolders(); },
 		'choose-folder': chooseFolder,
 		'reload-folders': loadFolders,
 		'open-folder': (el) => openFolder(el.dataset.path),
@@ -1166,7 +1275,8 @@
 				`<p><strong>${esc(f.name)}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its versions again, or stop protecting it.</p><div class="pathbox">${esc(f.path)}</div>`,
 				`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run" data-autofocus>Stop protecting</button>`));
 		},
-		menu: () => { state.menuOpen = !state.menuOpen; renderFolder(); if (state.menuOpen) document.querySelector('.menu button')?.focus(); else $('btn-menu')?.focus(); },
+		menu: () => { state.menuOpen = !state.menuOpen; renderFolder(); if (state.menuOpen) document.querySelector('.menu button:not([disabled])')?.focus(); else $('btn-menu')?.focus(); },
+		'prove-now': (el) => proveNow(el.dataset.path),
 		'export-open': () => { state.menuOpen = false; renderFolder(); openExport(); },
 		'publish-on': () => { state.menuOpen = false; renderFolder(); askPublishOn(); },
 		'publish-off': () => { state.menuOpen = false; renderFolder(); askPublishOff(); },
@@ -1244,7 +1354,8 @@
 		const menu = ev.target.closest?.('.menu');
 		if (menu && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
 			ev.preventDefault();
-			const items = [...menu.querySelectorAll('button')];
+			const items = [...menu.querySelectorAll('button:not([disabled])')];
+			if (!items.length) return;
 			const i = items.indexOf(document.activeElement);
 			items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
 		}

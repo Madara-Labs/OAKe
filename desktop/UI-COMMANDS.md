@@ -10,7 +10,9 @@ Adding a folder: `add_workspace` → `set_folder_publish` (the choice on the add
 After that, every 60 s while the app runs, for every folder: `snapshot_workspace`; when the proof
 schedule is due, `anchor_workspace` then `sync_proofs`; otherwise `sync_proofs` when a proof is
 waiting to be published (after a problem, no sooner than its retry time) or, every 30 min, while
-a published proof waits for Bitcoin. Nothing that goes over the network runs in offline mode.
+a published proof waits for Bitcoin. "Prove now" in the folder view (and folder menu) runs the same
+`anchor_workspace` → `sync_proofs` flow on demand, resets the folder's scheduled interval, and enforces
+a 1-minute UI cooldown between manual proofs. Nothing that goes over the network runs in offline mode.
 
 | Command | Args | Used for |
 |---|---|---|
@@ -22,7 +24,7 @@ a published proof waits for Bitcoin. Nothing that goes over the network runs in 
 | `snapshot_workspace` | `path` | Saving a version: on add, every 60 s for every folder, and on window focus. |
 | `list_snapshots` | `path` | Versions list and the status line. `proof.state` is `saved`, `timestamped` (a timestamp token's signature was checked, here or by the ledger) or `confirmed` (the ledger's own Bitcoin check). `proof.public_seq`, `proof.public_url`, `proof.btc_block`, `proof.btc_time` come from the ledger. |
 | `snapshot_changes` | `path`, `snapshot_id` | Row expand. Lists > 100 files are truncated in the UI. |
-| `anchor_workspace` | `path`, `offline` | Proof of time: on add, then on the schedule (default every 6 hours), and "Try now" after a timestamp problem. |
+| `anchor_workspace` | `path`, `offline` | Proof of time: on add, on the schedule (default every 6 hours), on "Prove now" (1-minute UI cooldown), and "Try now" after a timestamp problem. Returns `anchored: false` when nothing changed since the last proof. |
 | `sync_proofs` | `path`, `offline` | Publishes timestamped proofs to the ledger and moves Bitcoin confirmation forward. Returns `publish`, `published`, `unpublished`, `problem` (`kind`: `offline`, `busy`, `limit`, `full`, `refused`; `message`; `retry_after_secs`), `ledger`. |
 | `open_public_record` | `seq` | "See the public record". Rust builds `<ledger>/records/view?seq=N` and opens the browser; the page can't open anything else. The preview opens `proof.public_url` with `window.open`. |
 | `restore_snapshot` | `path`, `snapshot_id`, `destination` | UI passes `<picked folder>/<name> (restored <date>)`. Backend must create it and refuse if it exists and is not empty. |
@@ -35,7 +37,7 @@ a published proof waits for Bitcoin. Nothing that goes over the network runs in 
 | `plugin:event\|listen` | `tauri://drag-enter`, `drag-leave`, `drag-drop` | Real paths for dropped items. |
 
 Preview only (`dev-mock.mjs`): `pick_path`. Mock switches: `MOCK_LEDGER=offline|busy|limit|full|refused`,
-`MOCK_FAIL=<command>`, `MOCK_EMPTY=1`, `MOCK_LATENCY=<ms>`.
+`MOCK_ANCHOR=unchanged|limit`, `MOCK_FAIL=<command>`, `MOCK_EMPTY=1`, `MOCK_LATENCY=<ms>`.
 
 ## The public ledger
 

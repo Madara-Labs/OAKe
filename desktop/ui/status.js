@@ -12,6 +12,7 @@
 	'use strict';
 
 	const MINUTE = 60_000;
+	const MANUAL_COOLDOWN_MS = MINUTE;
 
 	function clock(ms) {
 		return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -33,6 +34,9 @@
 		if (!problem) return '';
 		const later = problem.retryAt ? ` OAKe will try again around ${clock(problem.retryAt)}.` : ' OAKe will try again later.';
 		if (problem.step === 'timestamp') {
+			if (problem.kind === 'limit') {
+				return `The timestamp services asked OAKe to wait a moment.${later} Your work is still being saved.`;
+			}
 			return `The timestamp services can't be reached right now.${later} Your work is still being saved.`;
 		}
 		switch (problem.kind) {
@@ -98,6 +102,61 @@
 		return { tone: 'ok', text: `${base} · Waiting for Bitcoin`, sub, link };
 	}
 
+	/**
+	 * Whether the user can click "Prove now" for a folder, and the one plain line shown under it.
+	 * @param f {
+	 *   exists, snaps (null while loading), publish (true | false | null),
+	 *   phase ('saving' | 'timestamping' | 'publishing' | null), busy (boolean),
+	 *   offline (boolean), manualProofAt (ms or 0/null), now (ms)
+	 * }
+	 * @returns { disabled: boolean, reason: string | null, note: string, cooldownUntil: number | null }
+	 */
+	function proveNowState(f) {
+		if (f.exists === false) {
+			return { disabled: true, reason: 'missing', note: 'Folder not found.', cooldownUntil: null };
+		}
+		if (f.phase || f.busy) {
+			return { disabled: true, reason: 'running', note: 'Proof already running.', cooldownUntil: null };
+		}
+		if (f.offline) {
+			return { disabled: true, reason: 'offline', note: 'Not available offline.', cooldownUntil: null };
+		}
+		if (!f.snaps) {
+			return { disabled: true, reason: 'loading', note: 'Loading…', cooldownUntil: null };
+		}
+		if (!f.snaps.length) {
+			return { disabled: true, reason: 'empty', note: 'Empty folders have nothing to prove yet.', cooldownUntil: null };
+		}
+		const proven = newestProven(f.snaps);
+		const head = f.snaps[0];
+		if (proven && proven.id === head.id) {
+			const ms = proven.proof.anchored_at ? Date.parse(proven.proof.anchored_at) : NaN;
+			const at = Number.isNaN(ms) ? '' : clock(ms);
+			return {
+				disabled: true,
+				reason: 'unchanged',
+				note: at ? `Already proven: nothing has changed since ${at}.` : 'Already proven: nothing has changed.',
+				cooldownUntil: null
+			};
+		}
+		const now = typeof f.now === 'number' ? f.now : Date.now();
+		const lastManual = Number(f.manualProofAt) || 0;
+		const cooldownUntil = lastManual > 0 ? lastManual + MANUAL_COOLDOWN_MS : 0;
+		const remaining = cooldownUntil - now;
+		if (remaining > 0 && remaining <= MANUAL_COOLDOWN_MS) {
+			return {
+				disabled: true,
+				reason: 'cooldown',
+				note: `Wait a minute before proving again (ready at ${clock(cooldownUntil)}).`,
+				cooldownUntil
+			};
+		}
+		const note = f.publish === true
+			? 'Gets proof of time for the folder as it is now, and publishes its public record.'
+			: 'Gets proof of time for the folder as it is now, and keeps it on this computer.';
+		return { disabled: false, reason: null, note, cooldownUntil: null };
+	}
+
 	/** When the next scheduled proof is due, or null if proofs are off. */
 	function nextProofAt(hours, lastRunMs, nowMs) {
 		if (!hours) return null;
@@ -111,5 +170,5 @@
 		return nowMs + Math.max(10 * MINUTE, hint);
 	}
 
-	globalThis.OakeStatus = { folderStatus, problemText, newestProven, nextProofAt, retryAt };
+	globalThis.OakeStatus = { folderStatus, proveNowState, problemText, newestProven, nextProofAt, retryAt, MANUAL_COOLDOWN_MS };
 })();
