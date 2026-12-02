@@ -20,7 +20,7 @@ use crate::oake_core::{
 use git2::{ObjectType, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -226,24 +226,46 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }
 
+fn read_repo_id(root: &Path) -> Option<String> {
+    let id = fs::read_to_string(root.join(".oake").join("repo-id")).ok()?;
+    let id = id.trim();
+    valid_repo_id(id).then(|| id.to_string())
+}
+
+/// Which store a folder uses. The folder's own `.oake/repo-id` is only a hint, since
+/// anyone can write it and copying a folder copies it. Each store records the folder
+/// it belongs to (`<store>/root`), and the hint is used only when:
+/// - this computer made that store, and
+/// - the store belongs to this folder, or its folder has moved here (the old place
+///   no longer names this store).
+/// Otherwise, for example for a copy of a protected folder, the folder gets a new store.
 fn open_store(root: &Path) -> Result<Store, String> {
     isolate_git();
     let oake_dir = root.join(".oake");
     fs::create_dir_all(&oake_dir)
         .map_err(|e| format!("Failed to create {}: {}", oake_dir.display(), e))?;
     let id_path = oake_dir.join("repo-id");
-    let repo_id = match fs::read_to_string(&id_path) {
-        Ok(existing) if valid_repo_id(existing.trim()) => existing.trim().to_string(),
-        _ => {
+    let repos = get_oake_home()?.join("repos");
+    let root_str = root.to_string_lossy().to_string();
+    let reuse = read_repo_id(root).filter(|id| match fs::read_to_string(repos.join(id).join("root")) {
+        Ok(owner) => owner == root_str || read_repo_id(Path::new(&owner)).as_deref() != Some(id.as_str()),
+        Err(_) => false,
+    });
+    let repo_id = match reuse {
+        Some(id) => id,
+        None => {
             let fresh = generate_ulid_at(now_ms()).to_ascii_lowercase();
-            fs::write(&id_path, format!("{}\n", fresh))
-                .map_err(|e| format!("Failed to write {}: {}", id_path.display(), e))?;
+            write_atomic(&id_path, format!("{}\n", fresh).as_bytes())?;
             fresh
         }
     };
-    let dir = get_oake_home()?.join("repos").join(&repo_id);
+    let dir = repos.join(&repo_id);
     fs::create_dir_all(dir.join("manifests"))
         .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    let root_file = dir.join("root");
+    if fs::read_to_string(&root_file).ok().as_deref() != Some(root_str.as_str()) {
+        write_atomic(&root_file, root_str.as_bytes())?;
+    }
     let git_dir = dir.join("git");
     let repo = if git_dir.exists() {
         Repository::open_bare(&git_dir)
@@ -1027,9 +1049,35 @@ impl Drop for TempDir {
     }
 }
 
-fn read_zip_entry(archive: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let file = archive.by_name(name).map_err(|_| format!("The replay is missing {}.", name))?;
-    read_limited(file, limit)
+/// Most bytes one replay may unpack in all: the history plus 2 GiB for manifests and proofs.
+const MAX_REPLAY_UNPACKED_BYTES: u64 = MAX_PACK_BYTES + 2 * 1024 * 1024 * 1024;
+
+/// Reads a replay's entries. Each entry is read at most once and all of them together
+/// unpack to at most MAX_REPLAY_UNPACKED_BYTES, so a replay.json that names the same
+/// entry many times, or entries that unpack to far more than they take up, can't run away.
+struct ReplayReader {
+    archive: ZipArchive<Cursor<Vec<u8>>>,
+    seen: HashSet<String>,
+    left: u64,
+}
+
+impl ReplayReader {
+    fn new(archive: ZipArchive<Cursor<Vec<u8>>>) -> Self {
+        ReplayReader { archive, seen: HashSet::new(), left: MAX_REPLAY_UNPACKED_BYTES }
+    }
+
+    fn read(&mut self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+        if !self.seen.insert(name.to_string()) {
+            return Err("the replay is damaged: it names the same file twice".to_string());
+        }
+        if self.left == 0 {
+            return Err("the replay unpacks to more than OAKe will check".to_string());
+        }
+        let file = self.archive.by_name(name).map_err(|_| format!("The replay is missing {}.", name))?;
+        let data = read_limited(file, limit.min(self.left))?;
+        self.left = self.left.saturating_sub(data.len() as u64);
+        Ok(data)
+    }
 }
 
 fn collect_tree(
@@ -1095,8 +1143,9 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
         return Err(format!("Replay file not found: {}", replay_path));
     }
     let bytes = fs::read(&abs).map_err(|e| format!("Failed to read {}: {}", abs.display(), e))?;
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| "This is not a replay file.".to_string())?;
-    let replay: ReplayFile = serde_json::from_slice(&read_zip_entry(&mut archive, "replay.json", MAX_JSON_BYTES)?)
+    let archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| "This is not a replay file.".to_string())?;
+    let mut archive = ReplayReader::new(archive);
+    let replay: ReplayFile = serde_json::from_slice(&archive.read("replay.json", MAX_JSON_BYTES)?)
         .map_err(|_| "The replay file is damaged.".to_string())?;
     if replay.version != REPLAY_VERSION {
         return Err("This replay was made by a newer version of OAKe.".to_string());
@@ -1104,11 +1153,15 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
     if replay.snapshots.is_empty() {
         return Err("The replay contains no snapshots.".to_string());
     }
+    // Each anchor covers a different snapshot, so there can't be more anchors than snapshots.
+    if replay.anchors.len() > replay.snapshots.len() {
+        return Err("The replay file is damaged.".to_string());
+    }
 
     let tmp = TempDir(std::env::temp_dir().join(format!("oake-replay-{}", generate_ulid_at(now_ms()).to_ascii_lowercase())));
     fs::create_dir_all(&tmp.0).map_err(|e| e.to_string())?;
     let repo = Repository::init_bare(tmp.0.join("git")).map_err(ge)?;
-    let pack = read_zip_entry(&mut archive, "history.pack", MAX_PACK_BYTES)?;
+    let pack = archive.read("history.pack", MAX_PACK_BYTES)?;
     {
         let odb = repo.odb().map_err(ge)?;
         let mut writer = odb.packwriter().map_err(ge)?;
@@ -1119,7 +1172,9 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
     // Which anchor proofs exist, keyed by the manifest hash they cover.
     let mut anchor_by_hash: HashMap<String, &ReplayAnchorRef> = HashMap::new();
     for a in &replay.anchors {
-        anchor_by_hash.insert(a.artifact_hash.to_ascii_lowercase(), a);
+        if anchor_by_hash.insert(a.artifact_hash.to_ascii_lowercase(), a).is_some() {
+            return Err("The replay file is damaged.".to_string());
+        }
     }
 
     // Verify each anchor bundle once.
@@ -1129,12 +1184,15 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
     }
     let mut anchor_checks: HashMap<String, AnchorCheck> = HashMap::new();
     for (i, a) in replay.anchors.iter().enumerate() {
-        let check = match read_zip_entry(&mut archive, &a.file, MAX_PROOF_BYTES) {
+        let check = match archive.read(&a.file, MAX_PROOF_BYTES) {
             Err(e) => AnchorCheck { failed: Some(e), state: "saved" },
             Ok(data) => {
                 let p = tmp.0.join(format!("proof-{}.oake.zip", i));
                 fs::write(&p, &data).map_err(|e| e.to_string())?;
-                match verify_bundle(p.to_string_lossy().to_string(), None) {
+                drop(data);
+                let verified = verify_bundle(p.to_string_lossy().to_string(), None);
+                let _ = fs::remove_file(&p);
+                match verified {
                     Err(e) => AnchorCheck { failed: Some(e), state: "saved" },
                     Ok(res) if res.verdict == "failed" => {
                         AnchorCheck { failed: Some(format!("timestamp proof failed: {}", res.conclusion)), state: "saved" }
@@ -1186,7 +1244,7 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
             if !s.manifest_file.starts_with("manifests/") {
                 return Err("the replay is damaged".to_string());
             }
-            let raw = read_zip_entry(&mut archive, &s.manifest_file, MAX_JSON_BYTES)?;
+            let raw = archive.read(&s.manifest_file, MAX_JSON_BYTES)?;
             if !sha256_prefixed(&raw).eq_ignore_ascii_case(&s.manifest_hash) {
                 return Err("the manifest was changed after it was recorded".to_string());
             }
@@ -1333,6 +1391,122 @@ mod tests {
         let bad = verify_replay(forged.to_string_lossy().to_string()).unwrap();
         assert!(!bad.ok);
         assert!(!bad.snapshots[1].ok);
+    }
+
+    fn read_replay_json(replay: &Path) -> serde_json::Value {
+        let mut archive = ZipArchive::new(Cursor::new(fs::read(replay).unwrap())).unwrap();
+        let mut f = archive.by_name("replay.json").unwrap();
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut raw).unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    }
+
+    #[test]
+    fn a_replay_cannot_make_one_entry_be_read_again_and_again() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let ws = tmp.path().join("work");
+        fs::create_dir_all(&ws).unwrap();
+        let wss = ws.to_string_lossy().to_string();
+        fs::write(ws.join("a.txt"), "one").unwrap();
+        snapshot_workspace(wss.clone()).unwrap();
+        fs::write(ws.join("a.txt"), "two").unwrap();
+        snapshot_workspace(wss.clone()).unwrap();
+        assert!(anchor_workspace(wss.clone(), true).unwrap().anchored);
+        let replay = tmp.path().join("work.oake-replay");
+        export_replay(wss, None, None, replay.to_string_lossy().to_string()).unwrap();
+        let original = read_replay_json(&replay);
+        assert_eq!(original["anchors"].as_array().unwrap().len(), 1);
+
+        let forge = |name: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut json = original.clone();
+            edit(&mut json);
+            let out = tmp.path().join(name);
+            rewrite_zip(&replay, &out, "replay.json", &serde_json::to_vec(&json).unwrap());
+            verify_replay(out.to_string_lossy().to_string())
+        };
+
+        // The same proof listed again is refused before any of it is unpacked.
+        let repeated = forge("repeat.oake-replay", &|j| {
+            let a = j["anchors"][0].clone();
+            j["anchors"] = serde_json::Value::Array(vec![a; 2]);
+        });
+        assert!(repeated.is_err());
+
+        // More anchors than snapshots is refused.
+        let many = forge("many.oake-replay", &|j| {
+            let a = j["anchors"][0].clone();
+            let mut list = Vec::new();
+            for i in 0..3 {
+                let mut x = a.clone();
+                x["artifact_hash"] = serde_json::json!(format!("sha256:{:064x}", i));
+                list.push(x);
+            }
+            j["anchors"] = serde_json::Value::Array(list);
+        });
+        assert!(many.is_err());
+
+        // Two snapshots naming one manifest: it is not read a second time, and the replay fails.
+        let twice = forge("twice.oake-replay", &|j| {
+            let first = j["snapshots"][0]["manifest_file"].clone();
+            j["snapshots"][1]["manifest_file"] = first;
+        })
+        .unwrap();
+        assert!(!twice.ok);
+    }
+
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for e in fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &to);
+            } else {
+                fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_folder_gets_its_own_store_and_a_moved_one_keeps_its_history() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let id_of = |p: &Path| read_repo_id(p).unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+
+        let original = tmp.path().join("original");
+        fs::create_dir_all(&original).unwrap();
+        fs::write(original.join("a.txt"), "one").unwrap();
+        snapshot_workspace(s(&original)).unwrap();
+        let first_id = id_of(&original);
+
+        // A copy carries .oake/repo-id but must not write into the original's history.
+        let copy = tmp.path().join("copy");
+        copy_dir(&original, &copy);
+        fs::write(copy.join("a.txt"), "changed in the copy").unwrap();
+        snapshot_workspace(s(&copy)).unwrap();
+        assert_ne!(id_of(&copy), first_id);
+        assert_eq!(list_snapshots(s(&original)).unwrap().len(), 1);
+        assert_eq!(id_of(&original), first_id);
+
+        // A moved folder keeps its store and history.
+        let moved = tmp.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        fs::write(moved.join("a.txt"), "two").unwrap();
+        snapshot_workspace(s(&moved)).unwrap();
+        assert_eq!(id_of(&moved), first_id);
+        assert_eq!(list_snapshots(s(&moved)).unwrap().len(), 2);
+
+        // A folder can't pick a store this computer never made for it.
+        let planted = tmp.path().join("planted");
+        fs::create_dir_all(planted.join(".oake")).unwrap();
+        fs::write(planted.join(".oake/repo-id"), "chosen-by-someone-else\n").unwrap();
+        fs::write(planted.join("a.txt"), "x").unwrap();
+        snapshot_workspace(s(&planted)).unwrap();
+        assert_ne!(id_of(&planted), "chosen-by-someone-else");
     }
 }
 
