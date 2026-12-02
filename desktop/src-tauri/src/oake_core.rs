@@ -99,6 +99,11 @@ const OTS_CALENDARS: &[(&str, &str)] = &[
 
 static ULID_STATE: Mutex<(u64, [u8; 10])> = Mutex::new((0, [0u8; 10]));
 
+/// Tests that set OAKE_HOME share one process-wide variable, so every one of them
+/// (here and in `snapshot`) takes this lock for its whole run.
+#[cfg(test)]
+pub(crate) static HOME_LOCK: Mutex<()> = Mutex::new(());
+
 // ============================================================================
 // Public DTOs (JSON contracts for Tauri UI)
 // ============================================================================
@@ -285,7 +290,7 @@ pub struct PushSummary {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredIdentityFile {
+pub(crate) struct StoredIdentityFile {
     pubkey: String,
     #[serde(rename = "privateKeyPem")]
     private_key_pem: String,
@@ -294,24 +299,24 @@ struct StoredIdentityFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredWorkspaceRecord {
+pub(crate) struct StoredWorkspaceRecord {
     path: String,
     added_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LocalIndexRow {
-    sequence: u64,
-    prev_entry_hash: String,
-    entry_hash: String,
-    entry_id: String,
-    artifact_hash: String,
-    canonicalization: String,
-    ots_status: String,
-    tsa_count: usize,
-    published_to: Option<String>,
-    bundle_path: String,
-    captured_ts: String,
+pub(crate) struct LocalIndexRow {
+    pub(crate) sequence: u64,
+    pub(crate) prev_entry_hash: String,
+    pub(crate) entry_hash: String,
+    pub(crate) entry_id: String,
+    pub(crate) artifact_hash: String,
+    pub(crate) canonicalization: String,
+    pub(crate) ots_status: String,
+    pub(crate) tsa_count: usize,
+    pub(crate) published_to: Option<String>,
+    pub(crate) bundle_path: String,
+    pub(crate) captured_ts: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,7 +372,7 @@ struct ChainRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LedgerEntry {
+pub(crate) struct LedgerEntry {
     entry_id: String,
     user_pubkey: String,
     artifact_hash: String,
@@ -414,22 +419,22 @@ struct OtsRateGuardState {
 // Paths, Time, Base64, ULID & Canonical JSON
 // ============================================================================
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-fn format_iso_millis(dt: DateTime<Utc>) -> String {
+pub(crate) fn format_iso_millis(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     format_iso_millis(Utc::now())
 }
 
-fn get_oake_home() -> Result<PathBuf, String> {
+pub(crate) fn get_oake_home() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("OAKE_HOME") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -446,7 +451,7 @@ fn get_oake_home() -> Result<PathBuf, String> {
 }
 
 /// Resolve a path typed by a person: trims it and expands a leading `~`.
-fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
+pub(crate) fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
     let trimmed = input.trim();
     if let Some(home) = home {
         if trimmed == "~" {
@@ -459,7 +464,7 @@ fn expand_user_path(input: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn clean_path_string(p: &Path) -> String {
+pub(crate) fn clean_path_string(p: &Path) -> String {
     let raw = p.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -470,7 +475,7 @@ fn clean_path_string(p: &Path) -> String {
     raw
 }
 
-fn normalize_rel_path(rel: &Path) -> String {
+pub(crate) fn normalize_rel_path(rel: &Path) -> String {
     rel.components()
         .filter_map(|c| match c {
             Component::Normal(os) => Some(os.to_string_lossy().to_string()),
@@ -500,7 +505,7 @@ fn resolve_safe_workspace_file(workspace_root: &Path, relative_path: &str) -> Re
     Ok(abs)
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let out = hasher.finalize();
@@ -509,7 +514,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     arr
 }
 
-fn sha256_prefixed(data: &[u8]) -> String {
+pub(crate) fn sha256_prefixed(data: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha256_bytes(data)))
 }
 
@@ -527,7 +532,7 @@ fn encode_40bits_base32(bytes: &[u8], offset: usize) -> String {
     out
 }
 
-fn generate_ulid_at(ts_ms: u64) -> String {
+pub(crate) fn generate_ulid_at(ts_ms: u64) -> String {
     let mut guard = ULID_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (ref mut last_ts, ref mut last_rand) = *guard;
 
@@ -641,7 +646,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn serialize_canonical_json(value: &Value) -> String {
+pub(crate) fn serialize_canonical_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => {
@@ -736,7 +741,7 @@ fn write_new_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut options.open(path)?, contents)
 }
 
-fn load_or_create_identity_internal() -> Result<(StoredIdentityFile, SigningKey, PathBuf), String> {
+pub(crate) fn load_or_create_identity_internal() -> Result<(StoredIdentityFile, SigningKey, PathBuf), String> {
     let oake_home = get_oake_home()?;
     fs::create_dir_all(&oake_home)
         .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
@@ -800,7 +805,7 @@ pub fn get_identity() -> Result<IdentityInfo, String> {
     })
 }
 
-fn sign_artifact_payload(
+pub(crate) fn sign_artifact_payload(
     signing_key: &SigningKey,
     artifact_hash: &str,
     canon: &str,
@@ -953,6 +958,9 @@ fn infer_artifact_kind(path: &Path) -> &'static str {
 }
 
 fn canonicalize_and_hash(file_path: &Path, canon_method: &str) -> Result<(String, u64), String> {
+    if canon_method == crate::snapshot::MANIFEST_CANON {
+        return Err("This proof covers a snapshot of a whole folder, not one file. Check it with a replay.".to_string());
+    }
     validate_canon_method(canon_method)?;
     let raw_bytes = fs::read(file_path)
         .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
@@ -1061,7 +1069,7 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 // Local .oake/index.jsonl & Bundle Reading/Writing
 // ============================================================================
 
-fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, String> {
+pub(crate) fn read_local_index(index_path: &Path) -> Result<Vec<LocalIndexRow>, String> {
     if !index_path.exists() {
         return Ok(Vec::new());
     }
@@ -1135,7 +1143,7 @@ const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Reads at most `limit` bytes, whatever size the archive claims.
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     reader
         .take(limit + 1)
@@ -1147,7 +1155,7 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
+pub(crate) fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
     let bytes = fs::read(bundle_path).ok()?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
     let entry_file = archive.by_name("entry.json").ok()?;
@@ -1156,7 +1164,7 @@ fn read_entry_from_bundle_file(bundle_path: &Path) -> Option<LedgerEntry> {
 }
 
 /// Timestamp authorities, Bitcoin calendar and block recorded in a proof, for display.
-fn proof_summary(entry: Option<&LedgerEntry>) -> (Vec<String>, String, Option<u64>) {
+pub(crate) fn proof_summary(entry: Option<&LedgerEntry>) -> (Vec<String>, String, Option<u64>) {
     let Some(entry) = entry else {
         return (Vec::new(), String::new(), None);
     };
@@ -2430,7 +2438,7 @@ fn submit_blinded_digest_to_calendars(
 // Workspace Registry & Scanning
 // ============================================================================
 
-fn load_workspace_records() -> Result<Vec<StoredWorkspaceRecord>, String> {
+pub(crate) fn load_workspace_records() -> Result<Vec<StoredWorkspaceRecord>, String> {
     let oake_home = get_oake_home()?;
     let reg_path = oake_home.join("desktop-workspaces.json");
     if !reg_path.exists() {
@@ -2720,14 +2728,14 @@ fn scan_workspace_ref(path: &str) -> Result<WorkspaceScanResult, String> {
 // Anchor Files (Local Ed25519 + RFC 3161 TSAs + Batched OTS + .oake.zip)
 // ============================================================================
 
-struct PreparedFilePayload {
-    relative_path: String,
-    artifact_hash: String,
-    canonicalization: String,
-    client_ts: String,
-    signature: String,
-    artifact_kind: String,
-    byte_size: u64,
+pub(crate) struct PreparedFilePayload {
+    pub(crate) relative_path: String,
+    pub(crate) artifact_hash: String,
+    pub(crate) canonicalization: String,
+    pub(crate) client_ts: String,
+    pub(crate) signature: String,
+    pub(crate) artifact_kind: String,
+    pub(crate) byte_size: u64,
 }
 
 /// Where one captured file sits in the chain. Fixed before its timestamps are requested,
@@ -2769,8 +2777,7 @@ pub fn anchor_files(
         }
     }
 
-    let oake_home = get_oake_home()?;
-    let (identity, signing_key, _) = load_or_create_identity_internal()?;
+    let (_, signing_key, _) = load_or_create_identity_internal()?;
 
     let mut prepared = Vec::with_capacity(relative_paths.len());
     let mut seen_rel = HashSet::new();
@@ -2797,6 +2804,21 @@ pub fn anchor_files(
         });
     }
 
+    anchor_prepared(&root_canon, clean_workspace, repo_name, prepared, note, offline)
+}
+
+/// Signs, timestamps and records already hashed payloads in the workspace's chain.
+/// Shared by file anchoring and snapshot anchoring.
+pub(crate) fn anchor_prepared(
+    root_canon: &Path,
+    clean_workspace: String,
+    repo_name: Option<String>,
+    prepared: Vec<PreparedFilePayload>,
+    note: Option<String>,
+    offline: bool,
+) -> Result<AnchorBatchResult, String> {
+    let oake_home = get_oake_home()?;
+    let (identity, _signing_key, _) = load_or_create_identity_internal()?;
     let empty_files: Vec<String> = prepared
         .iter()
         .filter(|p| p.byte_size == 0)
@@ -3693,9 +3715,6 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
     })
 }
 
-/// Tests that point OAKE_HOME somewhere else take turns.
-#[cfg(test)]
-static OAKE_HOME_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod verdict_tests {
@@ -3746,7 +3765,7 @@ mod verdict_tests {
 
     #[test]
     fn offline_save_is_not_reported_as_verified() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-verdict-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -3907,7 +3926,7 @@ mod empty_file_and_guide_tests {
 
     #[test]
     fn saving_an_empty_file_is_reported_and_the_guide_names_real_files() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-empty-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -4066,7 +4085,7 @@ mod stamp_tests {
 
     #[test]
     fn saving_stamps_the_key_and_covers_notebook_outputs() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-stamp-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -4087,7 +4106,7 @@ mod stamp_tests {
 
     #[test]
     fn a_saved_proof_fails_when_its_chain_position_is_changed() {
-        let _home = OAKE_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("oake-chain-{}", generate_ulid_at(now_ms())));
         let ws = tmp.join("ws");
         fs::create_dir_all(&ws).unwrap();

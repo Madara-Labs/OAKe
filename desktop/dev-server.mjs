@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { wrapMocks } from './dev-mock.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -1634,7 +1635,9 @@ const COMMAND_MAP = {
 	push_workspace: handlePushWorkspace,
 	upgrade_workspace: handleUpgradeWorkspace,
 	set_auto_snapshot: handleSetAutoSnapshot,
-	browse_directory: handleBrowseDirectory
+	browse_directory: handleBrowseDirectory,
+	// Snapshot / proof / replay commands (and the folder list they hang off) are mocked in memory.
+	...wrapMocks()
 };
 
 // ============================================================================

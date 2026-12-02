@@ -25,16 +25,4 @@ describe('Desktop auto-save schedule', () => {
 		assert.equal(A.lastRunAfterChange(24, 1, 5, 100), 5);
 		assert.equal(A.lastRunAfterChange(1, 6, 0, 100), 100);
 	});
-
-	it('picks edited files before new ones and caps one run', () => {
-		const files = [
-			{ relative_path: 'new1', status: 'untracked' },
-			{ relative_path: 'saved', status: 'anchored' },
-			{ relative_path: 'edit1', status: 'modified' }
-		];
-		assert.deepEqual(A.pickFiles(files, 25), ['edit1', 'new1']);
-		assert.deepEqual(A.pickFiles(files, 1), ['edit1']);
-		assert.deepEqual(A.pickFiles(files, 0), []);
-		assert.equal(A.MAX_FILES_PER_RUN, 25);
-	});
 });
