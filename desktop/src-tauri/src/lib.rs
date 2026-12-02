@@ -9,7 +9,7 @@ use oake_core::{
     WorkspaceSummary,
 };
 use snapshot::{
-    ReplayExportResult, ReplayVerifyResult, RestoreResult, SnapshotAnchorResult, SnapshotChanges,
+    FolderSettings, SyncResult, ReplayExportResult, ReplayVerifyResult, RestoreResult, SnapshotAnchorResult, SnapshotChanges,
     SnapshotResult, SnapshotSummary,
 };
 
@@ -128,6 +128,46 @@ async fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String
     run_on_worker_thread(move || snapshot::verify_replay(replay_path)).await
 }
 
+#[tauri::command]
+async fn folder_settings(path: String) -> Result<FolderSettings, String> {
+    run_on_worker_thread(move || snapshot::folder_settings(path)).await
+}
+
+#[tauri::command]
+async fn set_folder_publish(path: String, publish: bool) -> Result<FolderSettings, String> {
+    run_on_worker_thread(move || snapshot::set_folder_publish(path, publish)).await
+}
+
+#[tauri::command]
+async fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
+    run_on_worker_thread(move || snapshot::sync_proofs(path, offline)).await
+}
+
+/// Opens one public record page in the default browser. The address is built here from the
+/// ledger and a record number, so the page can't ask to open anything else.
+#[tauri::command]
+async fn open_public_record(seq: u64) -> Result<(), String> {
+    let url = oake_core::ledger::record_url(&oake_core::ledger::ledger_endpoint()?, seq);
+    run_on_worker_thread(move || open_in_browser(&url)).await
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't open the browser: {}", e))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -151,6 +191,10 @@ pub fn run() {
             restore_snapshot,
             export_replay,
             verify_replay,
+            folder_settings,
+            set_folder_publish,
+            sync_proofs,
+            open_public_record,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OAKe Desktop");

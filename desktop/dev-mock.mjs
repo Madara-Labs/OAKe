@@ -8,6 +8,11 @@
  *   MOCK_LATENCY=400            add latency (ms) to every command
  *   MOCK_FAIL=anchor_workspace  comma list of commands that always fail
  *   MOCK_EMPTY=1                start with no protected folders
+ *   MOCK_LEDGER=limit           publishing fails the way the ledger can: offline | busy | limit | full | refused
+ *   MOCK_ANCHOR=unchanged       anchor_workspace returns anchored: false (unchanged) or throws a rate limit (limit)
+ *   MOCK_FAIL=sync_proofs       publishing throws (as if the backend failed)
+ * Folders: "Thesis drafts" publishes (older proofs confirmed on Bitcoin, the newest waiting),
+ * "Lab notebook 2026" hasn't chosen yet (shows the publish question), the third has gone.
  * Magic paths: a folder path containing "missing" has gone; a restore destination
  * containing "exists" is refused; a replay file name containing "tampered" fails
  * some snapshots, and one containing "broken" can't be read.
@@ -16,6 +21,10 @@
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const LATENCY = Number(process.env.MOCK_LATENCY || 120);
+const LEDGER_PROBLEM = process.env.MOCK_LEDGER || '';
+const ANCHOR_MODE = process.env.MOCK_ANCHOR || '';
+const LEDGER = 'https://madaralabs.cc';
+let nextSeq = 101;
 const FAIL = new Set((process.env.MOCK_FAIL || '').split(',').map((s) => s.trim()).filter(Boolean));
 
 // Small deterministic PRNG so the data is the same on every start.
@@ -97,19 +106,26 @@ function buildFolder(path, { seed, days, perDay, anchorEveryHours, confirmedAfte
 		if (!covered.length) continue;
 		anchors.push({ at: t, entry: ulid(r), last: covered[covered.length - 1].id });
 	}
-	return { path, name: path.split('/').pop(), snaps, anchors, confirmedAfterMs: confirmedAfterHours * HOUR, rand: r, calls: 0, exists: true };
+	return { path, name: path.split('/').pop(), snaps, anchors, confirmedAfterMs: confirmedAfterHours * HOUR, rand: r, calls: 0, exists: true, publish: null };
 }
 
+const SAVED = { state: 'saved', anchor_entry_id: null, anchored_at: null, tsa_count: 0, btc_block: null, btc_time: null, public_seq: null, public_url: null };
+
+/** Like the backend: "confirmed" only for a published proof the ledger has checked on Bitcoin. */
 function proofOf(folder, snap) {
 	const a = folder.anchors.find((x) => x.at >= snap._t);
-	if (!a) return { state: 'saved', anchor_entry_id: null, anchored_at: null, tsa_count: 0, btc_block: null };
-	const confirmed = Date.now() - a.at > folder.confirmedAfterMs;
+	if (!a) return { ...SAVED };
+	const published = a.seq != null;
+	const confirmed = published && Date.now() - a.at > folder.confirmedAfterMs;
 	return {
 		state: confirmed ? 'confirmed' : 'timestamped',
 		anchor_entry_id: a.entry,
 		anchored_at: new Date(a.at).toISOString(),
 		tsa_count: 2,
-		btc_block: confirmed ? 905_000 + Math.floor((a.at - (Date.now() - 31 * DAY)) / 600_000) : null
+		btc_block: confirmed ? 905_000 + Math.floor((a.at - (Date.now() - 31 * DAY)) / 600_000) : null,
+		btc_time: confirmed ? new Date(a.at + 2 * HOUR).toISOString() : null,
+		public_seq: published ? a.seq : null,
+		public_url: published ? `${LEDGER}/records/view?seq=${a.seq}` : null
 	};
 }
 
@@ -126,7 +142,10 @@ const folders = new Map();
 function seedFolders() {
 	if (process.env.MOCK_EMPTY) return;
 	const add = (f) => folders.set(f.path, f);
-	add(buildFolder('~/Documents/Thesis drafts', { seed: 11, days: 31, perDay: 3, anchorEveryHours: 12 }));
+	const thesis = buildFolder('~/Documents/Thesis drafts', { seed: 11, days: 31, perDay: 3, anchorEveryHours: 12 });
+	thesis.publish = true;
+	for (const a of thesis.anchors) a.seq = nextSeq++;
+	add(thesis);
 	add(buildFolder('~/Documents/Lab notebook 2026', { seed: 29, days: 4, perDay: 2, anchorEveryHours: 24, confirmedAfterHours: 9999 }));
 	const gone = buildFolder('~/Documents/old-survey-missing', { seed: 5, days: 3, perDay: 1, anchorEveryHours: 24 });
 	gone.exists = false;
@@ -208,6 +227,37 @@ export const mockHandlers = {
 		return [...f.snaps].reverse().map((s) => toSummary(f, s));
 	},
 
+	async folder_settings({ path }) {
+		return { publish: getFolder(path).publish };
+	},
+
+	async set_folder_publish({ path, publish }) {
+		const f = getFolder(path);
+		f.publish = Boolean(publish);
+		return { publish: f.publish };
+	},
+
+	async sync_proofs({ path, offline }) {
+		const f = getFolder(path);
+		const waiting = () => f.anchors.filter((a) => a.seq == null).length;
+		const result = (published, problem) => ({ publish: f.publish, published, unpublished: waiting(), problem, ledger: LEDGER });
+		if (offline || f.publish !== true) return result(0, null);
+		if (LEDGER_PROBLEM && waiting()) {
+			const messages = {
+				offline: "The public ledger can't be reached: connection refused",
+				busy: 'HTTP 503',
+				limit: 'Daily limit for this signing key reached.',
+				full: 'The ledger is full for now',
+				refused: 'entry.json has missing or malformed fields'
+			};
+			const retry = { limit: 3600, busy: 120, full: 86400 }[LEDGER_PROBLEM] ?? null;
+			return result(0, { kind: LEDGER_PROBLEM, message: messages[LEDGER_PROBLEM] || 'HTTP 500', retry_after_secs: retry });
+		}
+		let published = 0;
+		for (const a of f.anchors) if (a.seq == null) { a.seq = nextSeq++; published++; }
+		return result(published, null);
+	},
+
 	async snapshot_changes({ path, snapshot_id }) {
 		const f = getFolder(path);
 		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');
@@ -217,8 +267,11 @@ export const mockHandlers = {
 	async anchor_workspace({ path, offline }) {
 		const f = getFolder(path);
 		if (offline) return { anchored: false, entry_id: null, snapshot_id: null, covers_snapshots: 0, ots_status: 'skipped', tsas: [] };
+		const headId = f.snaps.at(-1)?.id ?? null;
+		if (ANCHOR_MODE === 'limit') throw new Error('Rate limit: timestamp cooldown active, try again in a minute');
+		if (ANCHOR_MODE === 'unchanged') return { anchored: false, entry_id: null, snapshot_id: headId, covers_snapshots: 0, ots_status: 'none', tsas: [] };
 		const uncovered = f.snaps.filter((s) => proofOf(f, s).state === 'saved');
-		if (!uncovered.length) return { anchored: false, entry_id: null, snapshot_id: null, covers_snapshots: 0, ots_status: 'none', tsas: [] };
+		if (!uncovered.length) return { anchored: false, entry_id: null, snapshot_id: headId, covers_snapshots: 0, ots_status: 'none', tsas: [] };
 		const entry = ulid(f.rand);
 		f.anchors.push({ at: Date.now(), entry, last: uncovered.at(-1).id });
 		return { anchored: true, entry_id: entry, snapshot_id: uncovered.at(-1).id, covers_snapshots: uncovered.length, ots_status: 'pending', tsas: ['FreeTSA', 'DigiCert'] };
