@@ -1,13 +1,13 @@
 /**
- * OAKe desktop: "a folder that remembers".
+ * OAKe desktop: protect a folder, prove when each version existed, publish the proof.
  *
- * Vocabulary: Folder, Snapshot, Timeline, Proof, Restore, Replay.
+ * One automatic flow per folder: save a version → get proof of time (timestamp) → publish
+ * the proof's public record → later, Bitcoin confirmation read back from the ledger.
+ * Words on screen: folder, version, proof, public record, replay file. No other jargon.
+ *
  * Runs inside Tauri v2 (`window.__TAURI_INTERNALS__.invoke`) or, in a browser,
  * against `node desktop/dev-server.mjs` via `fetch('/api/<command>')`.
- *
- * Backend commands used (see desktop/UI-COMMANDS.md): list_workspaces, add_workspace,
- * remove_workspace, snapshot_workspace, list_snapshots, snapshot_changes, anchor_workspace,
- * restore_snapshot, export_replay, verify_replay, verify_bundle. Preview only: pick_path.
+ * Backend commands used: see desktop/UI-COMMANDS.md.
  */
 (() => {
 	'use strict';
@@ -16,29 +16,33 @@
 		window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function'
 	);
 	const Autosave = globalThis.OakeAutosave;
+	const Status = globalThis.OakeStatus;
 
 	const KEY_HOURS = 'oake-desktop-autosave-hours';
 	const KEY_LAST = 'oake-desktop-anchor-last';
 	const KEY_OFFLINE = 'oake-desktop-offline';
+	const KEY_PUBLISH_DEFAULT = 'oake-desktop-publish-default';
 
-	const SNAPSHOT_POLL_MS = 30_000;
-	const SCHEDULER_TICK_MS = 60_000;
-	const ANCHOR_RETRY_MS = 10 * 60_000;
+	const DEFAULT_HOURS = 6;
+	const TICK_MS = 60_000; // save every folder, run due proofs, retry publishing
+	const SYNC_EVERY_MS = 30 * 60_000; // Bitcoin progress check for published folders
 	const DAYS_PER_PAGE = 14;
 	const CHANGES_SHOWN = 100;
 
+	const storedHours = localStorage.getItem(KEY_HOURS);
 	const state = {
 		view: 'home', // 'home' | 'folder'
 		folders: null, // null = loading
 		foldersError: null,
 		cards: {}, // path -> { snaps: SnapshotSummary[] | null }
+		info: {}, // path -> { publish, phase, problem, firstRun, syncedAt }
 		folder: null, // see openFolder()
 		menuOpen: false,
-		hours: Autosave.normalizeHours(localStorage.getItem(KEY_HOURS)),
+		hours: storedHours === null ? DEFAULT_HOURS : Autosave.normalizeHours(storedHours),
 		offline: localStorage.getItem(KEY_OFFLINE) === 'true',
+		publishDefault: localStorage.getItem(KEY_PUBLISH_DEFAULT) !== 'false',
 		anchorLast: readJson(KEY_LAST, {}),
-		anchorRetryAt: {},
-		anchoring: false,
+		busy: new Set(), // folders with a proof or publish running
 		busyModal: false,
 		flow: null // the dialog currently open: { kind, ... }
 	};
@@ -46,6 +50,8 @@
 	function readJson(key, fallback) {
 		try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 	}
+
+	const infoOf = (path) => (state.info[path] ||= { publish: null, phase: null, problem: null, firstRun: false, syncedAt: 0 });
 
 	// ========================================================================
 	// Backend bridge
@@ -79,13 +85,17 @@
 		list_workspaces: 'load your folders',
 		add_workspace: 'protect that folder',
 		remove_workspace: 'stop protecting that folder',
-		snapshot_workspace: 'save a snapshot',
-		list_snapshots: 'load the timeline',
+		snapshot_workspace: 'save this folder',
+		list_snapshots: 'load the versions',
 		snapshot_changes: 'list the changed files',
-		anchor_workspace: 'timestamp this folder',
+		anchor_workspace: 'get proof of time',
+		sync_proofs: 'publish the proof',
+		folder_settings: 'read this folder’s settings',
+		set_folder_publish: 'change publishing for this folder',
+		open_public_record: 'open the public record',
 		restore_snapshot: 'restore this version',
-		export_replay: 'export the replay',
-		verify_replay: 'check that replay',
+		export_replay: 'save the replay file',
+		verify_replay: 'check that file',
 		verify_bundle: 'check that proof'
 	};
 
@@ -102,9 +112,9 @@
 		if (/space|enospc|quota/.test(raw))
 			return `OAKe couldn't ${what}: there isn't enough free space. Free some up and try again.`;
 		if (/network|timeout|timed out|unreachable|offline|dns|connect|fetch/.test(raw))
-			return `OAKe couldn't ${what}: the timestamp services can't be reached. Check your connection and try again.`;
+			return `OAKe couldn't ${what}: the internet services it needs can't be reached. Check your connection and try again.`;
 		if (/rate|cooldown|too soon|too many/.test(raw))
-			return `OAKe couldn't ${what}: timestamps were requested a moment ago. Wait a few minutes and try again.`;
+			return `OAKe couldn't ${what}: it asked a moment ago. Wait a few minutes and try again.`;
 		if (/corrupt|invalid|malformed|not a valid|unsupported/.test(raw))
 			return `OAKe couldn't ${what}: that file isn't a valid OAKe file.`;
 		return `OAKe couldn't ${what}. Nothing was changed. Try again in a moment.`;
@@ -142,7 +152,7 @@
 		try {
 			if (isTauri) {
 				const r = await window.__TAURI_INTERNALS__.invoke('plugin:dialog|save', {
-					options: { title, defaultPath: defaultName, filters: [{ name: 'OAKe replay', extensions: ['oake-replay'] }] }
+					options: { title, defaultPath: defaultName, filters: [{ name: 'OAKe replay file', extensions: ['oake-replay'] }] }
 				});
 				return r || null;
 			}
@@ -153,14 +163,14 @@
 		}
 	}
 
-	async function pickReplayFile() {
+	async function pickCheckFile() {
 		try {
 			if (isTauri) {
 				const r = await window.__TAURI_INTERNALS__.invoke('plugin:dialog|open', {
 					options: {
 						multiple: false,
-						title: 'Choose a replay or proof file',
-						filters: [{ name: 'OAKe replay or proof', extensions: ['oake-replay', 'zip'] }]
+						title: 'Choose a file to check',
+						filters: [{ name: 'OAKe replay or proof file', extensions: ['oake-replay', 'zip'] }]
 					}
 				});
 				return r || null;
@@ -206,24 +216,13 @@
 		const withYear = d.getFullYear() !== today.getFullYear();
 		return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', ...(withYear ? { year: 'numeric' } : {}) });
 	}
-	function relTime(iso) {
-		const d = dateOf(iso);
-		if (!d) return 'unknown';
-		const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
-		if (s < 45) return 'just now';
-		const m = Math.round(s / 60);
-		if (m < 60) return `${m} min ago`;
-		const h = Math.round(m / 60);
-		if (h < 24) return `${h} h ago`;
-		const days = Math.round(h / 24);
-		return days === 1 ? 'yesterday' : `${days} days ago`;
-	}
 	const bytesLabel = (b) => (b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`);
 	const sepOf = (p) => (/^[A-Za-z]:\\|\\/.test(p) && !p.includes('/') ? '\\' : '/');
 	const joinPath = (dir, name) => `${dir.replace(/[\\/]+$/, '')}${sepOf(dir)}${name}`;
 	const baseName = (p) => String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
 	const safeName = (s) => String(s).replace(/[\\/:*?"<>|]+/g, '-').trim() || 'folder';
 	const offlineNow = () => state.offline || navigator.onLine === false;
+	const snapsOf = (path) => (state.folder?.path === path ? state.folder.snaps : state.cards[path]?.snaps);
 
 	function toast(message, kind = 'info') {
 		const el = document.createElement('div');
@@ -248,7 +247,7 @@
 
 	const CHIPS = {
 		saved: ['Saved', 'chip-saved', ''],
-		timestamped: ['Timestamped', 'chip-timestamped', ICON.check],
+		timestamped: ['Proven', 'chip-timestamped', ICON.check],
 		confirmed: ['Confirmed on Bitcoin', 'chip-confirmed', ICON.check]
 	};
 	function chip(stateName) {
@@ -257,7 +256,7 @@
 	}
 
 	function summarize(s) {
-		if (!s.parent_id) return `First snapshot, ${plural(s.file_count, 'file')}`;
+		if (!s.parent_id) return `First version, ${plural(s.file_count, 'file')}`;
 		const parts = [];
 		if (s.modified) parts.push(`${plural(s.modified, 'file')} changed`);
 		if (s.added) parts.push(`${s.added} added`);
@@ -265,9 +264,58 @@
 		return parts.length ? parts.join(', ') : 'No file changes';
 	}
 
-	/** Newest snapshot already covered by a timestamp: what the folder is "proven through". */
-	function provenThrough(snaps) {
-		return (snaps || []).find((s) => s.proof && s.proof.state !== 'saved') || null;
+	// ----- Status -------------------------------------------------------------
+
+	function statusOf(path) {
+		const f = state.folders?.find((x) => x.path === path);
+		const info = infoOf(path);
+		return Status.folderStatus({
+			exists: f ? f.exists : true,
+			snaps: snapsOf(path) ?? null,
+			publish: info.publish,
+			phase: info.phase,
+			problem: info.problem,
+			offline: offlineNow(),
+			hours: state.hours,
+			nextProofAt: Status.nextProofAt(state.hours, state.anchorLast[path] || 0, Date.now())
+		});
+	}
+
+	/** The public record of the newest proven version, as { seq, url }, or null. */
+	function recordOf(path) {
+		const p = Status.newestProven(snapsOf(path))?.proof;
+		return p && p.public_seq != null && p.public_url ? { seq: p.public_seq, url: p.public_url } : null;
+	}
+
+	function statusBlock(path, { compact = false } = {}) {
+		const st = statusOf(path);
+		const info = infoOf(path);
+		const rec = recordOf(path);
+		const link = rec && !compact
+			? `<button class="link" type="button" data-action="open-record" data-seq="${esc(rec.seq)}" data-url="${esc(rec.url)}">See the public record ↗</button>`
+			: '';
+		const retry = !compact && info.problem && !info.phase && !offlineNow()
+			? ` <button class="btn" type="button" data-action="retry-folder" data-path="${esc(path)}">Try now</button>`
+			: '';
+		return `<p class="status tone-${esc(st.tone)}"><span class="dot" aria-hidden="true"></span><span>${esc(st.text)}</span></p>
+			${st.sub ? `<p class="status-sub">${esc(st.sub)}${retry}</p>` : retry ? `<p class="status-sub">${retry}</p>` : ''}
+			${link ? `<p class="status-sub">${link}</p>` : ''}`;
+	}
+
+	/** The steps shown while a newly added folder goes through the flow for the first time. */
+	function firstRunSteps(path) {
+		const info = infoOf(path);
+		const snaps = snapsOf(path) || [];
+		const proven = Status.newestProven(snaps);
+		const rec = recordOf(path);
+		const step = (done, active, text) =>
+			`<li class="step ${done ? 'done' : active ? 'active' : ''}"><span class="step-mark" aria-hidden="true">${done ? ICON.check : ''}</span>${esc(text)}</li>`;
+		const steps = [
+			step(snaps.length > 0, info.phase === 'saving', snaps.length ? `First version saved, ${plural(snaps[snaps.length - 1].file_count, 'file')}` : 'Saving the first version'),
+			step(Boolean(proven), info.phase === 'timestamping', proven ? 'Proof of time received' : 'Getting proof of time')
+		];
+		if (info.publish === true) steps.push(step(Boolean(rec), info.phase === 'publishing', rec ? 'Public record published' : 'Publishing the public record'));
+		return `<ol class="steps" aria-label="Protecting this folder">${steps.join('')}</ol>`;
 	}
 
 	// ========================================================================
@@ -281,6 +329,20 @@
 		else renderFolder(focus);
 	}
 
+	/** Redraws whatever shows this folder's status, without losing focus or open panels. */
+	function refreshFolderUI(path) {
+		if (state.view === 'home') {
+			if (!modal().open && !$('main').contains(document.activeElement)) renderHome();
+			else {
+				const el = document.querySelector(`.card[data-path="${CSS.escape(path)}"] .card-status`);
+				if (el) el.innerHTML = statusBlock(path, { compact: true });
+			}
+		} else if (state.folder?.path === path) {
+			refreshHead();
+			renderTimeline();
+		}
+	}
+
 	function setMain(html, focusHeading = false) {
 		$('main').innerHTML = html;
 		if (focusHeading) {
@@ -292,9 +354,11 @@
 	function dropZone(compact) {
 		return `<section class="dropzone ${compact ? 'compact' : ''}" aria-labelledby="dz-title">
 			${ICON.folder}
-			<h1 id="dz-title">Drop a folder to protect it</h1>
-			<p>OAKe quietly saves every state of the folder, and timestamps it now and then, so you can later prove how your work evolved.</p>
-			<button class="btn primary large" type="button" data-action="choose-folder">Choose folder</button>
+			<h1 id="dz-title">${compact ? 'Protect another folder' : 'Prove when you made your work'}</h1>
+			${compact ? '' : '<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>'}
+			<button class="btn primary large" type="button" data-action="choose-folder">Add a folder</button>
+			<p class="small muted">or drop one here</p>
+			${compact ? '' : '<p class="small"><button class="link" type="button" data-action="check-pick">Got a file someone sent you? Check it</button></p>'}
 		</section>`;
 	}
 
@@ -316,47 +380,15 @@
 
 	function card(f) {
 		const name = esc(f.name || baseName(f.path));
-		if (f.exists === false) {
-			return `<li><button class="card missing" type="button" data-action="open-missing" data-path="${esc(f.path)}">
-				<span class="card-name">${name}</span><span class="card-path">${esc(f.path)}</span>
-				<span class="card-foot"><span class="chip chip-problem">Folder not found</span></span></button></li>`;
-		}
-		const snaps = state.cards[f.path]?.snaps;
-		let when = '<span class="muted small">Loading…</span>';
-		let status = '';
-		if (snaps === undefined) {
-			// still loading
-		} else if (snaps === null) {
-			when = '<span class="muted small">Timeline unavailable</span>';
-		} else if (snaps.length === 0) {
-			when = '<span class="muted small">No snapshots yet</span>';
-			status = chip('saved');
-		} else {
-			when = `<span class="small">Last snapshot ${esc(relTime(snaps[0].taken_at))}</span>`;
-			const through = provenThrough(snaps);
-			status = chip(through ? through.proof.state : 'saved');
-			if (through) when += `<span class="muted small">Proven through ${esc(fmtShort(through.taken_at))}</span>`;
-		}
-		return `<li><button class="card" type="button" data-action="open-folder" data-path="${esc(f.path)}">
+		const missing = f.exists === false;
+		return `<li><button class="card ${missing ? 'missing' : ''}" type="button" data-action="${missing ? 'open-missing' : 'open-folder'}" data-path="${esc(f.path)}">
 			<span class="card-name">${name}</span><span class="card-path">${esc(f.path)}</span>
-			<span class="card-foot">${when}</span><span class="card-foot">${status}</span></button></li>`;
+			<span class="card-status">${statusBlock(f.path, { compact: true })}</span></button></li>`;
 	}
 
 	// ========================================================================
 	// Rendering: folder view
 	// ========================================================================
-
-	function statusText(fv) {
-		const latest = fv.snaps && fv.snaps[0];
-		const base = latest ? `Protected · last snapshot ${relTime(latest.taken_at)}` : 'Protected · no snapshots yet';
-		return offlineNow() ? `${base} · timestamps paused` : base;
-	}
-
-	function scheduleSentence() {
-		return state.hours === 0
-			? 'timestamps are switched off, so new snapshots stay Saved only'
-			: `currently ${state.hours === 1 ? 'every hour' : state.hours === 24 ? 'every day' : `every ${state.hours} hours`}`;
-	}
 
 	function renderFolder(focus = false) {
 		const fv = state.folder;
@@ -367,49 +399,71 @@
 				<div class="fv-title">
 					<h1>${esc(fv.name)}</h1>
 					<p class="fv-path">${esc(fv.path)}</p>
-					<p class="status ${offlineNow() ? 'warn' : ''}"><span class="dot" aria-hidden="true"></span><span id="status-text">${esc(statusText(fv))}</span></p>
 				</div>
 				<div class="fv-actions">
-					<button class="btn primary" type="button" id="btn-snap" data-action="snapshot-now" ${fv.snapBusy ? 'disabled' : ''}>${fv.snapBusy ? 'Saving…' : 'Snapshot now'}</button>
 					<button class="icon-btn" type="button" id="btn-menu" data-action="menu" aria-label="More actions" aria-haspopup="menu" aria-expanded="${state.menuOpen}">${ICON.more}</button>
 					${state.menuOpen ? menuHtml() : ''}
 				</div>
 			</div>
+			<div id="fv-status" aria-live="polite">${headHtml(fv)}</div>
 			<div id="notices">${noticesHtml(fv)}</div>
-			<p class="honesty">A snapshot is proven to exist <strong>no later than</strong> the next timestamp that covers it, so how precisely you can prove a date equals the time between timestamps (${esc(scheduleSentence())}). <button class="link" type="button" data-action="settings">Change schedule</button></p>
+			<h2 class="section">Versions</h2>
+			<p class="small muted intro">OAKe saves a version whenever files change, while the app is open. Open one to see what changed or to get it back.</p>
 			<div id="timeline"></div>
 		</div>`, focus);
 		renderTimeline(true);
 	}
 
+	function headHtml(fv) {
+		const info = infoOf(fv.path);
+		if (info.firstRun) return firstRunSteps(fv.path);
+		return statusBlock(fv.path);
+	}
+
+	function refreshHead() {
+		const fv = state.folder;
+		if (!fv) return;
+		const h = $('fv-status');
+		if (h) h.innerHTML = headHtml(fv);
+		const n = $('notices');
+		if (n) n.innerHTML = noticesHtml(fv);
+	}
+
 	function menuHtml() {
+		const info = infoOf(state.folder.path);
+		const publishItem = info.publish === true
+			? '<button role="menuitem" type="button" data-action="publish-off">Stop publishing proofs</button>'
+			: '<button role="menuitem" type="button" data-action="publish-on">Publish proofs publicly…</button>';
 		return `<div class="menu" role="menu" aria-label="Folder actions">
-			<button role="menuitem" type="button" data-action="export-open">Export replay…</button>
-			<button role="menuitem" type="button" data-action="settings">Proof settings</button>
+			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
+			${publishItem}
+			<button role="menuitem" type="button" data-action="settings">Settings</button>
 			<hr />
 			<button role="menuitem" type="button" class="danger" data-action="stop-open">Stop protecting</button>
 		</div>`;
 	}
 
+	const PUBLIC_SENTENCE = 'A public record of each proof is published at madaralabs.cc. It shows a fingerprint and the time, never your files or the folder’s name, and it can’t be deleted.';
+
 	function noticesHtml(fv) {
 		const out = [];
+		const info = infoOf(fv.path);
 		if (fv.notice) out.push(`<div class="notice error" role="alert"><div class="grow">${esc(fv.notice)}</div><button class="btn ghost" type="button" data-action="dismiss-notice">Dismiss</button></div>`);
+		if (info.publish === null && !info.phase && fv.snaps?.length) {
+			out.push(`<div class="notice"><div class="grow"><strong>Publish proofs of this folder?</strong> ${esc(PUBLIC_SENTENCE)}</div>
+				<div class="notice-actions"><button class="btn" type="button" data-action="publish-choose" data-value="false">Keep private</button>
+				<button class="btn primary" type="button" data-action="publish-choose" data-value="true">Publish</button></div></div>`);
+		}
 		if (offlineNow()) {
 			out.push(`<div class="notice"><div class="grow">${state.offline
-				? 'Offline mode is on. OAKe keeps saving snapshots and will timestamp them once you turn it off.'
-				: 'No internet connection. OAKe keeps saving snapshots and will timestamp them when you are back online.'}</div></div>`);
+				? 'Offline mode is on, so nothing is sent anywhere. OAKe keeps saving versions and will prove and publish them once you turn it off in Settings.'
+				: 'No internet connection. OAKe keeps saving versions and will prove and publish them when you are back online.'}</div></div>`);
 		}
 		return out.join('');
 	}
 
-	function refreshNotices() {
-		if (state.view !== 'folder' || !state.folder) return;
-		const n = $('notices');
-		if (n) n.innerHTML = noticesHtml(state.folder);
-	}
-
 	function signature(snaps) {
-		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.anchored_at || ''}`).join('|');
+		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.anchored_at || ''}:${s.proof.public_seq ?? ''}`).join('|');
 	}
 
 	function renderTimeline(force = false) {
@@ -423,21 +477,19 @@
 		const activeId = document.activeElement?.closest?.('.snap')?.dataset.id;
 
 		if (fv.status === 'loading') {
-			host.innerHTML = `<div aria-busy="true" aria-label="Loading the timeline"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>`;
+			host.innerHTML = `<div aria-busy="true" aria-label="Loading the versions"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>`;
 			return;
 		}
 		if (fv.status === 'error') {
-			host.innerHTML = `<div class="empty"><h2>The timeline didn't load</h2><p>${esc(fv.error)}</p>
+			host.innerHTML = `<div class="empty"><h2>The versions didn't load</h2><p>${esc(fv.error)}</p>
 				<button class="btn" type="button" data-action="reload-timeline">Try again</button></div>`;
 			return;
 		}
 		if (!fv.snaps.length) {
-			host.innerHTML = `<div class="empty"><h2>No snapshots yet</h2><p>OAKe will save the first one in a moment, or you can save it now.</p>
-				<button class="btn primary" type="button" data-action="snapshot-now">Snapshot now</button></div>`;
+			host.innerHTML = `<div class="empty"><h2>No versions yet</h2><p>OAKe saves the first version as soon as the folder has files in it.</p></div>`;
 			return;
 		}
 
-		// Group by day, newest first.
 		const days = [];
 		for (const s of fv.snaps) {
 			const k = dayKey(s.taken_at);
@@ -445,7 +497,7 @@
 			days[days.length - 1].items.push(s);
 		}
 		const shown = days.slice(0, fv.shownDays);
-		host.innerHTML = `<h2 class="sr-only">Timeline</h2><div class="timeline">${shown
+		host.innerHTML = `<div class="timeline">${shown
 			.map((d) => `<section aria-label="${esc(d.label)}"><h3 class="day">${esc(d.label)}</h3><ul class="snaps">${d.items.map(snapRow).join('')}</ul></section>`)
 			.join('')}</div>${days.length > shown.length
 			? `<div class="more"><button class="btn" type="button" data-action="more-days">Show earlier days (${days.length - shown.length} more)</button></div>`
@@ -457,15 +509,14 @@
 	function snapRow(s) {
 		const open = state.folder.expanded === s.id;
 		const st = s.proof.state;
-		const time = fmtClock(s.taken_at);
 		return `<li class="snap" data-id="${esc(s.id)}" data-open="${open}">
 			<span class="node node-${esc(st)}" aria-hidden="true">${st === 'confirmed' ? ICON.check : ''}</span>
 			<button class="snap-head" type="button" data-action="toggle-snap" data-id="${esc(s.id)}" aria-expanded="${open}" aria-controls="panel-${esc(s.sequence)}">
-				<span class="snap-time">${esc(time)}</span>
+				<span class="snap-time">${esc(fmtClock(s.taken_at))}</span>
 				<span class="snap-summary">${esc(summarize(s))}</span>
 				${chip(st)}${ICON.chevron}
 			</button>
-			<div class="snap-panel" id="panel-${esc(s.sequence)}" role="region" aria-label="Snapshot from ${esc(fmtShort(s.taken_at))}" ${open ? '' : 'hidden'}></div>
+			<div class="snap-panel" id="panel-${esc(s.sequence)}" role="region" aria-label="Version from ${esc(fmtShort(s.taken_at))}" ${open ? '' : 'hidden'}></div>
 		</li>`;
 	}
 
@@ -482,16 +533,16 @@
 				return `<div class="${cls}"><h4>${title} (${files.length})</h4><ul style="list-style:none;margin:0;padding:0">${files.slice(0, CHANGES_SHOWN).map((f) => `<li>${esc(f)}</li>`).join('')}${extra > 0 ? `<li class="muted">and ${extra} more</li>` : ''}</ul></div>`;
 			};
 			const inner = section('added', 'Added', d.added) + section('modified', 'Changed', d.modified) + section('removed', 'Removed', d.removed);
-			list = inner ? `<div class="changes" tabindex="0" role="group" aria-label="Changed files">${inner}</div>` : `<p class="muted small">No files changed in this snapshot.</p>`;
+			list = inner ? `<div class="changes" tabindex="0" role="group" aria-label="Changed files">${inner}</div>` : `<p class="muted small">No files changed in this version.</p>`;
 		}
 		const p = s.proof;
 		const anchorLine = p.state === 'saved'
-			? 'Not timestamped yet, so it can’t be proven to a date.'
-			: `Timestamp made ${esc(fmtShort(p.anchored_at))}.`;
+			? 'Not proven yet. The next proof will cover it.'
+			: `Proven to exist by ${esc(fmtShort(p.anchored_at))}.`;
 		return `${list}<p class="anchor-line">${anchorLine}</p>
 			<div class="panel-actions">
 				<button class="btn" type="button" data-action="restore-open" data-id="${esc(s.id)}">Restore this version</button>
-				<button class="btn ghost" type="button" data-action="proof-open" data-id="${esc(s.id)}">View proof</button>
+				<button class="btn ghost" type="button" data-action="proof-open" data-id="${esc(s.id)}">Proof details</button>
 			</div>`;
 	}
 
@@ -547,6 +598,8 @@
 			await Promise.all(list.filter((f) => f.exists !== false).map(async (f) => {
 				try { state.cards[f.path] = { snaps: await call('list_snapshots', { path: f.path }) }; }
 				catch { state.cards[f.path] = { snaps: null }; }
+				try { infoOf(f.path).publish = (await call('folder_settings', { path: f.path })).publish ?? null; }
+				catch { /* stays as it was */ }
 			}));
 		} catch (err) {
 			state.folders = state.folders || [];
@@ -560,96 +613,137 @@
 		state.view = 'folder';
 		state.menuOpen = false;
 		state.folder = {
-			path, name: known?.name || baseName(path), snaps: null, status: 'loading', error: null,
-			shownDays: DAYS_PER_PAGE, expanded: null, changes: {}, notice: null, snapBusy: false, renderedSig: null
+			path, name: known?.name || baseName(path), snaps: state.cards[path]?.snaps || null,
+			status: state.cards[path]?.snaps ? 'ready' : 'loading', error: null,
+			shownDays: DAYS_PER_PAGE, expanded: null, changes: {}, notice: null, renderedSig: null
 		};
 		render(true);
-		await loadSnapshots(path);
-		if (state.folder?.path === path) snapshotQuiet(path);
+		await refreshSnaps(path);
+		saveQuiet(path);
 	}
 
-	async function loadSnapshots(path) {
-		const fv = state.folder;
-		if (!fv || fv.path !== path) return;
+	/** Reloads a folder's versions, wherever they are shown. */
+	async function refreshSnaps(path) {
 		try {
 			const snaps = await call('list_snapshots', { path });
-			if (state.folder !== fv) return;
-			fv.snaps = snaps; fv.status = 'ready'; fv.error = null;
 			state.cards[path] = { snaps };
+			const fv = state.folder;
+			if (fv?.path === path) { fv.snaps = snaps; fv.status = 'ready'; fv.error = null; }
 		} catch (err) {
-			if (state.folder !== fv) return;
-			if (!fv.snaps) { fv.status = 'error'; fv.error = err.message; } else fv.notice = err.message;
+			const fv = state.folder;
+			if (fv?.path === path) {
+				if (!fv.snaps) { fv.status = 'error'; fv.error = err.message; } else fv.notice = err.message;
+			}
 		}
-		if (state.view === 'folder' && state.folder === fv) {
-			renderTimeline();
-			refreshStatus();
-			refreshNotices();
-		}
+		refreshFolderUI(path);
 	}
 
-	function refreshStatus() {
-		const el = $('status-text');
-		if (el && state.folder) el.textContent = statusText(state.folder);
+	function setPhase(path, phase) {
+		infoOf(path).phase = phase;
+		refreshFolderUI(path);
 	}
 
-	/** Saves a snapshot if anything changed. Quiet unless the user asked for it. */
-	async function snapshotQuiet(path, manual = false) {
-		const fv = state.folder;
-		if (!fv || fv.path !== path || fv.snapBusy) return;
-		fv.snapBusy = true;
-		const btn = $('btn-snap');
-		if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+	/** Saves a version if anything changed. Quiet: problems show as a notice in the folder view. */
+	async function saveQuiet(path, { showPhase = false } = {}) {
+		if (state.busy.has(path)) return;
+		if (showPhase) setPhase(path, 'saving');
 		try {
 			const res = await call('snapshot_workspace', { path });
-			if (res.created) {
-				await loadSnapshots(path);
-				if (manual) toast('Snapshot saved.');
-			} else if (manual) {
-				toast('Nothing has changed since the last snapshot.');
-			}
-			if (fv.notice && !manual) { fv.notice = null; refreshNotices(); }
+			if (res.created || showPhase) await refreshSnaps(path);
+			if (state.folder?.path === path && state.folder.notice) { state.folder.notice = null; refreshHead(); }
 		} catch (err) {
-			if (manual) toast(err.message, 'error');
-			else if (!fv.notice) { fv.notice = err.message; refreshNotices(); }
+			if (state.folder?.path === path && !state.folder.notice) { state.folder.notice = err.message; refreshHead(); }
 		} finally {
-			fv.snapBusy = false;
-			const b = $('btn-snap');
-			if (b && state.folder === fv) { b.disabled = false; b.textContent = 'Snapshot now'; }
+			if (showPhase) setPhase(path, null);
 		}
 	}
 
-	async function anchorFolder(path, { manual = false } = {}) {
-		if (state.anchoring) return null;
-		state.anchoring = true;
+	/**
+	 * The automatic flow for one folder: get proof of time for the current version, then
+	 * publish it if the folder publishes. Runs once at a time per folder.
+	 */
+	async function proveFolder(path) {
+		if (state.busy.has(path) || offlineNow()) return;
+		state.busy.add(path);
+		const info = infoOf(path);
 		try {
-			const res = await call('anchor_workspace', { path, offline: state.offline });
-			state.anchorLast[path] = Date.now();
-			localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
-			if (res.anchored) {
-				if (manual) toast(`Timestamped ${plural(res.covers_snapshots, 'snapshot')}.`);
-				if (state.folder?.path === path) await loadSnapshots(path);
-			} else if (manual) {
-				toast('Every snapshot is already covered by a timestamp.');
+			setPhase(path, 'timestamping');
+			try {
+				await call('anchor_workspace', { path, offline: false });
+				state.anchorLast[path] = Date.now();
+				localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
+				if (info.problem?.step === 'timestamp') info.problem = null;
+			} catch (err) {
+				info.problem = { step: 'timestamp', retryAt: Status.retryAt(null, Date.now()), message: err.message };
+				return;
 			}
-			return res;
-		} catch (err) {
-			state.anchorRetryAt[path] = Date.now() + ANCHOR_RETRY_MS;
-			if (manual) toast(err.message, 'error');
-			else if (state.folder?.path === path) { state.folder.notice = `${err.message} OAKe will try again later.`; refreshNotices(); }
-			return null;
+			await refreshSnaps(path);
+			if (info.publish === true) await publishSteps(path);
 		} finally {
-			state.anchoring = false;
+			state.busy.delete(path);
+			info.firstRun = false;
+			setPhase(path, null);
 		}
 	}
 
-	async function runSchedule() {
-		if (offlineNow() || state.hours === 0) return;
-		const now = Date.now();
-		for (const f of state.folders || []) {
-			if (f.exists === false) continue;
-			if ((state.anchorRetryAt[f.path] || 0) > now) continue;
-			if (!Autosave.isDue(state.hours, state.anchorLast[f.path] || 0, now)) continue;
-			await anchorFolder(f.path);
+	/** Publishes proofs not yet on the ledger, and reads Bitcoin progress back. */
+	async function publishSteps(path) {
+		const info = infoOf(path);
+		if (offlineNow() || info.publish !== true) return;
+		setPhase(path, 'publishing');
+		try {
+			const r = await call('sync_proofs', { path, offline: offlineNow() });
+			info.publish = r.publish ?? info.publish;
+			info.syncedAt = Date.now();
+			if (r.problem) {
+				info.problem = { step: 'publish', kind: r.problem.kind, message: r.problem.message, retryAt: Status.retryAt(r.problem, Date.now()) };
+			} else if (info.problem?.step === 'publish') {
+				info.problem = null;
+			}
+		} catch (err) {
+			info.problem = { step: 'publish', kind: 'busy', message: '', retryAt: Status.retryAt(null, Date.now()) };
+			console.debug('[oake] publishing failed', err);
+		}
+		await refreshSnaps(path);
+	}
+
+	async function publishFolder(path) {
+		if (state.busy.has(path)) return;
+		state.busy.add(path);
+		try { await publishSteps(path); }
+		finally { state.busy.delete(path); setPhase(path, null); }
+	}
+
+	function needsPublishing(path) {
+		const info = infoOf(path);
+		if (info.publish !== true) return false;
+		const snaps = snapsOf(path) || [];
+		const proven = snaps.filter((s) => s.proof.state === 'timestamped' || s.proof.state === 'confirmed');
+		const unpublished = proven.some((s) => s.proof.public_seq == null);
+		const waiting = proven.some((s) => s.proof.state !== 'confirmed');
+		if (info.problem?.step === 'publish' && Date.now() < info.problem.retryAt) return false;
+		return unpublished || (waiting && Date.now() - info.syncedAt >= SYNC_EVERY_MS);
+	}
+
+	/** Every minute: save each folder, prove the ones that are due, publish what is waiting. */
+	let ticking = false;
+	async function tick() {
+		if (ticking || !state.folders) return;
+		ticking = true;
+		try {
+			const now = Date.now();
+			for (const f of state.folders) {
+				if (f.exists === false) continue;
+				await saveQuiet(f.path);
+				if (offlineNow()) continue;
+				const info = infoOf(f.path);
+				const retryBlocked = info.problem?.step === 'timestamp' && now < info.problem.retryAt;
+				const due = Autosave.isDue(state.hours, state.anchorLast[f.path] || 0, now);
+				if (due && !retryBlocked) await proveFolder(f.path);
+				else if (needsPublishing(f.path)) await publishFolder(f.path);
+			}
+		} finally {
+			ticking = false;
 		}
 	}
 
@@ -657,31 +751,43 @@
 	// Protect / stop protecting
 	// ========================================================================
 
-	async function protectFolder(path) {
+	async function protectFolder(path, publish) {
 		const existing = state.folders?.find((f) => f.path === path);
-		if (existing) { closeModal(); return openFolder(path); }
+		closeModal();
+		if (existing) return openFolder(path);
 		try {
 			await call('add_workspace', { path });
-			await loadFolders();
-			closeModal();
-			await openFolder(path);
-			toast('This folder is now protected.');
+			await call('set_folder_publish', { path, publish });
 		} catch (err) {
-			closeModal();
 			toast(err.message, 'error');
+			return;
 		}
+		const info = infoOf(path);
+		info.publish = publish;
+		info.firstRun = true;
+		await loadFolders();
+		await openFolder(path);
+		// The first version, its proof, and its public record, one after another.
+		await saveQuiet(path, { showPhase: true });
+		if (!offlineNow() && (snapsOf(path) || []).length) await proveFolder(path);
+		else { info.firstRun = false; refreshFolderUI(path); }
 	}
 
 	async function chooseFolder() {
 		const p = await pickFolder('Choose a folder to protect');
-		if (p) protectFolder(p);
+		if (p) offerProtect(p);
 	}
 
 	function offerProtect(path) {
 		const name = baseName(path);
+		if (state.folders?.some((f) => f.path === path)) return openFolder(path);
 		state.flow = { kind: 'protect', path };
-		showModal(dlg('Protect this folder?',
-			`<p>OAKe will save snapshots of <strong>${esc(name)}</strong> and timestamp them on your schedule. Your files stay where they are.</p><div class="pathbox">${esc(path)}</div>`,
+		showModal(dlg(`Protect “${name}”?`,
+			`<div class="pathbox">${esc(path)}</div>
+			<p>OAKe will keep every version of this folder and prove when each one existed. Your files stay on this computer.</p>
+			<p>${esc(PUBLIC_SENTENCE)}</p>
+			<label class="opt"><input type="checkbox" id="protect-publish" ${state.publishDefault ? 'checked' : ''}> Publish proofs publicly for this folder</label>
+			${offlineNow() ? '<p class="small muted">You are offline, so OAKe will only save versions for now. Proofs follow when you are back online.</p>' : ''}`,
 			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="protect-confirm" data-autofocus>Protect folder</button>`));
 	}
 
@@ -705,48 +811,104 @@
 		if (modal().open) modal().close();
 	}
 
-	// ----- Proof drawer -------------------------------------------------------
+	// ----- Publishing on / off ------------------------------------------------
+
+	async function setPublish(path, publish) {
+		try {
+			await call('set_folder_publish', { path, publish });
+		} catch (err) {
+			toast(err.message, 'error');
+			return;
+		}
+		const info = infoOf(path);
+		info.publish = publish;
+		if (!publish && info.problem?.step === 'publish') info.problem = null;
+		refreshFolderUI(path);
+		toast(publish ? 'Proofs of this folder will be published.' : 'New proofs of this folder stay on this computer.');
+		if (publish) publishFolder(path);
+	}
+
+	function askPublishOn() {
+		const path = state.folder.path;
+		state.flow = { kind: 'publish', path };
+		showModal(dlg('Publish proofs of this folder?',
+			`<p>${esc(PUBLIC_SENTENCE)}</p><p>Proofs this folder already has are published too.</p>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="publish-confirm" data-autofocus>Publish</button>`));
+	}
+
+	function askPublishOff() {
+		const path = state.folder.path;
+		state.flow = { kind: 'unpublish', path };
+		showModal(dlg('Stop publishing proofs?',
+			'<p>New proofs of this folder will stay on this computer. Records already published stay public, because the ledger can’t delete them.</p>',
+			`<button class="btn" type="button" data-action="close-modal" data-autofocus>Keep publishing</button><button class="btn" type="button" data-action="unpublish-confirm">Stop publishing</button>`));
+	}
+
+	// ----- Proof details ------------------------------------------------------
 
 	function proofSentence(s) {
 		const p = s.proof;
-		if (p.state === 'saved') return 'This snapshot is saved, but not timestamped yet, so it can’t be proven to a date.';
-		const auth = p.tsa_count === 1 ? 'timestamp authority' : 'timestamp authorities';
-		const tail = p.state === 'confirmed' ? ' and Bitcoin' : '';
-		const count = p.tsa_count > 0 ? `${numWord(p.tsa_count)} independent ${auth}` : 'independent timestamp authorities';
-		return `Proven to exist no later than ${fmtUtc(p.anchored_at)} by ${count}${tail}.`;
+		if (p.state === 'saved') return 'This version is saved, but not proven yet.';
+		const auth = p.tsa_count === 1 ? 'timestamp service' : 'timestamp services';
+		const count = p.tsa_count > 0 ? `${numWord(p.tsa_count)} independent ${auth}` : 'independent timestamp services';
+		const tail = p.state === 'confirmed' ? ', and confirmed on Bitcoin' : '';
+		return `Proven to exist by ${fmtUtc(p.anchored_at)}, by ${count}${tail}.`;
 	}
 
 	function openProof(id) {
 		const s = state.folder?.snaps?.find((x) => x.id === id);
 		if (!s) return;
 		const p = s.proof;
-		const explain = p.state === 'saved'
-			? `<p>The next timestamp will cover it${state.hours ? ` (${esc(scheduleSentence())})` : ''}. Until then, nothing proves it existed on this date.</p>`
-			: `<p>Everything in this snapshot existed before that moment. The proof doesn’t say how long before, so its precision is the gap between timestamps.${p.state === 'timestamped' ? ' Bitcoin confirmation usually follows within a day.' : ''}</p>`;
+		const info = infoOf(state.folder.path);
+		let explain;
+		if (p.state === 'saved') {
+			explain = `<p>The next proof will cover it${state.hours ? `, around ${esc(new Date(Status.nextProofAt(state.hours, state.anchorLast[state.folder.path] || 0, Date.now())).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}` : ''}. Until then, nothing proves it existed on this date.</p>`;
+		} else {
+			explain = '<p>Everything in this version existed at that moment. The proof doesn’t say how long before, so it is as precise as the time between proofs.</p>';
+			if (p.public_url) {
+				explain += `<p>${p.state === 'confirmed'
+					? 'The public ledger checked its Bitcoin proof.'
+					: 'Bitcoin confirmation usually follows within a day. The public ledger checks it and OAKe shows it here.'}
+					<button class="link" type="button" data-action="open-record" data-seq="${esc(p.public_seq)}" data-url="${esc(p.public_url)}">See the public record ↗</button></p>`;
+			} else if (info.publish === true) {
+				explain += '<p>Its public record will be published shortly.</p>';
+			} else {
+				explain += '<p>This proof is kept on this computer. Publish proofs of this folder to get a public record and Bitcoin confirmation.</p>';
+			}
+		}
 		const rows = [
-			['Snapshot', `Number ${s.sequence}, taken ${s.taken_at}`],
+			['Version', `Number ${s.sequence}, saved ${s.taken_at}`],
 			['Files', `${s.file_count} files, ${bytesLabel(s.total_bytes)}`],
 			['Fingerprint', `${s.manifest_hash}`, s.manifest_hash],
-			['Previous snapshot', s.parent_id || 'None (this is the first)']
+			['Previous version', s.parent_id ? 'Yes' : 'None (this is the first)']
 		];
 		if (p.state !== 'saved') {
-			rows.push(['Timestamp entry', p.anchor_entry_id || 'Unknown', p.anchor_entry_id]);
-			rows.push(['Timestamped at', p.anchored_at]);
-			rows.push(['Authorities', `${p.tsa_count} (RFC 3161)`]);
-			rows.push(['Bitcoin', p.btc_block != null ? `Block ${p.btc_block}` : 'Waiting for confirmation']);
+			rows.push(['Proof id', p.anchor_entry_id || 'Unknown', p.anchor_entry_id]);
+			rows.push(['Proven at', p.anchored_at]);
+			rows.push(['Timestamp services', `${p.tsa_count} (signatures checked)`]);
+			rows.push(['Public record', p.public_seq != null ? `Number ${p.public_seq}` : 'Not published']);
+			rows.push(['Bitcoin', p.state === 'confirmed' && p.btc_block != null ? `Block ${p.btc_block}, checked by the public ledger` : p.public_seq != null ? 'Waiting for confirmation' : 'Shown only for published proofs']);
 		}
 		$('drawer').innerHTML = `<div class="dlg">
 			<button class="icon-btn close" type="button" data-action="close-drawer" aria-label="Close">${ICON.close}</button>
-			<h2 id="drawer-title">Proof for the ${esc(fmtShort(s.taken_at))} snapshot</h2>
+			<h2 id="drawer-title">Proof for the ${esc(fmtShort(s.taken_at))} version</h2>
 			${chip(p.state)}
 			<p class="proof-sentence">${esc(proofSentence(s))}</p>
 			${explain}
-			${p.state === 'saved' && !offlineNow() ? `<div><button class="btn" type="button" data-action="anchor-now-drawer">Timestamp now</button></div>` : ''}
 			<details><summary>Technical details</summary>
 				<dl class="facts">${rows.map(([k, v, copy]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${copy ? `<button class="link" type="button" data-action="copy" data-text="${esc(copy)}">Copy</button>` : ''}</dd>`).join('')}</dl>
 			</details>
 		</div>`;
 		$('drawer').showModal();
+	}
+
+	async function openRecord(el) {
+		try {
+			if (isTauri) await call('open_public_record', { seq: Number(el.dataset.seq) });
+			else window.open(el.dataset.url, '_blank', 'noopener');
+		} catch (err) {
+			toast(err.message, 'error');
+		}
 	}
 
 	// ----- Restore ------------------------------------------------------------
@@ -791,11 +953,11 @@
 		if (state.flow === f) showRestore(f);
 	}
 
-	// ----- Export replay ------------------------------------------------------
+	// ----- Replay file --------------------------------------------------------
 
 	function openExport() {
-		const snaps = [...state.folder.snaps].reverse(); // oldest first
-		if (!snaps.length) { toast('Take a snapshot first, then you can export a replay.'); return; }
+		const snaps = [...(state.folder.snaps || [])].reverse(); // oldest first
+		if (!snaps.length) { toast('There are no versions to share yet.'); return; }
 		state.flow = { kind: 'export', step: 'setup', range: 'all', from: snaps[0].id, to: snaps[snaps.length - 1].id, dest: null, snaps };
 		showExport();
 	}
@@ -804,11 +966,11 @@
 		const f = state.flow;
 		const opts = (sel) => f.snaps.map((s) => `<option value="${esc(s.id)}" ${s.id === sel ? 'selected' : ''}>${esc(fmtShort(s.taken_at))}</option>`).join('');
 		if (f.step === 'setup') {
-			showModal(dlg('Export replay',
-				`<p>A replay is a single file that lets someone watch how this folder evolved, snapshot by snapshot, and check the proofs.</p>
+			showModal(dlg('Share a replay file',
+				`<p>A replay file lets someone see how this folder changed, version by version, and check every proof with OAKe. <strong>It contains your files</strong>, so only send it to people you trust.</p>
 				<fieldset><legend>What to include</legend>
-					<label class="opt"><input type="radio" name="range" value="all" ${f.range === 'all' ? 'checked' : ''}> Everything (${plural(f.snaps.length, 'snapshot')})</label>
-					<label class="opt"><input type="radio" name="range" value="range" ${f.range === 'range' ? 'checked' : ''}> Only a range</label>
+					<label class="opt"><input type="radio" name="range" value="all" ${f.range === 'all' ? 'checked' : ''}> Every version (${plural(f.snaps.length, 'version')})</label>
+					<label class="opt"><input type="radio" name="range" value="range" ${f.range === 'range' ? 'checked' : ''}> Only some versions</label>
 				</fieldset>
 				<div class="field"><label for="ex-from">From</label><select id="ex-from" ${f.range === 'all' ? 'disabled' : ''}>${opts(f.from)}</select></div>
 				<div class="field"><label for="ex-to">To</label><select id="ex-to" ${f.range === 'all' ? 'disabled' : ''}>${opts(f.to)}</select></div>
@@ -816,20 +978,20 @@
 					${f.dest ? `<div class="pathbox" aria-labelledby="ex-dest-label">${esc(f.dest)}</div>` : ''}
 					<div><button class="btn" type="button" data-action="export-pick">${f.dest ? 'Choose another place…' : 'Choose where to save…'}</button></div>
 				</div>`,
-				`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="export-run" ${f.dest ? '' : 'disabled'}>Export replay</button>`));
+				`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="export-run" ${f.dest ? '' : 'disabled'}>Save replay file</button>`));
 		} else if (f.step === 'running') {
 			state.busyModal = true;
-			showModal(dlg('Exporting replay…', `<div class="progress" role="progressbar" aria-label="Exporting"><span></span></div><p>Packing snapshots and their proofs into one file.</p>`, ''));
+			showModal(dlg('Saving the replay file…', `<div class="progress" role="progressbar" aria-label="Saving"><span></span></div><p>Packing the versions and their proofs into one file.</p>`, ''));
 		} else if (f.step === 'done') {
 			state.busyModal = false;
-			showModal(dlg('Your replay is ready',
-				`${ICON.done}<p>It holds ${plural(f.result.snapshots, 'snapshot')} (${esc(bytesLabel(f.result.bytes))}) and the proofs that cover them. Send it to peers and they can replay your work and verify it with OAKe.</p>
+			showModal(dlg('Your replay file is ready',
+				`${ICON.done}<p>It holds ${plural(f.result.snapshots, 'version')} (${esc(bytesLabel(f.result.bytes))}) and the proofs that cover them.</p>
 				<div class="pathbox">${esc(f.result.path)}</div>
 				<p><strong>It never leaves your computer</strong> unless you send it yourself. OAKe doesn’t upload it anywhere.</p>`,
 				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
 		} else {
 			state.busyModal = false;
-			showModal(dlg('Couldn’t export the replay', `<p role="alert">${esc(f.error)}</p>`,
+			showModal(dlg('Couldn’t save the replay file', `<p role="alert">${esc(f.error)}</p>`,
 				`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn primary" type="button" data-action="export-back" data-autofocus>Back</button>`));
 		}
 	}
@@ -849,7 +1011,7 @@
 		if (state.flow === f) showExport();
 	}
 
-	// ----- Verify -------------------------------------------------------------
+	// ----- Check a file -------------------------------------------------------
 
 	const isProofFile = (p) => /\.oake\.zip$/i.test(p);
 
@@ -878,36 +1040,43 @@
 		const r = f.result;
 		if (f.proof) {
 			const verdict = r.verdict || (r.valid ? 'verified' : 'failed');
-			const text = { verified: 'This proof checks out.', incomplete: 'This proof is valid so far, but isn’t confirmed on Bitcoin yet.', failed: 'This proof doesn’t check out.' }[verdict];
+			// A file's own Bitcoin claim isn't checked here, so it is never shown as confirmed.
+			const text = {
+				verified: 'This proof checks out: its signature and timestamps are valid.',
+				incomplete: 'This proof is valid so far, but not every part of it could be checked.',
+				failed: 'This proof doesn’t check out.'
+			}[verdict];
 			const cls = { verified: '', incomplete: 'mid', failed: 'bad' }[verdict];
 			return showModal(dlg(f.name,
 				`<p class="verdict ${cls}" role="status">${esc(text)}</p>
 				<ul class="vlist"><li>${verdict === 'failed' ? `<span class="vmark bad">${ICON.cross}</span>` : `<span class="vmark">${ICON.check}</span>`}
-				<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${chip(r.ots_status === 'upgraded' ? 'confirmed' : 'timestamped')}</li></ul>`, close));
+				<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>`, close));
 		}
 		const list = r.snapshots || [];
 		const bad = list.filter((s) => !s.ok).length;
 		const rows = (f.onlyProblems ? list.filter((s) => !s.ok) : list).map((s) => `<li>
 			<span class="vmark ${s.ok ? '' : 'bad'}">${s.ok ? ICON.check : ICON.cross}</span>
-			<span class="grow"><span>Snapshot ${esc(s.sequence)}</span><span class="sr-only">${s.ok ? ' passed' : ' failed'}</span>${s.ok ? '' : `<div class="why">${esc(s.reason || 'This snapshot doesn’t match its record.')}</div>`}</span>
-			${chip(s.proof_state)}</li>`).join('');
+			<span class="grow"><span>Version ${esc(s.sequence)}</span><span class="sr-only">${s.ok ? ' passed' : ' failed'}</span>${s.ok ? '' : `<div class="why">${esc(s.reason || 'This version doesn’t match its record.')}</div>`}</span>
+			${chip(s.proof_state === 'confirmed' ? 'timestamped' : s.proof_state)}</li>`).join('');
 		showModal(dlg(f.name,
-			`<p class="verdict ${r.ok ? '' : 'bad'}" role="status">${esc(r.summary || (r.ok ? 'Every snapshot checks out.' : `${plural(bad, 'snapshot')} didn’t check out.`))}</p>
+			`<p class="verdict ${r.ok ? '' : 'bad'}" role="status">${esc(r.ok ? `Every version checks out (${plural(list.length, 'version')}).` : `${plural(bad, 'version')} didn’t check out.`)}</p>
 			${bad ? `<label class="opt"><input type="checkbox" data-action="only-problems" ${f.onlyProblems ? 'checked' : ''}> Show only problems</label>` : ''}
-			<ul class="vlist" tabindex="0" aria-label="Snapshots">${rows || '<li class="muted">No snapshots in this file.</li>'}</ul>`, close));
+			<ul class="vlist" tabindex="0" aria-label="Versions">${rows || '<li class="muted">No versions in this file.</li>'}</ul>`, close));
 	}
 
 	// ----- Settings -----------------------------------------------------------
 
 	function showSettings() {
-		const labels = { 0: 'Off', 1: 'Every hour', 6: 'Every 6 hours', 12: 'Every 12 hours', 24: 'Every day' };
-		const inFolder = state.view === 'folder' && state.folder;
+		const labels = { 1: 'Every hour', 6: 'Every 6 hours', 12: 'Every 12 hours', 24: 'Every day', 0: 'Off' };
+		const order = [1, 6, 12, 24, 0];
 		state.flow = { kind: 'settings' };
-		showModal(dlg('Proof settings',
-			`<fieldset><legend>Timestamp schedule</legend>${Autosave.INTERVAL_HOURS.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
-			<p class="small muted">Timestamps are what make a snapshot provable. A snapshot is proven to exist no later than the next timestamp, so shorter intervals give more precise proof. Only a fingerprint of the folder is sent to the timestamp services, never your files.</p>
-			<label class="opt"><input type="checkbox" id="set-offline" ${state.offline ? 'checked' : ''}> <span>Offline mode<br><span class="small muted">Never contact timestamp services. Snapshots are still saved.</span></span></label>
-			${inFolder ? `<div><button class="btn" type="button" data-action="anchor-now" ${offlineNow() ? 'disabled' : ''}>Timestamp this folder now</button>${offlineNow() ? '<span class="small muted"> Unavailable while offline.</span>' : ''}</div>` : ''}
+		showModal(dlg('Settings',
+			`<fieldset><legend>How often to prove new versions</legend>${order.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
+			<p class="small muted">A version is proven to exist by the time of the next proof, so more frequent proofs are more precise. Only a fingerprint of the folder is sent to the timestamp services, never your files.</p>
+			<fieldset><legend>Publishing</legend>
+				<label class="opt"><input type="checkbox" id="set-publish-default" ${state.publishDefault ? 'checked' : ''}> <span>Publish proofs of new folders by default<br><span class="small muted">You can still choose for each folder when you add it.</span></span></label>
+			</fieldset>
+			<label class="opt"><input type="checkbox" id="set-offline" ${state.offline ? 'checked' : ''}> <span>Offline mode<br><span class="small muted">Never connect to the internet. Versions are still saved and proven later.</span></span></label>
 			<fieldset><legend>Updates</legend>
 				<p id="update-status" role="status">Not checked yet.</p>
 				<pre class="update-notes small" id="update-notes" hidden></pre>
@@ -971,17 +1140,14 @@
 		state.hours = next;
 		localStorage.setItem(KEY_HOURS, String(next));
 		localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
-		if (state.view === 'folder') renderFolder();
+		if (state.view === 'folder') refreshHead();
 	}
 
 	function setOffline(on) {
 		state.offline = on;
 		localStorage.setItem(KEY_OFFLINE, String(on));
 		render();
-		if (!modal().open) return;
-		// re-render the modal's dependent button without losing the open dialog
-		const btn = modal().querySelector('[data-action="anchor-now"]');
-		if (btn) btn.disabled = offlineNow();
+		if (!on) tick();
 	}
 
 	// ========================================================================
@@ -997,17 +1163,21 @@
 			const f = state.folders.find((x) => x.path === el.dataset.path);
 			state.flow = { kind: 'missing', path: f.path };
 			showModal(dlg('Can’t find this folder',
-				`<p><strong>${esc(f.name)}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its timeline again, or stop protecting it.</p><div class="pathbox">${esc(f.path)}</div>`,
+				`<p><strong>${esc(f.name)}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its versions again, or stop protecting it.</p><div class="pathbox">${esc(f.path)}</div>`,
 				`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run" data-autofocus>Stop protecting</button>`));
 		},
-		'snapshot-now': () => snapshotQuiet(state.folder.path, true),
 		menu: () => { state.menuOpen = !state.menuOpen; renderFolder(); if (state.menuOpen) document.querySelector('.menu button')?.focus(); else $('btn-menu')?.focus(); },
 		'export-open': () => { state.menuOpen = false; renderFolder(); openExport(); },
+		'publish-on': () => { state.menuOpen = false; renderFolder(); askPublishOn(); },
+		'publish-off': () => { state.menuOpen = false; renderFolder(); askPublishOff(); },
+		'publish-confirm': () => { const p = state.flow.path; closeModal(); setPublish(p, true); },
+		'unpublish-confirm': () => { const p = state.flow.path; closeModal(); setPublish(p, false); },
+		'publish-choose': (el) => setPublish(state.folder.path, el.dataset.value === 'true'),
 		'stop-open': () => {
 			state.menuOpen = false; renderFolder();
 			state.flow = { kind: 'stop', path: state.folder.path };
 			showModal(dlg('Stop protecting this folder?',
-				`<p>OAKe will stop saving new snapshots of <strong>${esc(state.folder.name)}</strong>. Your files are not changed.</p>`,
+				`<p>OAKe will stop saving new versions of <strong>${esc(state.folder.name)}</strong>. Your files are not changed. Records already published stay public.</p>`,
 				`<button class="btn" type="button" data-action="close-modal" data-autofocus>Keep protecting</button><button class="btn danger" type="button" data-action="stop-run">Stop protecting</button>`));
 		},
 		'stop-run': async () => {
@@ -1018,28 +1188,35 @@
 		settings: () => { state.menuOpen = false; if (state.view === 'folder') renderFolder(); showSettings(); },
 		'check-update': checkForUpdate,
 		'install-update': installUpdate,
-		'dismiss-notice': () => { state.folder.notice = null; refreshNotices(); },
-		'reload-timeline': () => { state.folder.status = 'loading'; renderTimeline(true); loadSnapshots(state.folder.path); },
+		'dismiss-notice': () => { state.folder.notice = null; refreshHead(); },
+		'reload-timeline': () => { state.folder.status = 'loading'; renderTimeline(true); refreshSnaps(state.folder.path); },
 		'toggle-snap': (el) => toggleSnap(el.dataset.id),
 		'retry-changes': (el) => loadChanges(el.dataset.id),
 		'more-days': () => { state.folder.shownDays += DAYS_PER_PAGE; renderTimeline(); },
 		'proof-open': (el) => openProof(el.dataset.id),
 		'close-drawer': () => $('drawer').close(),
-		'anchor-now-drawer': async (el) => { el.disabled = true; await anchorFolder(state.folder.path, { manual: true }); $('drawer').close(); },
-		'anchor-now': async (el) => { el.disabled = true; await anchorFolder(state.folder.path, { manual: true }); closeModal(); },
+		'open-record': openRecord,
+		'retry-folder': (el) => {
+			const path = el.dataset.path;
+			const info = infoOf(path);
+			const step = info.problem?.step;
+			info.problem = null;
+			if (step === 'publish') publishFolder(path);
+			else proveFolder(path);
+		},
 		copy: async (el) => { try { await navigator.clipboard.writeText(el.dataset.text); toast('Copied.'); } catch { toast('Couldn’t copy. Select the text and copy it by hand.', 'error'); } },
 		'restore-open': (el) => startRestore(el.dataset.id),
 		'restore-change': async () => { const p = await pickFolder('Choose where to put the restored copy'); if (p) { const f = state.flow; f.parent = p; f.dest = null; showRestore(f); } },
 		'restore-run': runRestore,
 		'export-pick': async () => {
 			const f = state.flow;
-			const p = await pickSavePath('Save replay', `${safeName(state.folder.name)}.oake-replay`);
+			const p = await pickSavePath('Save replay file', `${safeName(state.folder.name)}.oake-replay`);
 			if (p) { f.dest = p; showExport(); }
 		},
 		'export-run': runExport,
 		'export-back': () => { state.flow.step = 'setup'; showExport(); },
-		'protect-confirm': () => protectFolder(state.flow.path),
-		'verify-pick': async () => { const p = await pickReplayFile(); if (p) verifyPath(p); },
+		'protect-confirm': () => protectFolder(state.flow.path, Boolean($('protect-publish')?.checked)),
+		'check-pick': async () => { const p = await pickCheckFile(); if (p) verifyPath(p); },
 		'close-modal': closeModal
 	};
 
@@ -1055,6 +1232,7 @@
 		const t = ev.target;
 		if (t.name === 'hours') setHours(Autosave.normalizeHours(t.value));
 		else if (t.id === 'set-offline') setOffline(t.checked);
+		else if (t.id === 'set-publish-default') { state.publishDefault = t.checked; localStorage.setItem(KEY_PUBLISH_DEFAULT, String(t.checked)); }
 		else if (t.name === 'range' && state.flow?.kind === 'export') { state.flow.range = t.value; showExport(); }
 		else if (t.id === 'ex-from') state.flow.from = t.value;
 		else if (t.id === 'ex-to') state.flow.to = t.value;
@@ -1082,13 +1260,13 @@
 
 	// ----- Drag and drop ------------------------------------------------------
 
-	const REPLAY_EXT = /\.(oake-replay|oake|zip)$/i;
+	const CHECK_EXT = /\.(oake-replay|oake|zip)$/i;
 
 	function handleDroppedPaths(paths) {
 		hideDrop();
 		const p = paths && paths[0];
 		if (!p) return;
-		if (REPLAY_EXT.test(p)) verifyPath(p);
+		if (CHECK_EXT.test(p)) verifyPath(p);
 		else offerProtect(p);
 	}
 
@@ -1132,26 +1310,21 @@
 	function onVisible() {
 		if (document.hidden || state.view !== 'folder' || !state.folder) return;
 		clearTimeout(focusTimer);
-		focusTimer = setTimeout(() => state.folder && snapshotQuiet(state.folder.path), 1500);
+		focusTimer = setTimeout(() => state.folder && saveQuiet(state.folder.path), 1500);
 	}
 	document.addEventListener('visibilitychange', onVisible);
 	window.addEventListener('focus', onVisible);
-	window.addEventListener('online', render);
+	window.addEventListener('online', () => { render(); tick(); });
 	window.addEventListener('offline', render);
 
-	setInterval(() => {
-		if (!document.hidden && state.view === 'folder' && state.folder) snapshotQuiet(state.folder.path);
-	}, SNAPSHOT_POLL_MS);
-	setInterval(() => {
-		if (state.view === 'folder') refreshStatus();
-		else if (state.view === 'home' && !modal().open && document.activeElement === document.body) renderHome();
-	}, 30_000);
-	setInterval(() => { runSchedule(); }, SCHEDULER_TICK_MS);
+	setInterval(tick, TICK_MS);
+	// Keep relative times and "next proof around" fresh.
+	setInterval(() => { if (state.view === 'folder') refreshHead(); }, 30_000);
 
 	(async function boot() {
 		render();
 		await setupDragDrop();
 		await loadFolders();
-		runSchedule();
+		tick();
 	})();
 })();

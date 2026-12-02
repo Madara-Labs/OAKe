@@ -97,6 +97,9 @@ const OTS_CALENDARS: &[(&str, &str)] = &[
     ),
 ];
 
+#[path = "ledger.rs"]
+pub(crate) mod ledger;
+
 static ULID_STATE: Mutex<(u64, [u8; 10])> = Mutex::new((0, [0u8; 10]));
 
 /// Tests that set OAKE_HOME share one process-wide variable, so every one of them
@@ -2068,6 +2071,10 @@ struct OtsPendingAttestation {
     uri: String,
     commitment_hex: String,
     merkle_steps: usize,
+    /// Byte range of the whole attestation (opcode, tag, payload), so a calendar's
+    /// upgrade can replace exactly this attestation.
+    att_start: usize,
+    att_end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2101,6 +2108,7 @@ fn parse_single_branch(
         };
     }
 
+    let op_start = offset;
     let op = buf[offset];
     offset += 1;
 
@@ -2193,6 +2201,8 @@ fn parse_single_branch(
                     uri,
                     commitment_hex: hex::encode(current),
                     merkle_steps,
+                    att_start: op_start,
+                    att_end: payload_end,
                 }],
                 bitcoin: Vec::new(),
                 error: None,

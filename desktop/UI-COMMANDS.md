@@ -3,27 +3,53 @@
 Diff this list against `#[tauri::command]` functions in `src-tauri/src/`. JS sends camelCase
 (`snapshotId`); the preview server takes snake_case. Results are snake_case.
 
+## The automatic flow
+
+Adding a folder: `add_workspace` → `set_folder_publish` (the choice on the add-folder screen) →
+`snapshot_workspace` → `anchor_workspace` → `sync_proofs` (only if the folder publishes).
+After that, every 60 s while the app runs, for every folder: `snapshot_workspace`; when the proof
+schedule is due, `anchor_workspace` then `sync_proofs`; otherwise `sync_proofs` when a proof is
+waiting to be published (after a problem, no sooner than its retry time) or, every 30 min, while
+a published proof waits for Bitcoin. Nothing that goes over the network runs in offline mode.
+
 | Command | Args | Used for |
 |---|---|---|
 | `list_workspaces` | – | Home cards. UI reads only `path`, `name`, `exists`. |
-| `add_workspace` | `path` | Choose folder / drop confirm. |
+| `add_workspace` | `path` | Add-folder confirm. |
 | `remove_workspace` | `path` | Stop protecting. |
-| `snapshot_workspace` | `path` | "Snapshot now", plus a 30 s poll and on window focus while a folder is open. |
-| `list_snapshots` | `path` | Timeline, and one call per folder for the Home cards (last snapshot, proof chip). |
+| `folder_settings` | `path` | Each folder's `publish`: `true`, `false`, or `null` (not chosen: never published; the folder view asks). |
+| `set_folder_publish` | `path`, `publish` | Add-folder checkbox, the folder menu, the "Publish proofs of this folder?" notice. Stored in the folder's store under OAKE_HOME, so a moved folder keeps it and a copied folder (new history) has to choose again. |
+| `snapshot_workspace` | `path` | Saving a version: on add, every 60 s for every folder, and on window focus. |
+| `list_snapshots` | `path` | Versions list and the status line. `proof.state` is `saved`, `timestamped` (a timestamp token's signature was checked, here or by the ledger) or `confirmed` (the ledger's own Bitcoin check). `proof.public_seq`, `proof.public_url`, `proof.btc_block`, `proof.btc_time` come from the ledger. |
 | `snapshot_changes` | `path`, `snapshot_id` | Row expand. Lists > 100 files are truncated in the UI. |
-| `anchor_workspace` | `path`, `offline` | Schedule (checked every 60 s), "Timestamp now". |
+| `anchor_workspace` | `path`, `offline` | Proof of time: on add, then on the schedule (default every 6 hours), and "Try now" after a timestamp problem. |
+| `sync_proofs` | `path`, `offline` | Publishes timestamped proofs to the ledger and moves Bitcoin confirmation forward. Returns `publish`, `published`, `unpublished`, `problem` (`kind`: `offline`, `busy`, `limit`, `full`, `refused`; `message`; `retry_after_secs`), `ledger`. |
+| `open_public_record` | `seq` | "See the public record". Rust builds `<ledger>/records/view?seq=N` and opens the browser; the page can't open anything else. The preview opens `proof.public_url` with `window.open`. |
 | `restore_snapshot` | `path`, `snapshot_id`, `destination` | UI passes `<picked folder>/<name> (restored <date>)`. Backend must create it and refuse if it exists and is not empty. |
-| `export_replay` | `path`, `from_snapshot_id`, `to_snapshot_id`, `destination_file` | Default file name `<folder>.oake-replay`. |
-| `verify_replay` | `replay_path` | Any dropped/chosen file that is not `*.oake.zip`. |
-| `verify_bundle` | `bundle_path` | Dropped/chosen `*.oake.zip`. Reads `verdict`, `valid`, `client_ts`, `ots_status`. |
+| `export_replay` | `path`, `from_snapshot_id`, `to_snapshot_id`, `destination_file` | "Share a replay file". Default file name `<folder>.oake-replay`. |
+| `verify_replay` | `replay_path` | "Check a file": any dropped/chosen file that is not `*.oake.zip`. |
+| `verify_bundle` | `bundle_path` | Dropped/chosen `*.oake.zip`. Reads `verdict`, `valid`, `client_ts`. A file's own Bitcoin claim is never shown as confirmed. |
 | `check_for_update` | – | Settings → Updates, only when asked. Reads `current_version`, `configured`, `available.version`, `available.notes`. |
 | `install_update` | `version` | Settings → Updates → Install and restart. |
-| `plugin:dialog\|open` / `plugin:dialog\|save` | `options` | Native pickers. `dialog:allow-save` was added to `capabilities/default.json`. |
+| `plugin:dialog\|open` / `plugin:dialog\|save` | `options` | Native pickers. |
 | `plugin:event\|listen` | `tauri://drag-enter`, `drag-leave`, `drag-drop` | Real paths for dropped items. |
 
-Preview only (`dev-mock.mjs`): `pick_path`.
+Preview only (`dev-mock.mjs`): `pick_path`. Mock switches: `MOCK_LEDGER=offline|busy|limit|full|refused`,
+`MOCK_FAIL=<command>`, `MOCK_EMPTY=1`, `MOCK_LATENCY=<ms>`.
+
+## The public ledger
+
+- Address: `https://madaralabs.cc`, or `OAKE_LEDGER` (https, or http on 127.0.0.1/localhost) for testing,
+  e.g. `OAKE_LEDGER=https://preview.madara-labs.pages.dev`.
+- What is sent (`oake_core/ledger.rs`, `public_bundle`): `entry.json` with only `entry_id`, `user_pubkey`,
+  `artifact_hash` (the version's fingerprint), `canonicalization` (`manifest/v1`), `signature`, `client_ts`,
+  `stamp`, `chain.sequence`, `chain.prev_entry_hash`, `ots.status`; the `rfc3161/*.tsr` tokens; `proof.ots`.
+  Never files, file names, the folder's name or size, notes or `VERIFY.md`.
+- Bitcoin: `sync_proofs` asks the OpenTimestamps calendar for an upgrade (only calendars from OAKe's own list,
+  at most once per 5 min per proof), rewrites `.oake/proofs/<id>.oake.zip`, publishes it again, and reads
+  `/v1/records?seq=N`. A record counts only if its entry id, signing key and fingerprint match.
 
 ## Things the UI assumes
-- A dropped path ending `.oake-replay`, `.oake` or `.zip` is verified; anything else is treated as a folder (JS can't stat).
-- `SnapshotSummary.proof` has no TSA names, so the proof drawer shows only `tsa_count`.
-- `get_identity` and the old `scan_workspace`, `anchor_files`, `push_workspace` are no longer called.
+- A dropped path ending `.oake-replay`, `.oake` or `.zip` is checked; anything else is treated as a folder (JS can't stat).
+- `get_identity` and the old `scan_workspace`, `anchor_files`, `push_workspace` are not called. `push_workspace`
+  uploads whole proof files including the folder's name, so the UI must not use it.
