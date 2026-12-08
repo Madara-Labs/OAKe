@@ -11,6 +11,16 @@ on:
         description: Version tag to release, such as v0.2.0
         required: true
         type: string
+      ref:
+        description: Git commit SHA or ref to build and tag (defaults to caller commit)
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: Publish the GitHub Release automatically after all installers and provenance artifacts are attached
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +28,7 @@ permissions:
 env:
   # Empty for a test build, which produces workflow artifacts but no release.
   RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  RELEASE_REF: ${{ inputs.ref || github.sha }}
 
 jobs:
   draft-release:
@@ -31,6 +42,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -56,7 +69,7 @@ jobs:
           fi
           if [ -z "$id" ]; then
             id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
-              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" -f name="OAKe $RELEASE_TAG" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_REF" -f name="OAKe $RELEASE_TAG" \
               -F draft=true -F generate_release_notes=true --jq .id)
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
@@ -88,6 +101,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Install Linux WebKitGTK dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -205,6 +220,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -297,4 +314,14 @@ jobs:
           done < signature-assets.txt
           node scripts/update-manifest.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG" signatures latest.json
           gh release upload "$RELEASE_TAG" latest.json --clobber
+
+      - name: Publish GitHub Release
+        if: env.RELEASE_TAG != '' && inputs.publish == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.draft-release.outputs.id }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false > /dev/null
+          echo "Published release $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
 

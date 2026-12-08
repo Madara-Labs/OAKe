@@ -128,6 +128,17 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 		assert.match(ciText, /node scripts\/generate-icons\.mjs/);
 		assert.match(ciText, /node scripts\/build-desktop\.mjs --check/);
 		assert.match(ciText, /cargo check --workspace/);
+
+		// Automatic release initiation after 3-OS checks pass on main
+		assert.match(ciText, /prepare-release:/);
+		assert.match(ciText, /needs:\s*check/);
+		assert.match(ciText, /scripts\/set-version\.mjs --next/);
+		assert.match(ciText, /uses:\s*\.\/\.github\/workflows\/release-desktop\.yml/);
+		assert.match(ciText, /publish:\s*true/);
+		assert.ok(
+			!fs.existsSync(path.join(OAKE_DIR, '.github', 'workflows', 'new-release.yml')),
+			'new-release.yml should be removed so it does not race with ci.yml on pushes to main'
+		);
 	});
 
 	it('release-desktop.yml is valid YAML and defines 3-OS release builds + provenance attestation', () => {
@@ -138,6 +149,9 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 		// Triggers
 		assert.match(relText, /tags:\s*\n\s*-\s*["']?v\*["']?/);
 		assert.match(relText, /workflow_dispatch:/);
+		assert.match(relText, /workflow_call:/);
+		assert.match(relText, /publish:/);
+		assert.match(relText, /RELEASE_REF:/);
 
 		// 3-OS matrix & targets
 		assert.match(relText, /macos-latest/);
@@ -162,12 +176,13 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 			assert.ok(relText.includes(secret), `release-desktop.yml missing secret ${secret}`);
 		}
 
-		// Provenance attestation job
+		// Provenance attestation job + optional publish
 		assert.match(relText, /provenance-attestation:/);
 		assert.match(relText, /needs:\s*(\[[^\]]*)?build-desktop/);
 		assert.match(relText, /SHA256SUMS\.txt/);
 		assert.match(relText, /\.\/target\/release\/oake capture/);
 		assert.match(relText, /\.oake\/proofs\/\*\.oake\.zip/);
+		assert.match(relText, /-F draft=false/);
 	});
 });
 

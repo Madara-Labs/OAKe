@@ -104,14 +104,23 @@ OAKe includes ready-to-use integrations for coders, authors, writers, scientists
 
 ### Triggering a Release or Test Build
 
-- **New Release** (the usual way): change the version, merge it into `main` through a pull request, and the
-  **New Release** workflow builds a draft GitHub Release with installers, `SHA256SUMS.txt` and an `.oake.zip` proof.
-  Review the draft and publish it.
-  ```bash
-  npm run version:set 0.2.0
-  ```
-  If a build fails, use **Re-run failed jobs** on that run.
-- **Manual Tag** (the tag must match the version in the repository):
+- **Merge to `main` (Automatic Release)**: when a pull request is merged into `main` and all 3-OS CI checks pass,
+  the **CI** workflow automatically initiates a new release:
+  - If the version in the repo was not bumped manually (i.e. `v<version>` already exists), CI auto-bumps the patch
+    version (`0.1.2` → `0.1.3`) across `package.json`, `Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, and
+    `Cargo.lock` and pushes a `chore(release): vX.Y.Z [skip ci]` commit to `main`.
+  - To choose a specific minor or major version instead, set it in your PR before merging:
+    ```bash
+    npm run version:set 0.2.0
+    ```
+  - CI then invokes `.github/workflows/release-desktop.yml` to build all 3-OS installers, generate `SHA256SUMS.txt`
+    and an `.oake.zip` provenance proof, attach `latest.json` (when update signing is configured), and publish the
+    GitHub Release automatically once every build and attestation job succeeds.
+  - Include `[skip release]` in the merge commit message to skip creating a release for a specific merge.
+  - If `main` has branch protection rules that block `GITHUB_TOKEN` pushes, configure a `RELEASE_TOKEN` repository
+    secret with push access to `main`.
+  - If a build fails, use **Re-run failed jobs** on that run.
+- **Manual Tag** (creates a draft release; the tag must match the version in the repository):
   ```bash
   git tag v0.2.0
   git push origin v0.2.0

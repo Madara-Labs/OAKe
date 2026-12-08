@@ -71,3 +71,82 @@ jobs:
 
       - name: Run integration tests
         run: npm test
+
+  prepare-release:
+    name: Prepare release
+    needs: check
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Resolve next release version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch origin main
+          remote_sha=$(git rev-parse origin/main)
+          local_sha=$(git rev-parse HEAD)
+          if [ "$remote_sha" != "$local_sha" ]; then
+            echo "Skipped: main has advanced to $remote_sha; the newer CI run will release it" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          current=$(node scripts/set-version.mjs --check)
+          existing=$(
+            {
+              gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name'
+              git ls-remote --tags origin | awk '{print $2}' | sed 's|^refs/tags/||; s|\^{}$||'
+            } | sort -u
+          )
+          next=$(printf '%s\n' "$existing" | node scripts/set-version.mjs --next)
+          tag="v$next"
+
+          if [ "$next" != "$current" ]; then
+            node scripts/set-version.mjs "$next"
+            node scripts/set-version.mjs --check "$next"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json Cargo.toml desktop/src-tauri/tauri.conf.json Cargo.lock
+            git commit -m "chore(release): $tag [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          release_sha=$(git rev-parse HEAD)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
+          echo "Initiating release $tag at $release_sha" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Release
+    needs: prepare-release
+    if: needs.prepare-release.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
+      ref: ${{ needs.prepare-release.outputs.sha }}
+      publish: true
+    secrets: inherit
