@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oake-core",
+    "crates/oake-cli",
+    "desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.2"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Madara Labs <founders@madaralabs.cc>"]

@@ -5,13 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getOakeBin } from './helpers/oake-bin.ts';
+
 describe('oake verify verdict', () => {
-	for (const cli of ['cli/oake.mjs']) {
-		it(`${cli}: no timestamp is incomplete (exit 2), a wrong file is failed (exit 1)`, () => {
-			const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-verdict-'));
-			const env = { ...process.env, OAKE_HOME: path.join(dir, 'home') };
-			const run = (...args: string[]) =>
-				spawnSync(process.execPath, [path.resolve(cli), ...args], { cwd: dir, env, encoding: 'utf8' });
+	it('oake: no timestamp is incomplete (exit 2), a wrong file is failed (exit 1)', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-verdict-'));
+		const env = { ...process.env, OAKE_HOME: path.join(dir, 'home') };
+		const run = (...args: string[]) =>
+			spawnSync(getOakeBin(), args, { cwd: dir, env, encoding: 'utf8' });
 			fs.writeFileSync(path.join(dir, 'paper.tex'), 'draft');
 			assert.equal(run('capture', 'paper.tex', '--offline', '--dir', dir).status, 0);
 			const proofs = path.join(dir, '.oake', 'proofs');
@@ -25,7 +26,6 @@ describe('oake verify verdict', () => {
 			const failed = run('verify', bundle, '--offline', '--file', 'paper.tex');
 			assert.equal(failed.status, 1);
 			assert.match(failed.stdout, /verdict\s+: FAILED/);
-			fs.rmSync(dir, { recursive: true, force: true });
-		});
-	}
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
 });

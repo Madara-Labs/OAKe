@@ -1,0 +1,49 @@
+# Copy this file into `.github/workflows/oake-overleaf.yml` in the GitHub repository
+# linked to your Overleaf project (Overleaf Menu -> Sync -> GitHub).
+# Every time you push from Overleaf to GitHub, OAKe fingerprints and timestamps your
+# `.tex` and `.bib` files using dual RFC 3161 TSAs + OpenTimestamps and uploads the
+# self-contained `.oake.zip` proof bundles as build artifacts.
+
+name: OAKe Overleaf Manuscript Provenance
+
+on:
+  push:
+    paths:
+      - "**/*.tex"
+      - "**/*.bib"
+      - "**/*.cls"
+      - "**/*.sty"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stamp-manuscript:
+    name: Timestamp Overleaf Manuscript
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Overleaf repository
+        uses: actions/checkout@v4
+
+      - name: Capture OAKe provenance proofs
+        uses: Madara-Labs/OAKe@main
+        with:
+          mode: capture
+          path: "."
+          canon: "text-normalized/v1"
+
+      - name: Verify generated proof bundles
+        uses: Madara-Labs/OAKe@main
+        with:
+          mode: verify
+          path: ".oake/proofs"
+
+      - name: Upload proof bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: oake-overleaf-proofs-${{ github.sha }}
+          path: |
+            .oake/index.jsonl
+            .oake/proofs/*.oake.zip
+          retention-days: 90

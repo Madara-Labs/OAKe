@@ -58,25 +58,25 @@ const USER_AGENT_TSA: &str = "OAKe-Desktop/0.1 (standalone-rfc3161-client)";
 const USER_AGENT_OTS_SUBMIT: &str =
     "OAKe-Desktop/0.1 (batched-merkle-aggregator; max-1req-per-min)";
 
-struct TsaAuthorityDesc {
-    tsa: &'static str,
-    url: &'static str,
-    jurisdiction: &'static str,
+struct TsaAuthorityDesc<'a> {
+    tsa: &'a str,
+    url: &'a str,
+    jurisdiction: &'a str,
 }
 
-const PRIMARY_TSA_EU: TsaAuthorityDesc = TsaAuthorityDesc {
+const PRIMARY_TSA_EU: TsaAuthorityDesc<'static> = TsaAuthorityDesc {
     tsa: "certum-eu",
     url: "http://time.certum.pl",
     jurisdiction: "EU / Poland (Asseco Certum)",
 };
 
-const SECONDARY_TSA_US: TsaAuthorityDesc = TsaAuthorityDesc {
+const SECONDARY_TSA_US: TsaAuthorityDesc<'static> = TsaAuthorityDesc {
     tsa: "digicert-us",
     url: "http://timestamp.digicert.com",
     jurisdiction: "US (DigiCert)",
 };
 
-const SECONDARY_TSA_FAILOVER_UK: TsaAuthorityDesc = TsaAuthorityDesc {
+const SECONDARY_TSA_FAILOVER_UK: TsaAuthorityDesc<'static> = TsaAuthorityDesc {
     tsa: "sectigo-uk",
     url: "http://timestamp.sectigo.com",
     jurisdiction: "UK (Sectigo)",
@@ -98,7 +98,11 @@ const OTS_CALENDARS: &[(&str, &str)] = &[
 ];
 
 #[path = "ledger.rs"]
-pub(crate) mod ledger;
+pub mod ledger;
+#[path = "succession.rs"]
+pub mod succession;
+#[path = "cli_ops.rs"]
+pub mod cli_ops;
 
 static ULID_STATE: Mutex<(u64, [u8; 10])> = Mutex::new((0, [0u8; 10]));
 
@@ -217,6 +221,12 @@ pub struct AnchorBatchResult {
     pub ots_calendar: String,
     pub ots_rate_limited: bool,
     pub ots_retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub ots_reason: Option<String>, // "offline" | "cooldown" | "calendar_backoff" | "calendar_unreachable"
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    #[serde(default)]
+    pub ots_error: Option<String>,
     pub anchored_count: usize,
     pub warnings: Vec<String>,
     /// Saved files that had no content, so their proofs show nothing about the work.
@@ -249,19 +259,30 @@ pub struct BundleVerifyResult {
     pub user_pubkey: String,
     pub client_ts: String,
     pub received_ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
     pub signature_signed: bool,
     pub signature_valid: bool,
     /// True when the timestamps cover the signing key and signature.
     pub key_bound: bool,
+    /// True when the timestamps cover the chain position (OAKe-stamp/v3).
+    pub chain_bound: bool,
     pub stamp_digest: String,
     pub file_checked: bool,
     pub file_matches: Option<bool>,
+    pub ots_present: bool,
     pub ots_header_valid: bool,
     pub ots_digest_matches: bool,
+    pub ots_root_matches_entry: bool,
     pub ots_status: String,
     pub ots_steps: usize,
     pub ots_btc_block: Option<u64>,
+    pub ots_btc_root: Option<String>,
     pub ots_calendar: Option<String>,
+    pub ots_pending_uri: Option<String>,
+    pub openssl_available: bool,
+    pub cms_token_count: usize,
+    pub verified_token_count: usize,
     pub tsa_tokens: Vec<TsrCheckSummary>,
     pub verify_md_present: bool,
     pub conclusion: String,
@@ -338,20 +359,27 @@ struct Rfc3161TokenRecord {
     policy_oid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct OtsRecord {
+    #[serde(default)]
     status: String,
+    #[serde(default)]
     proof_ref: String,
+    #[serde(default)]
     calendar: String,
+    #[serde(default)]
     batch_id: String,
+    #[serde(default)]
     btc_block: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     btc_block_time: Option<String>,
+    #[serde(default)]
     btc_merkle_root: Option<String>,
+    #[serde(default)]
     upgraded_ts: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct EntryMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
@@ -367,29 +395,46 @@ struct EntryMetadata {
     note: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ChainRecord {
+    #[serde(default)]
     sequence: u64,
+    #[serde(default)]
     prev_entry_hash: String,
+    #[serde(default)]
     entry_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LedgerEntry {
     entry_id: String,
+    #[serde(default)]
     user_pubkey: String,
     artifact_hash: String,
+    #[serde(default = "default_canon_method")]
     canonicalization: String,
+    #[serde(default)]
     signature: String,
+    #[serde(default)]
     client_ts: String,
+    #[serde(default)]
     received_ts: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stamp: Option<String>,
+    #[serde(default)]
     rfc3161_tokens: Vec<Rfc3161TokenRecord>,
+    #[serde(default)]
     ots: OtsRecord,
+    #[serde(default)]
     capture_source: String,
+    #[serde(default)]
     metadata: EntryMetadata,
+    #[serde(default)]
     chain: ChainRecord,
+}
+
+fn default_canon_method() -> String {
+    "raw-bytes/v1".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -421,6 +466,59 @@ struct OtsRateGuardState {
 // ============================================================================
 // Paths, Time, Base64, ULID & Canonical JSON
 // ============================================================================
+
+pub fn tsa_roots_pem() -> &'static str {
+    TSA_ROOTS_PEM
+}
+
+pub fn get_oake_home_dir() -> Result<PathBuf, String> {
+    get_oake_home()
+}
+
+/// Proof files are untrusted: no value from one may start a new line of output.
+pub fn one_line(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut in_ctrl = false;
+    for ch in value.chars() {
+        let is_ctrl = ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}';
+        if is_ctrl {
+            if !in_ctrl {
+                out.push(' ');
+                in_ctrl = true;
+            }
+        } else {
+            out.push(ch);
+            in_ctrl = false;
+        }
+    }
+    out
+}
+
+/// Loopback-only test override for TSA/OTS endpoints. Non-loopback URLs are ignored.
+fn loopback_test_url(var_name: &str) -> Option<String> {
+    let raw = std::env::var(var_name).ok()?;
+    let trimmed = raw.trim().trim_end_matches('/').to_string();
+    if trimmed.starts_with("http://127.0.0.1:") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn build_http_client(timeout_secs: u64, no_redirects: bool) -> Result<Client, String> {
+    let mut builder = Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if no_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if loopback_test_url("OAKE_TEST_TSA_URL").is_some()
+        || loopback_test_url("OAKE_TEST_OTS_URL").is_some()
+    {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {}", e))
+}
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -876,7 +974,7 @@ fn stamp_payload(
     }
 }
 
-/// Same check as `hasChainPosition` in `cli/oake.mjs`.
+/// Validates that a v3 chain position has a positive sequence and 64-hex sha256 previous hash.
 fn chain_position_is_valid(sequence: u64, prev_entry_hash: &str) -> bool {
     sequence >= 1
         && prev_entry_hash.strip_prefix("sha256:").is_some_and(|hex| {
@@ -915,7 +1013,6 @@ fn stamp_text(entry: &LedgerEntry) -> Result<String, String> {
 }
 
 /// The digest that gets timestamped. Proofs without a version stamped the file fingerprint alone.
-/// Same rule as `stampedDigest` in `cli/oake.mjs`.
 fn stamped_digest(entry: &LedgerEntry) -> Result<String, String> {
     if entry.stamp.is_none() {
         return Ok(entry.artifact_hash.clone());
@@ -1829,6 +1926,19 @@ fn stamp_digest_external_tsas(
     let mut results = Vec::new();
     let mut errors = Vec::new();
 
+    if let Some(test_url) = loopback_test_url("OAKE_TEST_TSA_URL") {
+        let desc = TsaAuthorityDesc {
+            tsa: "certum-eu",
+            url: &test_url,
+            jurisdiction: "Local Test TSA",
+        };
+        match request_external_rfc3161_token(client, &desc, &digest32, entry_id) {
+            Ok(tok) => results.push(tok),
+            Err(e) => errors.push(e),
+        }
+        return (results, errors);
+    }
+
     match request_external_rfc3161_token(client, &PRIMARY_TSA_EU, &digest32, entry_id) {
         Ok(tok) => results.push(tok),
         Err(e) => errors.push(e),
@@ -2409,9 +2519,15 @@ enum OtsSubmitOutcome {
     },
     RateLimited {
         retry_after_ms: u64,
+        retry_until_ms: u64,
+    },
+    CalendarBackoff {
+        retry_after_ms: u64,
+        retry_until_ms: u64,
     },
     Failed {
         error: String,
+        retry_until_ms: Option<u64>,
     },
 }
 
@@ -2428,23 +2544,46 @@ fn submit_blinded_digest_to_calendars(
         if elapsed < OTS_MIN_SUBMIT_INTERVAL_MS {
             guard.blocked_submit_floods += 1;
             save_ots_rate_guard(oake_home, &guard);
+            let retry_after_ms = OTS_MIN_SUBMIT_INTERVAL_MS - elapsed;
             return OtsSubmitOutcome::RateLimited {
-                retry_after_ms: OTS_MIN_SUBMIT_INTERVAL_MS - elapsed,
+                retry_after_ms,
+                retry_until_ms: last_submit.saturating_add(OTS_MIN_SUBMIT_INTERVAL_MS),
             };
         }
     }
 
     let mut last_error = "All OTS calendars are currently in circuit-breaker backoff".to_string();
+    let mut tried_any = false;
+    let mut earliest_backoff: Option<u64> = None;
 
-    for (base_url, host) in OTS_CALENDARS {
+    let test_override = loopback_test_url("OAKE_TEST_OTS_URL");
+    let calendars: Vec<(String, String)> = if let Some(ref base) = test_override {
+        vec![(
+            base.clone(),
+            "alice.btc.calendar.opentimestamps.org".to_string(),
+        )]
+    } else {
+        OTS_CALENDARS
+            .iter()
+            .map(|(u, h)| ((*u).to_string(), (*h).to_string()))
+            .collect()
+    };
+
+    for (base_url, host) in &calendars {
         let host_state = guard
             .host_backoffs
-            .get(*base_url)
+            .get(base_url.as_str())
             .cloned()
             .unwrap_or_default();
         if host_state.backoff_until_ms > now {
+            earliest_backoff = Some(
+                earliest_backoff
+                    .map(|e| e.min(host_state.backoff_until_ms))
+                    .unwrap_or(host_state.backoff_until_ms),
+            );
             continue;
         }
+        tried_any = true;
 
         guard.total_http_posts += 1;
         let endpoint = format!("{}/digest", base_url);
@@ -2470,9 +2609,9 @@ fn submit_blinded_digest_to_calendars(
                                 pending.first().map(|p| p.commitment_hex.clone());
 
                             guard.last_submit_ms = Some(now);
-                            guard.last_calendar_used = Some((*base_url).to_string());
+                            guard.last_calendar_used = Some(base_url.clone());
                             guard.host_backoffs.insert(
-                                (*base_url).to_string(),
+                                base_url.clone(),
                                 HostBackoffState {
                                     backoff_until_ms: 0,
                                     last_status: Some(200),
@@ -2481,14 +2620,14 @@ fn submit_blinded_digest_to_calendars(
                             save_ots_rate_guard(oake_home, &guard);
 
                             return OtsSubmitOutcome::Success {
-                                calendar_host: (*host).to_string(),
+                                calendar_host: host.clone(),
                                 commitment_hex,
                                 response_bytes: resp_vec,
                             };
                         }
                         _ => {
                             guard.host_backoffs.insert(
-                                (*base_url).to_string(),
+                                base_url.clone(),
                                 HostBackoffState {
                                     backoff_until_ms: now + OTS_CIRCUIT_BREAKER_MS,
                                     last_status: Some(200),
@@ -2500,7 +2639,7 @@ fn submit_blinded_digest_to_calendars(
                     }
                 } else {
                     guard.host_backoffs.insert(
-                        (*base_url).to_string(),
+                        base_url.clone(),
                         HostBackoffState {
                             backoff_until_ms: now + OTS_CIRCUIT_BREAKER_MS,
                             last_status: Some(status),
@@ -2512,7 +2651,7 @@ fn submit_blinded_digest_to_calendars(
             }
             Err(e) => {
                 guard.host_backoffs.insert(
-                    (*base_url).to_string(),
+                    base_url.clone(),
                     HostBackoffState {
                         backoff_until_ms: now + OTS_CIRCUIT_BREAKER_MS,
                         last_status: None,
@@ -2524,7 +2663,25 @@ fn submit_blinded_digest_to_calendars(
         }
     }
 
-    OtsSubmitOutcome::Failed { error: last_error }
+    if !tried_any {
+        if let Some(until) = earliest_backoff {
+            return OtsSubmitOutcome::CalendarBackoff {
+                retry_after_ms: until.saturating_sub(now),
+                retry_until_ms: until,
+            };
+        }
+    }
+
+    let next_until = calendars
+        .iter()
+        .filter_map(|(u, _)| guard.host_backoffs.get(u.as_str()).map(|s| s.backoff_until_ms))
+        .filter(|&u| u > now)
+        .min();
+
+    OtsSubmitOutcome::Failed {
+        error: last_error,
+        retry_until_ms: next_until,
+    }
 }
 
 // ============================================================================
@@ -3017,17 +3174,15 @@ pub(crate) fn anchor_prepared(
     let client = if offline {
         None
     } else {
-        Some(
-            Client::builder()
-                .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-                .build()
-                .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?,
-        )
+        Some(build_http_client(HTTP_TIMEOUT_SECS, false)?)
     };
 
     let mut warnings = Vec::new();
     let mut ots_rate_limited = false;
     let mut ots_retry_after_secs = None;
+    let mut ots_reason: Option<String> = if offline { Some("offline".to_string()) } else { None };
+    let mut ots_retry_until_ms: Option<u64> = None;
+    let mut ots_error: Option<String> = None;
     let mut live_ots_result: Option<(String, Option<String>, Vec<u8>)> = None;
 
     if let Some(ref http) = client {
@@ -3039,16 +3194,43 @@ pub(crate) fn anchor_prepared(
             } => {
                 live_ots_result = Some((calendar_host, commitment_hex, response_bytes));
             }
-            OtsSubmitOutcome::RateLimited { retry_after_ms } => {
+            OtsSubmitOutcome::RateLimited {
+                retry_after_ms,
+                retry_until_ms,
+            } => {
                 ots_rate_limited = true;
                 let secs = retry_after_ms.div_ceil(1000);
                 ots_retry_after_secs = Some(secs);
+                ots_retry_until_ms = Some(retry_until_ms);
+                ots_reason = Some("cooldown".to_string());
                 warnings.push(format!(
                     "OTS calendar cooldown active ({}s remaining) — stored provisional .ots locally.",
                     secs
                 ));
             }
-            OtsSubmitOutcome::Failed { error } => {
+            OtsSubmitOutcome::CalendarBackoff {
+                retry_after_ms,
+                retry_until_ms,
+            } => {
+                ots_rate_limited = true;
+                let secs = retry_after_ms.div_ceil(1000);
+                ots_retry_after_secs = Some(secs);
+                ots_retry_until_ms = Some(retry_until_ms);
+                ots_reason = Some("calendar_backoff".to_string());
+                warnings.push(format!(
+                    "OTS calendars temporarily in backoff ({}s remaining) — stored provisional .ots locally.",
+                    secs
+                ));
+            }
+            OtsSubmitOutcome::Failed {
+                error,
+                retry_until_ms,
+            } => {
+                ots_reason = Some("calendar_unreachable".to_string());
+                ots_retry_until_ms = retry_until_ms;
+                ots_retry_after_secs =
+                    retry_until_ms.map(|u| u.saturating_sub(now_ms()).div_ceil(1000));
+                ots_error = Some(error.clone());
                 warnings.push(format!(
                     "OTS calendar unreachable ({}) — stored provisional .ots locally.",
                     error
@@ -3220,6 +3402,9 @@ pub(crate) fn anchor_prepared(
         ots_calendar,
         ots_rate_limited,
         ots_retry_after_secs,
+        ots_reason,
+        ots_retry_until_ms,
+        ots_error,
         anchored_count: anchored_entries.len(),
         warnings,
         empty_files,
@@ -3423,43 +3608,50 @@ pub fn verify_bundle(
     bundle_path: String,
     original_file_path: Option<String>,
 ) -> Result<BundleVerifyResult, String> {
-    verify_bundle_with_roots(bundle_path, original_file_path, None)
+    verify_bundle_with_options(
+        Path::new(&bundle_path),
+        original_file_path.as_deref().map(Path::new),
+        None,
+        None,
+    )
 }
 
 /// `roots` replaces the shipped timestamp roots.
+#[cfg(test)]
 fn verify_bundle_with_roots(
     bundle_path: String,
     original_file_path: Option<String>,
     roots: Option<&Path>,
 ) -> Result<BundleVerifyResult, String> {
-    let abs_bundle = expand_user_path(&bundle_path, dirs::home_dir().as_deref());
+    verify_bundle_with_options(
+        Path::new(&bundle_path),
+        original_file_path.as_deref().map(Path::new),
+        None,
+        roots,
+    )
+}
+
+/// Verifies a `.oake.zip` proof bundle with optional file check, canonicalization override,
+/// and custom timestamp CA root file (`--ca-file`).
+pub fn verify_bundle_with_options(
+    bundle_path: &Path,
+    original_file_path: Option<&Path>,
+    canon_override: Option<&str>,
+    roots: Option<&Path>,
+) -> Result<BundleVerifyResult, String> {
+    let bundle_path_str = bundle_path.to_string_lossy().to_string();
+    let abs_bundle = expand_user_path(&bundle_path_str, dirs::home_dir().as_deref());
     if !abs_bundle.is_file() {
-        return Err(format!("Proof bundle not found: {}", bundle_path));
+        return Err(format!("Proof bundle not found: {}", bundle_path.display()));
+    }
+    if let Some(ca_path) = roots {
+        if !ca_path.is_file() {
+            return Err(format!("Root file not found: {}", ca_path.display()));
+        }
     }
     let zip_bytes = fs::read(&abs_bundle)
         .map_err(|e| format!("Failed to read {}: {}", abs_bundle.display(), e))?;
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| format!("Invalid ZIP archive {}: {}", bundle_path, e))?;
-
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err("Proof bundle is too large: too many files".to_string());
-    }
-
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut total_bytes = 0u64;
-    for i in 0..archive.len() {
-        let mut f = archive
-            .by_index(i)
-            .map_err(|e| format!("Corrupt ZIP entry: {}", e))?;
-        if f.is_dir() {
-            continue;
-        }
-        let name = f.name().to_string();
-        let limit = MAX_ENTRY_BYTES.min(MAX_TOTAL_BYTES - total_bytes);
-        let data = read_limited(&mut f, limit)?;
-        total_bytes += data.len() as u64;
-        files.insert(name, data);
-    }
+    let files = read_zip_entries_limited(&zip_bytes, &bundle_path_str)?;
 
     let entry_raw = files
         .get("entry.json")
@@ -3468,7 +3660,11 @@ fn verify_bundle_with_roots(
         .map_err(|e| format!("Invalid entry.json in bundle: {}", e))?;
 
     let stamp_digest = stamped_digest(&entry)?;
-    let key_bound = matches!(entry.stamp.as_deref(), Some(STAMP_VERSION_V2) | Some(STAMP_VERSION));
+    let key_bound = matches!(
+        entry.stamp.as_deref(),
+        Some(STAMP_VERSION_V2) | Some(STAMP_VERSION)
+    );
+    let chain_bound = entry.stamp.as_deref() == Some(STAMP_VERSION);
 
     let (signature_signed, signature_valid) = verify_ed25519_signature(
         &entry.user_pubkey,
@@ -3479,36 +3675,75 @@ fn verify_bundle_with_roots(
     );
 
     let (file_checked, file_matches) = match original_file_path {
-        Some(ref orig) if !orig.trim().is_empty() => {
-            let orig_path = expand_user_path(orig, dirs::home_dir().as_deref());
+        Some(orig) if !orig.to_string_lossy().trim().is_empty() => {
+            let orig_str = orig.to_string_lossy().to_string();
+            let orig_path = expand_user_path(&orig_str, dirs::home_dir().as_deref());
             if !orig_path.is_file() {
-                return Err(format!("Original file not found: {}", orig));
+                return Err(format!("Original file not found: {}", orig.display()));
             }
-            let (computed_hash, _) = canonicalize_and_hash(&orig_path, &entry.canonicalization)?;
-            (true, Some(computed_hash.eq_ignore_ascii_case(&entry.artifact_hash)))
+            let canon = match canon_override {
+                Some(c) if !c.trim().is_empty() => {
+                    validate_canon_method(c.trim())?;
+                    c.trim().to_string()
+                }
+                _ => {
+                    if entry.canonicalization.is_empty() {
+                        "raw-bytes/v1".to_string()
+                    } else {
+                        entry.canonicalization.clone()
+                    }
+                }
+            };
+            let (computed_hash, _) = canonicalize_and_hash(&orig_path, &canon)?;
+            (
+                true,
+                Some(computed_hash.eq_ignore_ascii_case(&entry.artifact_hash)),
+            )
         }
         _ => (false, None),
     };
 
-    let (ots_header_valid, ots_digest_matches, ots_steps, ots_btc_block, ots_calendar) =
-        if let Some(ots_bytes) = files.get("proof.ots") {
-            let check = inspect_ots_proof(ots_bytes, &stamp_digest);
-            let btc = check.bitcoin.first().map(|b| b.btc_block);
-            let cal = check
-                .pending
-                .first()
-                .map(|p| p.uri.clone())
-                .or_else(|| Some(entry.ots.calendar.clone()));
-            (
-                check.valid_header,
-                check.digest_matches,
-                check.steps,
-                btc,
-                cal,
-            )
-        } else {
-            (false, false, 0, None, None)
-        };
+    let ots_present = files.contains_key("proof.ots");
+    let (
+        ots_header_valid,
+        ots_digest_matches,
+        ots_steps,
+        ots_btc_block,
+        ots_btc_root,
+        ots_calendar,
+        ots_pending_uri,
+    ) = if let Some(ots_bytes) = files.get("proof.ots") {
+        let check = inspect_ots_proof(ots_bytes, &stamp_digest);
+        let btc_att = check.bitcoin.first();
+        let btc = btc_att.map(|b| b.btc_block);
+        let btc_root = btc_att.map(|b| b.root_hex.clone());
+        let pending_uri = check.pending.first().map(|p| p.uri.clone());
+        let cal = pending_uri.clone().or_else(|| {
+            if entry.ots.calendar.is_empty() {
+                None
+            } else {
+                Some(entry.ots.calendar.clone())
+            }
+        });
+        (
+            check.valid_header,
+            check.digest_matches,
+            check.steps,
+            btc,
+            btc_root,
+            cal,
+            pending_uri,
+        )
+    } else {
+        (false, false, 0, None, None, None, None)
+    };
+
+    let ots_root_matches_entry = match (&ots_btc_root, &entry.ots.btc_merkle_root) {
+        (Some(actual), Some(expected)) => {
+            format!("sha256:{}", actual).eq_ignore_ascii_case(expected)
+        }
+        _ => true,
+    };
 
     let digest_hex = stamp_digest
         .strip_prefix("sha256:")
@@ -3518,8 +3753,15 @@ fn verify_bundle_with_roots(
         .ok()
         .and_then(|v| v.try_into().ok());
 
+    #[cfg(windows)]
+    let openssl_available = true;
+    #[cfg(not(windows))]
+    let openssl_available = find_openssl().is_some();
+
     let mut tsa_tokens = Vec::new();
     let mut all_tsrs_ok = true;
+    let mut cms_token_count = 0usize;
+    let mut verified_token_count = 0usize;
     for (name, data) in &files {
         if !name.starts_with("rfc3161/") || !name.ends_with(".tsr") {
             continue;
@@ -3531,13 +3773,16 @@ fn verify_bundle_with_roots(
         let tsa_name = matching_rec.map(|r| r.tsa.clone());
 
         if data.first() == Some(&0x30) {
+            cms_token_count += 1;
             if let Some(ref exp32) = expected_digest_arr {
                 match parse_rfc3161_timestamp_resp(data, exp32) {
                     Ok(parsed) => {
                         let openssl_res = verify_tsr_signature(&digest_hex, data, roots);
                         let (openssl_verified, detail) = match openssl_res {
                             Some((ok, msg)) => {
-                                if !ok {
+                                if ok {
+                                    verified_token_count += 1;
+                                } else {
                                     all_tsrs_ok = false;
                                 }
                                 (Some(ok), msg)
@@ -3593,7 +3838,7 @@ fn verify_bundle_with_roots(
         signature_valid,
         key_bound,
         file_matches,
-        ots_header_valid && ots_digest_matches,
+        ots_present && ots_header_valid && ots_digest_matches && ots_root_matches_entry,
         !all_tsrs_ok,
         &tsa_tokens,
         ots_btc_block,
@@ -3609,22 +3854,60 @@ fn verify_bundle_with_roots(
         user_pubkey: entry.user_pubkey,
         client_ts: entry.client_ts,
         received_ts: entry.received_ts,
+        stamp: entry.stamp,
         signature_signed,
         signature_valid,
         key_bound,
+        chain_bound,
         stamp_digest,
         file_checked,
         file_matches,
+        ots_present,
         ots_header_valid,
         ots_digest_matches,
+        ots_root_matches_entry,
         ots_status: entry.ots.status,
         ots_steps,
         ots_btc_block,
+        ots_btc_root,
         ots_calendar,
+        ots_pending_uri,
+        openssl_available,
+        cms_token_count,
+        verified_token_count,
         tsa_tokens,
         verify_md_present,
         conclusion,
     })
+}
+
+pub(crate) fn read_zip_entries_limited(
+    zip_bytes: &[u8],
+    label: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("Invalid ZIP archive {}: {}", label, e))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err("Proof bundle is too large: too many files".to_string());
+    }
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    for i in 0..archive.len() {
+        let mut f = archive
+            .by_index(i)
+            .map_err(|e| format!("Corrupt ZIP entry: {}", e))?;
+        if f.is_dir() {
+            continue;
+        }
+        let name = f.name().to_string();
+        let limit = MAX_ENTRY_BYTES.min(MAX_TOTAL_BYTES - total_bytes);
+        let data = read_limited(&mut f, limit)?;
+        total_bytes += data.len() as u64;
+        files.insert(name, data);
+    }
+    Ok(files)
 }
 
 // ============================================================================

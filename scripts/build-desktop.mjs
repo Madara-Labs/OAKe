@@ -283,9 +283,11 @@ function validateTauriConfig(errors) {
 
 function validateCoreFilesAndWorkflow(errors) {
 	const requiredFiles = [
+		'Cargo.toml',
+		'crates/oake-core/Cargo.toml',
+		'crates/oake-cli/Cargo.toml',
 		'desktop/src-tauri/Cargo.toml',
 		'desktop/src-tauri/src/lib.rs',
-		'cli/oake.mjs',
 		'.github/workflows/release-desktop.yml'
 	];
 
@@ -402,12 +404,17 @@ function findBundleFiles(bundleRoot) {
 }
 
 function collectInstallersAndStamp(platform, targetTriple, offline) {
-	const targetBase = path.join(OAKE_ROOT, 'desktop', 'src-tauri', 'target');
+	const targetBases = [
+		path.join(OAKE_ROOT, 'target'),
+		path.join(OAKE_ROOT, 'desktop', 'src-tauri', 'target')
+	];
 	const candidateBundleDirs = [];
-	if (targetTriple) {
-		candidateBundleDirs.push(path.join(targetBase, targetTriple, 'release', 'bundle'));
+	for (const targetBase of targetBases) {
+		if (targetTriple) {
+			candidateBundleDirs.push(path.join(targetBase, targetTriple, 'release', 'bundle'));
+		}
+		candidateBundleDirs.push(path.join(targetBase, 'release', 'bundle'));
 	}
-	candidateBundleDirs.push(path.join(targetBase, 'release', 'bundle'));
 
 	let found = [];
 	for (const dir of candidateBundleDirs) {
@@ -449,7 +456,7 @@ function collectInstallersAndStamp(platform, targetTriple, offline) {
 	console.log(`Wrote ${sumsPath} (${checksumLines.length} installer file(s))`);
 
 	const relSums = path.relative(OAKE_ROOT, sumsPath);
-	const captureArgs = [path.join(OAKE_ROOT, 'cli', 'oake.mjs'), 'capture', relSums, '--plain-paths', '--dir', OAKE_ROOT];
+	const captureArgs = [path.join(OAKE_ROOT, 'scripts', 'oake-bin.mjs'), 'capture', relSums, '--plain-paths', '--dir', OAKE_ROOT];
 	if (offline) {
 		captureArgs.push('--offline');
 	}

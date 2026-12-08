@@ -53,19 +53,56 @@
 		}
 	}
 
+	/** Plain explanation for why a proof's Bitcoin part is still provisional ("Not sent yet"). */
+	function otsProvisionalText(proof, nowMs) {
+		const now = typeof nowMs === 'number' ? nowMs : Date.now();
+		const reason = proof && proof.ots_reason;
+		const retryUntil = Number(proof && proof.ots_retry_until_ms) || 0;
+		const fallbackSecs = Number(proof && proof.ots_retry_after_secs) || 0;
+		const remainingSecs = retryUntil > now ? Math.ceil((retryUntil - now) / 1000) : fallbackSecs > 0 && !retryUntil ? fallbackSecs : 0;
+		if (reason === 'cooldown') {
+			return remainingSecs > 0
+				? `Bitcoin proof not sent yet — cooldown active (${remainingSecs}s remaining).`
+				: 'Bitcoin proof not sent yet — cooldown ended, ready to send.';
+		}
+		if (reason === 'calendar_backoff') {
+			return retryUntil > now
+				? `Bitcoin calendars temporarily in backoff until ${clock(retryUntil)}.`
+				: remainingSecs > 0
+					? `Bitcoin calendars temporarily in backoff (${remainingSecs}s remaining).`
+					: 'Bitcoin proof not sent yet — calendar backoff ended, ready to send.';
+		}
+		if (reason === 'calendar_unreachable') {
+			const detail = proof && proof.ots_error ? ` (${proof.ots_error})` : '';
+			return retryUntil > now
+				? `Bitcoin calendars couldn’t be reached${detail} — will retry after ${clock(retryUntil)}.`
+				: `Bitcoin calendars couldn’t be reached${detail}.`;
+		}
+		if (reason === 'offline') {
+			return 'Saved offline — Bitcoin proof will be sent when you are back online.';
+		}
+		return 'Bitcoin proof not sent to a calendar yet.';
+	}
+
+	function joinSub(a, b) {
+		return [a, b].filter(Boolean).join(' ');
+	}
+
 	/**
 	 * @param f {
 	 *   exists, snaps (null while loading), publish (true | false | null = not chosen),
-	 *   phase ('saving' | 'timestamping' | 'publishing' | null), problem, offline,
-	 *   hours (proof schedule, 0 = off), nextProofAt (ms or null)
+	 *   phase ('saving' | 'timestamping' | 'publishing' | 'submitting' | null), problem, offline,
+	 *   hours (proof schedule, 0 = off), nextProofAt (ms or null), now (ms)
 	 * }
 	 * @returns { tone: 'ok' | 'busy' | 'warn' | 'muted', text, sub, link }
 	 *   `link` is the public record URL of the newest proven version, when there is one.
 	 */
 	function folderStatus(f) {
+		const now = typeof f.now === 'number' ? f.now : Date.now();
 		if (f.exists === false) return { tone: 'warn', text: 'Folder not found', sub: 'It may have been moved or renamed.', link: null };
 		if (f.phase === 'saving') return { tone: 'busy', text: 'Saving…', sub: '', link: null };
 		if (f.phase === 'timestamping') return { tone: 'busy', text: 'Getting proof of time…', sub: '', link: null };
+		if (f.phase === 'submitting') return { tone: 'busy', text: 'Sending Bitcoin proof…', sub: '', link: null };
 		if (f.phase === 'publishing') return { tone: 'busy', text: 'Publishing the public record…', sub: '', link: null };
 		if (!f.snaps) return { tone: 'muted', text: 'Loading…', sub: '', link: null };
 		if (!f.snaps.length) return { tone: 'muted', text: 'Waiting for the first save', sub: 'Empty folders have nothing to prove yet.', link: null };
@@ -91,15 +128,71 @@
 		const p = proven.proof;
 		const base = `Proven ${when(p.anchored_at)}`;
 		const link = p.public_url || null;
+		const isProvisional = p.ots_status === 'provisional';
 		if (p.state === 'confirmed') return { tone: 'ok', text: `${base} · Confirmed on Bitcoin`, sub, link };
-		if (f.publish === false) return { tone: 'ok', text: `${base} · Kept private on this computer`, sub, link };
-		if (f.publish !== true) return { tone: 'ok', text: `${base} · Not published`, sub, link };
+		if (f.publish === false) {
+			if (isProvisional) {
+				return { tone: 'warn', text: `${base} · Kept private · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+			}
+			return { tone: 'ok', text: `${base} · Kept private on this computer`, sub, link };
+		}
+		if (f.publish !== true) {
+			if (isProvisional) {
+				return { tone: 'warn', text: `${base} · Not published · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+			}
+			return { tone: 'ok', text: `${base} · Not published`, sub, link };
+		}
 		if (!link) {
-			if (f.offline) return { tone: 'warn', text: `${base} · Offline: will publish later`, sub, link };
+			if (f.offline) return { tone: 'warn', text: `${base} · Offline: will publish later`, sub: isProvisional ? joinSub(otsProvisionalText(p, now), sub) : sub, link };
 			if (f.problem && f.problem.step === 'publish') return { tone: 'warn', text: `${base}, but not published yet`, sub: problemText(f.problem), link };
+			if (isProvisional) return { tone: 'warn', text: `${base} · Publishing soon · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
 			return { tone: 'ok', text: `${base} · Publishing soon`, sub, link };
 		}
+		if (isProvisional) {
+			return { tone: 'warn', text: `${base} · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+		}
 		return { tone: 'ok', text: `${base} · Waiting for Bitcoin`, sub, link };
+	}
+
+	/**
+	 * Whether a folder has a provisional proof waiting to be submitted to a Bitcoin calendar,
+	 * and whether "Send to Bitcoin now" is currently clickable.
+	 */
+	function sendBitcoinState(f) {
+		const now = typeof f.now === 'number' ? f.now : Date.now();
+		const provisionalSnap = (f.snaps || []).find(
+			(s) => s.proof && s.proof.state === 'timestamped' && s.proof.ots_status === 'provisional'
+		);
+		if (!provisionalSnap) {
+			return { show: false, disabled: true, reason: null, note: '', retryUntil: null };
+		}
+		const p = provisionalSnap.proof;
+		if (f.exists === false) {
+			return { show: true, disabled: true, reason: 'missing', note: 'Folder not found.', retryUntil: null };
+		}
+		if (f.phase || f.busy) {
+			return { show: true, disabled: true, reason: 'running', note: 'Sending Bitcoin proof…', retryUntil: null };
+		}
+		if (f.offline) {
+			return { show: true, disabled: true, reason: 'offline', note: 'Not available offline.', retryUntil: null };
+		}
+		const retryUntil = Number(p.ots_retry_until_ms) || 0;
+		if (retryUntil > now) {
+			return {
+				show: true,
+				disabled: true,
+				reason: p.ots_reason || 'cooldown',
+				note: otsProvisionalText(p, now),
+				retryUntil
+			};
+		}
+		return {
+			show: true,
+			disabled: false,
+			reason: null,
+			note: otsProvisionalText(p, now),
+			retryUntil: null
+		};
 	}
 
 	/**
@@ -170,5 +263,15 @@
 		return nowMs + Math.max(10 * MINUTE, hint);
 	}
 
-	globalThis.OakeStatus = { folderStatus, proveNowState, problemText, newestProven, nextProofAt, retryAt, MANUAL_COOLDOWN_MS };
+	globalThis.OakeStatus = {
+		folderStatus,
+		proveNowState,
+		sendBitcoinState,
+		otsProvisionalText,
+		problemText,
+		newestProven,
+		nextProofAt,
+		retryAt,
+		MANUAL_COOLDOWN_MS
+	};
 })();

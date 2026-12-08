@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The release version lives in four files. Set all of them, or check that they agree.
+// The release version lives in four workspace files. Set all of them, or check that they agree.
 //   node scripts/set-version.mjs 0.2.0
 //   node scripts/set-version.mjs --check [expected]
 import fs from 'node:fs';
@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FILES = {
 	'package.json': /^(\s*"version":\s*")([^"]+)(")/m,
+	'Cargo.toml': /^(\s*version\s*=\s*")([^"]+)(")/m,
 	'desktop/src-tauri/tauri.conf.json': /^(\s*"version":\s*")([^"]+)(")/m,
-	'desktop/src-tauri/Cargo.toml': /^(version\s*=\s*")([^"]+)(")/m,
-	'desktop/src-tauri/Cargo.lock': /(name = "oake-desktop"\r?\nversion = ")([^"]+)(")/
+	'Cargo.lock': /(name = "oake-(?:core|cli|desktop)"\r?\nversion = ")([^"]+)(")/g
 };
 const VERSION = /^\d+\.\d+\.\d+$/;
 
@@ -22,9 +22,11 @@ function fail(message) {
 
 const found = Object.entries(FILES).map(([file, pattern]) => {
 	const text = fs.readFileSync(path.join(root, file), 'utf8');
-	const version = pattern.exec(text)?.[2];
-	if (!version) fail(`No version found in ${file}`);
-	return { file, pattern, text, version };
+	const matches = pattern.global ? [...text.matchAll(pattern)] : [pattern.exec(text)].filter(Boolean);
+	if (matches.length === 0) fail(`No version found in ${file}`);
+	const versions = [...new Set(matches.map((m) => m[2]))];
+	if (versions.length > 1) fail(`Inconsistent versions in ${file}: ${versions.join(', ')}`);
+	return { file, pattern, text, version: versions[0] };
 });
 
 const [arg, expected] = process.argv.slice(2);

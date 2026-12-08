@@ -21,13 +21,21 @@ export function writeZip(files: Map<string, Buffer>): Buffer {
 	let offset = 0;
 	for (const [name, data] of files) {
 		const n = Buffer.from(name);
+		const crc = zlib.crc32(data) >>> 0;
 		const l = Buffer.alloc(30);
 		l.writeUInt32LE(0x04034b50, 0);
+		l.writeUInt16LE(20, 4);
+		l.writeUInt32LE(crc, 14);
 		l.writeUInt32LE(data.length, 18);
+		l.writeUInt32LE(data.length, 22);
 		l.writeUInt16LE(n.length, 26);
 		const c = Buffer.alloc(46);
 		c.writeUInt32LE(0x02014b50, 0);
+		c.writeUInt16LE(20, 4);
+		c.writeUInt16LE(20, 6);
+		c.writeUInt32LE(crc, 16);
 		c.writeUInt32LE(data.length, 20);
+		c.writeUInt32LE(data.length, 24);
 		c.writeUInt16LE(n.length, 28);
 		c.writeUInt32LE(offset, 42);
 		locals.push(l, n, data);
@@ -37,6 +45,7 @@ export function writeZip(files: Map<string, Buffer>): Buffer {
 	const cd = Buffer.concat(central);
 	const e = Buffer.alloc(22);
 	e.writeUInt32LE(0x06054b50, 0);
+	e.writeUInt16LE(files.size, 8);
 	e.writeUInt16LE(files.size, 10);
 	e.writeUInt32LE(cd.length, 12);
 	e.writeUInt32LE(offset, 16);

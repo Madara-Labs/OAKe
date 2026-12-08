@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const FILES = ['package.json', 'desktop/src-tauri/tauri.conf.json', 'desktop/src-tauri/Cargo.toml', 'desktop/src-tauri/Cargo.lock'];
+const FILES = ['package.json', 'Cargo.toml', 'desktop/src-tauri/tauri.conf.json', 'Cargo.lock'];
 const script = path.resolve('scripts/set-version.mjs');
 
 function copy() {
@@ -33,7 +33,8 @@ describe('release version', () => {
 		assert.equal(run('--check', '9.8.7').stdout.trim(), '9.8.7');
 		FILES.forEach((f, i) => {
 			const changed = read(f).split('\n').filter((line, n) => line !== before[i].split('\n')[n]);
-			assert.equal(changed.length, 1, `${f}: ${changed.join(' | ')}`);
+			const expectedChanges = f === 'Cargo.lock' ? 3 : 1;
+			assert.equal(changed.length, expectedChanges, `${f}: ${changed.join(' | ')}`);
 		});
 	});
 

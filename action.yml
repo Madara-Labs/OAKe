@@ -1,0 +1,78 @@
+name: "OAKe Provenance"
+description: "Verify or create offline-verifiable OAKe cryptographic provenance proofs (Ed25519 + RFC 3161 + OpenTimestamps)"
+author: "Madara Labs"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  mode:
+    description: "Operation mode: 'verify' existing .oake.zip bundles or 'capture' new proofs"
+    required: false
+    default: "verify"
+  path:
+    description: "Target file or directory (defaults to .oake/proofs for verify, or '.' for capture)"
+    required: false
+    default: ""
+  file:
+    description: "Optional original artifact file to match against a single proof bundle in verify mode"
+    required: false
+    default: ""
+  canon:
+    description: "Canonicalization method (raw-bytes/v1, text-normalized/v1, ipynb-cells/v1)"
+    required: false
+    default: ""
+  offline:
+    description: "Capture without contacting external TSAs or OpenTimestamps calendars"
+    required: false
+    default: "false"
+  fail-on-incomplete:
+    description: "Fail the workflow if any proof bundle is INCOMPLETE (missing verified TSA or signature)"
+    required: false
+    default: "false"
+  ca-file:
+    description: "Optional custom PEM file of trusted RFC 3161 TSA roots"
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "Overall verdict: VERIFIED, INCOMPLETE, FAILED, or NONE"
+    value: ${{ steps.oake.outputs.verdict }}
+  verified:
+    description: "Number of verified proof bundles"
+    value: ${{ steps.oake.outputs.verified }}
+  incomplete:
+    description: "Number of incomplete proof bundles"
+    value: ${{ steps.oake.outputs.incomplete }}
+  failed:
+    description: "Number of failed proof bundles"
+    value: ${{ steps.oake.outputs.failed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Ensure native OAKe CLI binary is available
+      shell: bash
+      run: |
+        if ! command -v oake >/dev/null 2>&1 && [ ! -x "${{ github.action_path }}/target/release/oake" ]; then
+          cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml" -p oake-cli
+        fi
+
+    - name: Run OAKe Action
+      id: oake
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_CANON: ${{ inputs.canon }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
+        INPUT_CA_FILE: ${{ inputs.ca-file }}
+      run: node "${{ github.action_path }}/github-app/action-runner.mjs"

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { getOakeBin } from './helpers/oake-bin.ts';
 
 // A ZIP whose central directory may lie about sizes, as a hostile bundle would.
 function zip(entries: { name: string; data: Buffer }[]): Buffer {
@@ -13,15 +14,22 @@ function zip(entries: { name: string; data: Buffer }[]): Buffer {
 	let offset = 0;
 	for (const { name, data } of entries) {
 		const body = zlib.deflateRawSync(data);
+		const crc = zlib.crc32(data) >>> 0;
 		const n = Buffer.from(name);
 		const local = Buffer.alloc(30);
 		local.writeUInt32LE(0x04034b50, 0);
+		local.writeUInt16LE(20, 4);
 		local.writeUInt16LE(8, 8);
+		local.writeUInt32LE(crc, 14);
 		local.writeUInt32LE(body.length, 18);
+		local.writeUInt32LE(10, 22); // claimed size
 		local.writeUInt16LE(n.length, 26);
 		const cd = Buffer.alloc(46);
 		cd.writeUInt32LE(0x02014b50, 0);
+		cd.writeUInt16LE(20, 4);
+		cd.writeUInt16LE(20, 6);
 		cd.writeUInt16LE(8, 10);
+		cd.writeUInt32LE(crc, 16);
 		cd.writeUInt32LE(body.length, 20);
 		cd.writeUInt32LE(10, 24); // claimed size
 		cd.writeUInt16LE(n.length, 28);
@@ -55,7 +63,7 @@ describe('hostile proof bundles are refused before they exhaust memory', () => {
 		fs.writeFileSync(bundle, zip(entries));
 
 		it(`command line: ${label}`, () => {
-			const run = spawnSync(process.execPath, ['cli/oake.mjs', 'verify', bundle, '--offline'], { env, encoding: 'utf8' });
+			const run = spawnSync(getOakeBin(), ['verify', bundle, '--offline'], { env, encoding: 'utf8' });
 			assert.equal(run.status, 1);
 			assert.match(run.stdout + run.stderr, /bundle is too large/i);
 		});

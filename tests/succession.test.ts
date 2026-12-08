@@ -5,16 +5,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createTsa, reply } from './helpers/local-tsa.mjs';
+import { startFakeNetwork } from './helpers/test-servers.mjs';
+import { getOakeBin } from './helpers/oake-bin.ts';
 import { readZip, writeZip } from './helpers/zip.ts';
 
-const CLI = path.resolve('cli/oake.mjs');
-const NETWORK = pathToFileURL(path.resolve('tests/helpers/fake-network.mjs')).href;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-succession-'));
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const serversToClose: Array<{ close: () => Promise<void> }> = [];
 
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(async () => {
+	for (const s of serversToClose) await s.close();
+	fs.rmSync(root, { recursive: true, force: true });
+});
 
 /** Checks an Ed25519 signature with Node's crypto, so the tool cannot check its own work. */
 function signedBy(pubkey: string, signature: string, text: string) {
@@ -23,21 +26,27 @@ function signedBy(pubkey: string, signature: string, text: string) {
 }
 
 /** Two keys made by the tool, a local timestamp authority, and a runner for the command line. */
-function world() {
+async function world() {
 	const dir = fs.mkdtempSync(path.join(root, 'w-'));
 	const tsa = createTsa(path.join(dir, 'tsa'));
-	const env = { ...process.env, TEST_TSA_DIR: tsa.dir };
+	const net = await startFakeNetwork(tsa.dir);
+	serversToClose.push(net);
+	const env = {
+		...process.env,
+		OAKE_TEST_TSA_URL: net.tsaUrl,
+		OAKE_TEST_OTS_URL: net.otsUrl
+	};
 	const oldHome = path.join(dir, 'old');
 	const newHome = path.join(dir, 'new');
 	const run = (home: string, ...args: string[]) =>
-		spawnSync(process.execPath, ['--import', NETWORK, CLI, ...args], { cwd: dir, env: { ...env, OAKE_HOME: home }, encoding: 'utf8' });
+		spawnSync(getOakeBin(), args, { cwd: dir, env: { ...env, OAKE_HOME: home }, encoding: 'utf8' });
 	assert.equal(run(oldHome, 'init').status, 0);
 	assert.equal(run(newHome, 'init').status, 0);
 	const pubkey = (home: string) => JSON.parse(fs.readFileSync(path.join(home, 'id_ed25519.json'), 'utf8')).pubkey as string;
 	return { dir, tsa, oldHome, newHome, run, pubkey };
 }
 
-function rotate(w: ReturnType<typeof world>, ...extra: string[]) {
+function rotate(w: Awaited<ReturnType<typeof world>>, ...extra: string[]) {
 	const res = w.run(w.oldHome, 'rotate-key', '--to', w.newHome, ...extra);
 	assert.equal(res.status, 0, res.stdout + res.stderr);
 	return res.stdout.match(/saved\s+: (.+)/)![1].trim();
@@ -53,11 +62,11 @@ function changeFile(bundle: string, name: string, change: (json: any) => void, o
 }
 
 describe('rotate-key', () => {
-	let w: ReturnType<typeof world>;
+	let w: Awaited<ReturnType<typeof world>>;
 	let bundle: string;
 	let succ: any;
-	before(() => {
-		w = world();
+	before(async () => {
+		w = await world();
 		bundle = rotate(w);
 		succ = JSON.parse(readZip(fs.readFileSync(bundle)).get('succession.json')!.toString());
 	});
@@ -110,7 +119,6 @@ describe('rotate-key', () => {
 		const created = new Date(Date.parse(succ.created_ts) - 60 * 60 * 1000).toISOString();
 		const from = succ.from_pubkey;
 		const to = succ.to_pubkey;
-		// The signers claim an hour earlier, re-sign, and the authority stamps the new digest.
 		const fromSig = `ed25519:${oldSign(w.oldHome, `OAKe-succession/v1 handover|${from}|${to}|${created}`)}`;
 		const toSig = `ed25519:${oldSign(w.newHome, `OAKe-succession/v1 accept|${from}|${to}|${created}`)}`;
 		const digest = crypto
@@ -129,7 +137,7 @@ describe('rotate-key', () => {
 		assert.match(res.stdout, /verdict\s+: FAILED/);
 	});
 
-	it('fails when the handover signature is not the old key\'s', () => {
+	it("fails when the handover signature is not the old key's", () => {
 		const other = crypto.generateKeyPairSync('ed25519');
 		const forged = crypto.sign(null, Buffer.from('x'), other.privateKey).toString('hex');
 		const out = changeFile(bundle, 'succession.json', (j) => (j.from_signature = `ed25519:${forged}`), path.join(w.dir, 'forged-handover.oake-succession.zip'));
@@ -139,12 +147,11 @@ describe('rotate-key', () => {
 		assert.match(res.stdout, /verdict\s+: FAILED/);
 	});
 
-	it('fails when the acceptance signature is not the new key\'s', () => {
+	it("fails when the acceptance signature is not the new key's", () => {
 		const out = changeFile(
 			bundle,
 			'succession.json',
 			(j) => {
-				// the old key signs the acceptance in place of the new one
 				const text = `OAKe-succession/v1 accept|${j.from_pubkey}|${j.to_pubkey}|${j.created_ts}`;
 				j.to_signature = `ed25519:${oldSign(w.oldHome, text)}`;
 			},

@@ -30,6 +30,9 @@ use std::time::UNIX_EPOCH;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+#[path = "replay.rs"]
+pub mod replay;
+
 pub const MANIFEST_CANON: &str = "manifest/v1";
 const MANIFEST_VERSION: &str = "oake-manifest/v1";
 const REPLAY_VERSION: &str = "oake-replay/v1";
@@ -67,6 +70,18 @@ pub struct ProofInfo {
     pub public_seq: Option<u64>,
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Bitcoin OpenTimestamps status: "provisional" | "pending" | "upgraded".
+    #[serde(default)]
+    pub ots_status: Option<String>,
+    /// Why OTS is still provisional: "offline" | "cooldown" | "calendar_backoff" | "calendar_unreachable".
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    /// Epoch milliseconds when OTS cooldown or calendar backoff ends.
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    /// Last OTS submission error when `ots_reason == "calendar_unreachable"`.
+    #[serde(default)]
+    pub ots_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,6 +100,21 @@ pub struct SyncResult {
     /// Why publishing stopped, if it did. The rest is retried on the next call.
     pub problem: Option<LedgerProblem>,
     pub ledger: String,
+    /// Provisional proofs that were submitted to an OTS calendar during this call.
+    #[serde(default)]
+    pub ots_submitted: usize,
+    /// Timestamped proofs still provisional (not yet sent to any OTS calendar).
+    #[serde(default)]
+    pub provisional: usize,
+    /// Why a provisional OTS submission was skipped/blocked, if any.
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    #[serde(default)]
+    pub ots_retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    #[serde(default)]
+    pub ots_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +153,18 @@ pub struct SnapshotAnchorResult {
     pub covers_snapshots: usize,
     pub ots_status: String,
     pub tsas: Vec<String>,
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    #[serde(default)]
+    pub ots_rate_limited: bool,
+    #[serde(default)]
+    pub ots_retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    #[serde(default)]
+    pub ots_error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +258,15 @@ struct TrustedAnchor {
     /// Tokens whose signature was checked. `None` for anchors made before this was recorded.
     #[serde(default)]
     tsa_checked: Option<usize>,
+    /// Why OTS is still provisional: "offline" | "cooldown" | "calendar_backoff" | "calendar_unreachable".
+    #[serde(default)]
+    ots_reason: Option<String>,
+    /// Epoch ms when cooldown or calendar backoff ends.
+    #[serde(default)]
+    ots_retry_until_ms: Option<u64>,
+    /// Last OTS submission error when `ots_reason == "calendar_unreachable"`.
+    #[serde(default)]
+    ots_error: Option<String>,
 }
 
 /// A proof published to a ledger, as this computer recorded it. The last line per
@@ -738,6 +789,29 @@ fn proof_infos(
                 let state = proof_state_of(a, p);
                 let confirmed = state == "confirmed";
                 let ledger = p.and_then(|p| p.ledger.as_ref());
+                let effective_ots = if confirmed {
+                    "upgraded".to_string()
+                } else {
+                    let mut best = a.ots_status.as_str();
+                    if let Some(sent) = p.map(|p| p.sent_ots_status.as_str()) {
+                        if ots_rank(sent) > ots_rank(best) {
+                            best = sent;
+                        }
+                    }
+                    if let Some(led) = ledger.and_then(|r| r.ots_status.as_deref()) {
+                        if ots_rank(led) > ots_rank(best) {
+                            best = led;
+                        }
+                    }
+                    if best == "upgraded" {
+                        "pending".to_string()
+                    } else if best.is_empty() {
+                        "provisional".to_string()
+                    } else {
+                        best.to_string()
+                    }
+                };
+                let is_provisional = effective_ots == "provisional";
                 ProofInfo {
                     state: state.to_string(),
                     anchor_entry_id: Some(a.entry_id.clone()),
@@ -750,6 +824,10 @@ fn proof_infos(
                         (Some(p), Some(e)) => Some(ledger::record_url(e, p.seq)),
                         _ => None,
                     },
+                    ots_status: Some(effective_ots),
+                    ots_reason: if is_provisional { a.ots_reason.clone() } else { None },
+                    ots_retry_until_ms: if is_provisional { a.ots_retry_until_ms } else { None },
+                    ots_error: if is_provisional { a.ots_error.clone() } else { None },
                 }
             }
             None => saved_proof(),
@@ -785,6 +863,10 @@ fn saved_proof() -> ProofInfo {
         btc_time: None,
         public_seq: None,
         public_url: None,
+        ots_status: None,
+        ots_reason: None,
+        ots_retry_until_ms: None,
+        ots_error: None,
     }
 }
 
@@ -946,6 +1028,12 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
             covers_snapshots: 0,
             ots_status: String::new(),
             tsas: Vec::new(),
+            ots_reason: None,
+            ots_rate_limited: false,
+            ots_retry_after_secs: None,
+            ots_retry_until_ms: None,
+            ots_error: None,
+            warnings: Vec::new(),
         });
     }
     let last_anchored_seq = rows
@@ -972,6 +1060,7 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     let batch = anchor_prepared(&root, clean_path_string(&root), repo_name, vec![payload], Some(note), offline)?;
     let entry = batch.entries.first();
     if let Some(e) = entry {
+        let is_provisional = e.ots_status == "provisional";
         let mut anchor = TrustedAnchor {
             manifest_hash: head.manifest_hash.clone(),
             entry_id: e.entry_id.clone(),
@@ -980,6 +1069,9 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
             tsa_count: e.tsa_count,
             ots_status: e.ots_status.clone(),
             tsa_checked: None,
+            ots_reason: if is_provisional { batch.ots_reason.clone() } else { None },
+            ots_retry_until_ms: if is_provisional { batch.ots_retry_until_ms } else { None },
+            ots_error: if is_provisional { batch.ots_error.clone() } else { None },
         };
         anchor.tsa_checked = Some(checked_tokens(&root, &anchor));
         append_trusted_anchor(&store, &anchor)?;
@@ -991,6 +1083,12 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
         covers_snapshots: covers,
         ots_status: entry.map(|e| e.ots_status.clone()).unwrap_or_default(),
         tsas: entry.map(|e| e.tsas.clone()).unwrap_or_default(),
+        ots_reason: batch.ots_reason,
+        ots_rate_limited: batch.ots_rate_limited,
+        ots_retry_after_secs: batch.ots_retry_after_secs,
+        ots_retry_until_ms: batch.ots_retry_until_ms,
+        ots_error: batch.ots_error,
+        warnings: batch.warnings,
     })
 }
 
@@ -1065,86 +1163,171 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
         unpublished: 0,
         problem: None,
         ledger: endpoint.clone(),
+        ots_submitted: 0,
+        provisional: 0,
+        ots_reason: None,
+        ots_retry_after_secs: None,
+        ots_retry_until_ms: None,
+        ots_error: None,
     };
     let mut new_published = Vec::new();
-    let candidates: Vec<&TrustedAnchor> = anchors.iter().filter(|a| a.tsa_checked.unwrap_or(0) > 0).collect();
+    let candidate_indices: Vec<usize> = anchors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.tsa_checked.unwrap_or(0) > 0)
+        .map(|(i, _)| i)
+        .collect();
 
-    if !offline && settings.publish == Some(true) {
+    if !offline {
         let client = ledger::http_client()?;
         let now = now_ms();
-        for a in &candidates {
-            // A proof file that isn't this anchor's proof is never upgraded or published.
-            let Some((bundle, _)) = anchor_bundle(&root, a) else { continue };
-            let known = published.get(&a.entry_id).cloned();
-            if known.as_ref().and_then(|p| p.ledger.as_ref()).and_then(|r| r.ots_status.as_deref()) == Some("upgraded") {
+
+        // Phase 1: Submit provisional proofs to an OTS calendar once cooldown/backoff clears.
+        // Works for both published and private folders; stops on the first rate-limit/backoff.
+        let mut ots_blocked = false;
+        for &idx in &candidate_indices {
+            if ots_blocked {
+                break;
+            }
+            let a = &mut anchors[idx];
+            let Some((bundle, parts)) = anchor_bundle(&root, a) else { continue };
+            let current_ots = parts.entry_ots_status();
+            if current_ots != "provisional" {
+                if a.ots_status == "provisional" && ots_rank(&current_ots) > ots_rank(&a.ots_status) {
+                    a.ots_status = current_ots;
+                    a.ots_reason = None;
+                    a.ots_retry_until_ms = None;
+                    a.ots_error = None;
+                    new_anchor_lines.push(a.clone());
+                }
                 continue;
             }
-            // Bitcoin: only for proofs already on the ledger, so a new proof is published first.
-            let mut upgraded_to = None;
-            if known.is_some() {
-                if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
-                    upgraded_to = Some(status);
+            match ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
+                Ok(UpgradeResult::Rewritten(status)) => {
+                    result.ots_submitted += 1;
+                    a.ots_status = status;
+                    a.ots_reason = None;
+                    a.ots_retry_until_ms = None;
+                    a.ots_error = None;
+                    new_anchor_lines.push(a.clone());
                 }
-            }
-            let needs_post = match (&known, &upgraded_to) {
-                (None, _) => true,
-                (Some(p), Some(s)) => ots_rank(s) > ots_rank(&p.sent_ots_status),
-                (Some(_), None) => false,
-            };
-            let mut record = known.clone();
-            if needs_post {
-                if result.published >= MAX_PUBLISH_PER_SYNC {
-                    break;
-                }
-                // Read again: an upgrade may have just rewritten it.
-                let Some((_, parts)) = anchor_bundle(&root, a) else { continue };
-                let proof = ledger::public_bundle(&parts)?;
-                match ledger::post_witness(&client, &endpoint, &proof) {
-                    Ok(reply) => {
-                        result.published += 1;
-                        record = Some(PublishedProof {
-                            entry_id: a.entry_id.clone(),
-                            endpoint: endpoint.clone(),
-                            seq: reply.seq,
-                            user_pubkey: proof.user_pubkey.clone(),
-                            published_at: now_iso(),
-                            sent_ots_status: parts.entry_ots_status(),
-                            ledger: known.as_ref().and_then(|p| p.ledger.clone()),
-                            checked_at_ms: 0,
-                        });
+                Ok(UpgradeResult::Blocked {
+                    reason,
+                    retry_after_secs,
+                    retry_until_ms,
+                    error,
+                }) => {
+                    let changed = a.ots_reason.as_deref() != Some(reason.as_str())
+                        || a.ots_retry_until_ms != retry_until_ms
+                        || a.ots_error != error;
+                    a.ots_reason = Some(reason.clone());
+                    a.ots_retry_until_ms = retry_until_ms;
+                    a.ots_error = error.clone();
+                    if changed {
+                        new_anchor_lines.push(a.clone());
                     }
-                    Err(problem) => {
-                        result.problem = Some(problem);
+                    result.ots_reason = Some(reason);
+                    result.ots_retry_after_secs = retry_after_secs;
+                    result.ots_retry_until_ms = retry_until_ms;
+                    result.ots_error = error;
+                    ots_blocked = true;
+                }
+                Ok(UpgradeResult::Unchanged) | Err(_) => {}
+            }
+        }
+
+        // Phase 2: Publish timestamped proofs to the ledger and poll pending proofs for Bitcoin confirmation.
+        if settings.publish == Some(true) {
+            for &idx in &candidate_indices {
+                let a = &mut anchors[idx];
+                // A proof file that isn't this anchor's proof is never upgraded or published.
+                let Some((bundle, parts)) = anchor_bundle(&root, a) else { continue };
+                let known = published.get(&a.entry_id).cloned();
+                if known.as_ref().and_then(|p| p.ledger.as_ref()).and_then(|r| r.ots_status.as_deref()) == Some("upgraded") {
+                    continue;
+                }
+                let mut current_ots = parts.entry_ots_status();
+                if known.is_some() && current_ots == "pending" {
+                    if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
+                        current_ots = status.clone();
+                        if ots_rank(&status) > ots_rank(&a.ots_status) {
+                            a.ots_status = status;
+                            a.ots_reason = None;
+                            a.ots_retry_until_ms = None;
+                            a.ots_error = None;
+                            new_anchor_lines.push(a.clone());
+                        }
+                    }
+                }
+                // Post when unpublished OR whenever local OTS progressed (e.g. provisional -> pending -> upgraded)
+                // so the ledger deduplicates the same entry_id and upgrades its stored OTS record.
+                let needs_post = match &known {
+                    None => true,
+                    Some(p) => ots_rank(&current_ots) > ots_rank(&p.sent_ots_status),
+                };
+                let mut record = known.clone();
+                if needs_post {
+                    if result.published >= MAX_PUBLISH_PER_SYNC {
                         break;
                     }
-                }
-            }
-            // Read the record back when something changed, or now and then while Bitcoin is pending.
-            if let Some(mut rec) = record {
-                if needs_post || now.saturating_sub(rec.checked_at_ms) >= RECORD_RECHECK_MS {
-                    match ledger::fetch_record(&client, &endpoint, rec.seq) {
-                        Ok(found) => {
-                            // Trust the record only if it is this proof, signed by this key.
-                            rec.ledger = found.filter(|r| {
-                                r.entry_id == a.entry_id
-                                    && r.public_key == rec.user_pubkey
-                                    && r.artifact_hash.eq_ignore_ascii_case(&a.manifest_hash)
+                    // Read again: an upgrade may have just rewritten it.
+                    let Some((_, parts)) = anchor_bundle(&root, a) else { continue };
+                    let proof = ledger::public_bundle(&parts)?;
+                    match ledger::post_witness(&client, &endpoint, &proof) {
+                        Ok(reply) => {
+                            result.published += 1;
+                            record = Some(PublishedProof {
+                                entry_id: a.entry_id.clone(),
+                                endpoint: endpoint.clone(),
+                                seq: reply.seq,
+                                user_pubkey: proof.user_pubkey.clone(),
+                                published_at: now_iso(),
+                                sent_ots_status: parts.entry_ots_status(),
+                                ledger: known.as_ref().and_then(|p| p.ledger.clone()),
+                                checked_at_ms: 0,
                             });
-                            rec.checked_at_ms = now;
                         }
                         Err(problem) => {
-                            if !needs_post {
-                                result.problem.get_or_insert(problem);
-                            }
+                            result.problem = Some(problem);
+                            break;
                         }
                     }
-                    published.insert(rec.entry_id.clone(), rec.clone());
-                    new_published.push(rec);
+                }
+                // Read the record back when something changed, or now and then while Bitcoin is pending.
+                if let Some(mut rec) = record {
+                    if needs_post || now.saturating_sub(rec.checked_at_ms) >= RECORD_RECHECK_MS {
+                        match ledger::fetch_record(&client, &endpoint, rec.seq) {
+                            Ok(found) => {
+                                // Trust the record only if it is this proof, signed by this key.
+                                rec.ledger = found.filter(|r| {
+                                    r.entry_id == a.entry_id
+                                        && r.public_key == rec.user_pubkey
+                                        && r.artifact_hash.eq_ignore_ascii_case(&a.manifest_hash)
+                                });
+                                rec.checked_at_ms = now;
+                            }
+                            Err(problem) => {
+                                if !needs_post {
+                                    result.problem.get_or_insert(problem);
+                                }
+                            }
+                        }
+                        published.insert(rec.entry_id.clone(), rec.clone());
+                        new_published.push(rec);
+                    }
                 }
             }
         }
     }
-    result.unpublished = candidates.iter().filter(|a| !published.contains_key(&a.entry_id)).count();
+    result.unpublished = candidate_indices.iter().filter(|&&i| !published.contains_key(&anchors[i].entry_id)).count();
+    result.provisional = candidate_indices
+        .iter()
+        .filter(|&&i| {
+            let a = &anchors[i];
+            let sent = published.get(&a.entry_id).map(|p| p.sent_ots_status.as_str()).unwrap_or("");
+            ots_rank(&a.ots_status).max(ots_rank(sent)) <= ots_rank("provisional")
+        })
+        .count();
 
     if !new_anchor_lines.is_empty() || !new_published.is_empty() {
         let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
@@ -1845,6 +2028,154 @@ mod tests {
         a.tsa_checked = Some(0);
         append_trusted_anchor(&store, &a).unwrap();
         assert_eq!(list_snapshots(wss.clone()).unwrap()[0].proof.state, "saved");
+    }
+
+    /// A minimal local OTS calendar on 127.0.0.1 that answers `POST /digest` with a valid
+    /// pending attestation continuation for the submitted 32-byte digest.
+    fn fake_ots_calendar() -> String {
+        use std::io::{BufRead, BufReader, Read as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                // Return OP_ATTESTATION + PendingAttestation tag (8 bytes) + varuint payload len + varuint uri len + uri
+                let uri = b"https://alice.btc.calendar.opentimestamps.org";
+                let mut payload = Vec::new();
+                payload.push(uri.len() as u8);
+                payload.extend_from_slice(uri);
+                let mut resp = Vec::new();
+                resp.push(0x00); // OP_ATTESTATION
+                resp.extend_from_slice(&[0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e]); // pending tag
+                resp.push(payload.len() as u8);
+                resp.extend_from_slice(&payload);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.opentimestamps.v1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    resp.len()
+                );
+                let _ = stream.write_all(&resp);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn provisional_proof_upgrades_to_pending_and_republishes_once_cooldown_clears() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (wss, a) = proven_folder(tmp.path());
+        let home = tmp.path().join("home");
+        let ots_url = fake_ots_calendar();
+        let key = entry_pubkey(&wss, &a);
+        let ok = (201, json!({"witnessed": true, "entry_id": a.entry_id, "seq": 6}).to_string());
+        let fake = fake_ledger(ok, record_json(&a, &key, "provisional", None));
+        std::env::set_var("OAKE_LEDGER", &fake.url);
+        std::env::set_var("OAKE_TEST_OTS_URL", &ots_url);
+        set_folder_publish(wss.clone(), true).unwrap();
+
+        // 1. Seed a recent OTS submission so the 60s cooldown blocks OTS calendar submission.
+        let now = now_ms();
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(30_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 0,
+                "hostBackoffs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let first = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(first.ots_submitted, 0);
+        assert_eq!(first.provisional, 1);
+        assert_eq!(first.ots_reason.as_deref(), Some("cooldown"));
+        assert!(first.ots_retry_after_secs.unwrap_or(0) > 0);
+        assert!(first.ots_retry_until_ms.unwrap_or(0) > now);
+        assert_eq!(first.published, 1);
+
+        let snap_while_cool = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_while_cool.ots_status.as_deref(), Some("provisional"));
+        assert_eq!(snap_while_cool.ots_reason.as_deref(), Some("cooldown"));
+
+        // 2. Simulate calendar circuit-breaker backoff after cooldown expires.
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(120_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 1,
+                "hostBackoffs": {
+                    ots_url.clone(): { "backoffUntilMs": now + 300_000, "lastStatus": 503 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let backed_off = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(backed_off.ots_submitted, 0);
+        assert_eq!(backed_off.provisional, 1);
+        assert_eq!(backed_off.ots_reason.as_deref(), Some("calendar_backoff"));
+        assert!(backed_off.ots_retry_until_ms.unwrap_or(0) > now);
+
+        let snap_backoff = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_backoff.ots_status.as_deref(), Some("provisional"));
+        assert_eq!(snap_backoff.ots_reason.as_deref(), Some("calendar_backoff"));
+
+        // 3. Clear cooldown & backoff -> sync_proofs submits to calendar, upgrades bundle to pending,
+        // and re-POSTs the same bundle to the ledger so the public record upgrades provisional -> pending.
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(120_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 1,
+                "hostBackoffs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let upgraded = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(upgraded.ots_submitted, 1);
+        assert_eq!(upgraded.provisional, 0);
+        assert_eq!(upgraded.ots_reason, None);
+        assert_eq!(upgraded.published, 1, "must re-POST upgraded bundle to ledger");
+
+        let bodies = fake.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "expected initial provisional POST + upgraded pending re-POST");
+        let mut zip2 = ZipArchive::new(Cursor::new(bodies[1].clone())).unwrap();
+        let mut entry2 = String::new();
+        std::io::Read::read_to_string(&mut zip2.by_name("entry.json").unwrap(), &mut entry2).unwrap();
+        assert!(entry2.contains("\"status\":\"pending\""), "re-posted bundle must have ots.status = pending: {}", entry2);
+
+        let snap_after = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_after.ots_status.as_deref(), Some("pending"));
+        assert_eq!(snap_after.ots_reason, None);
+        assert_eq!(snap_after.ots_retry_until_ms, None);
+
+        std::env::remove_var("OAKE_TEST_OTS_URL");
+        std::env::remove_var("OAKE_LEDGER");
     }
 
     /// Real network: timestamp services and the ledger in OAKE_LEDGER (use the preview site).

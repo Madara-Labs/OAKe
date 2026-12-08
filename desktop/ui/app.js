@@ -33,12 +33,13 @@
 
 	const storedHours = localStorage.getItem(KEY_HOURS);
 	const state = {
-		view: 'home', // 'home' | 'folder'
+		view: 'home', // 'home' | 'folder' | 'replay'
 		folders: null, // null = loading
 		foldersError: null,
 		cards: {}, // path -> { snaps: SnapshotSummary[] | null }
 		info: {}, // path -> { publish, phase, problem, firstRun, syncedAt }
 		folder: null, // see openFolder()
+		replay: null, // see openReplay()
 		menuOpen: false,
 		hours: storedHours === null ? DEFAULT_HOURS : Autosave.normalizeHours(storedHours),
 		offline: localStorage.getItem(KEY_OFFLINE) === 'true',
@@ -99,7 +100,13 @@
 		restore_snapshot: 'restore this version',
 		export_replay: 'save the replay file',
 		verify_replay: 'check that file',
-		verify_bundle: 'check that proof'
+		verify_bundle: 'check that proof',
+		open_replay: 'open that replay',
+		close_replay: 'close the replay',
+		replay_rehash: 'rehash those versions',
+		replay_state: 'load that version',
+		replay_file_diff: 'load that file',
+		replay_restore: 'restore that version'
 	};
 
 	/** Turns whatever the backend said into a calm, specific sentence. Raw text never reaches the screen. */
@@ -253,7 +260,14 @@
 		cross: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 		close: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 		folder: '<svg class="mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5 12 11l2.5 2.5"/></svg>',
-		done: '<svg class="success-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m7.5 12.5 3 3 6-6.5"/></svg>'
+		done: '<svg class="success-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m7.5 12.5 3 3 6-6.5"/></svg>',
+		play: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>',
+		pause: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
+		prev: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>',
+		next: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
+		first: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6v12M18 6l-6 6 6 6"/></svg>',
+		last: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6v12M6 6l6 6-6 6"/></svg>',
+		rehash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>'
 	};
 
 	// ----- Proof chip ---------------------------------------------------------
@@ -282,6 +296,7 @@
 	function statusOf(path) {
 		const f = state.folders?.find((x) => x.path === path);
 		const info = infoOf(path);
+		const now = Date.now();
 		return Status.folderStatus({
 			exists: f ? f.exists : true,
 			snaps: snapsOf(path) ?? null,
@@ -290,7 +305,8 @@
 			problem: info.problem,
 			offline: offlineNow(),
 			hours: state.hours,
-			nextProofAt: Status.nextProofAt(state.hours, state.anchorLast[path] || 0, Date.now())
+			nextProofAt: Status.nextProofAt(state.hours, state.anchorLast[path] || 0, now),
+			now
 		});
 	}
 
@@ -309,6 +325,19 @@
 		});
 	}
 
+	function sendBitcoinOf(path) {
+		const f = state.folders?.find((x) => x.path === path);
+		const info = infoOf(path);
+		return Status.sendBitcoinState({
+			exists: f ? f.exists : true,
+			snaps: snapsOf(path) ?? null,
+			phase: info.phase,
+			busy: state.busy.has(path),
+			offline: offlineNow(),
+			now: Date.now()
+		});
+	}
+
 	let cooldownTimer = null;
 	function scheduleCooldownRefresh(untilMs) {
 		clearTimeout(cooldownTimer);
@@ -321,6 +350,27 @@
 		}, delay);
 	}
 
+	const otsRetryTimers = new Map();
+	function scheduleOtsRetry(path, untilMs) {
+		const existing = otsRetryTimers.get(path);
+		if (existing && existing.untilMs === untilMs) return;
+		if (existing) clearTimeout(existing.timer);
+		if (!untilMs || offlineNow()) {
+			otsRetryTimers.delete(path);
+			return;
+		}
+		const delay = Math.max(500, untilMs - Date.now() + 1000);
+		if (delay > 30 * 60_000) return;
+		const timer = setTimeout(() => {
+			otsRetryTimers.delete(path);
+			if (state.view === 'folder' && state.folder?.path === path) refreshHead();
+			if (!offlineNow() && hasEligibleProvisional(path, Date.now())) {
+				publishFolder(path);
+			}
+		}, delay);
+		otsRetryTimers.set(path, { untilMs, timer });
+	}
+
 	/** The public record of the newest proven version, as { seq, url }, or null. */
 	function recordOf(path) {
 		const p = Status.newestProven(snapsOf(path))?.proof;
@@ -331,14 +381,19 @@
 		const st = statusOf(path);
 		const info = infoOf(path);
 		const rec = recordOf(path);
+		const sb = sendBitcoinOf(path);
+		if (sb.retryUntil) scheduleOtsRetry(path, sb.retryUntil);
 		const link = rec && !compact
 			? `<button class="link" type="button" data-action="open-record" data-seq="${esc(rec.seq)}" data-url="${esc(rec.url)}">See the public record ↗</button>`
 			: '';
 		const retry = !compact && info.problem && !info.phase && !offlineNow()
 			? ` <button class="btn" type="button" data-action="retry-folder" data-path="${esc(path)}">Try now</button>`
 			: '';
+		const sendBtc = !compact && sb.show && !info.phase
+			? ` <button class="btn" type="button" data-action="send-bitcoin" data-path="${esc(path)}" ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>`
+			: '';
 		return `<p class="status tone-${esc(st.tone)}"><span class="dot" aria-hidden="true"></span><span>${esc(st.text)}</span></p>
-			${st.sub ? `<p class="status-sub">${esc(st.sub)}${retry}</p>` : retry ? `<p class="status-sub">${retry}</p>` : ''}
+			${st.sub || retry || sendBtc ? `<p class="status-sub">${esc(st.sub)}${retry}${sendBtc}</p>` : ''}
 			${link ? `<p class="status-sub">${link}</p>` : ''}`;
 	}
 
@@ -366,6 +421,7 @@
 		$('offline-pill').hidden = !offlineNow();
 		$('offline-pill').textContent = state.offline ? 'Offline mode' : 'No connection';
 		if (state.view === 'home') renderHome(focus);
+		else if (state.view === 'replay') renderReplay(focus);
 		else renderFolder(focus);
 	}
 
@@ -467,6 +523,7 @@
 					</div>
 				</div>
 				<div class="fv-actions">
+					<button class="btn" type="button" data-action="replay-folder" ${fv.snaps?.length ? '' : 'disabled'}>${ICON.play}Replay</button>
 					<button class="icon-btn" type="button" id="btn-menu" data-action="menu" aria-label="More actions" aria-haspopup="menu" aria-expanded="${state.menuOpen}">${ICON.more}</button>
 					${state.menuOpen ? menuHtml() : ''}
 				</div>
@@ -503,6 +560,8 @@
 		if (h) h.innerHTML = headHtml(fv);
 		const n = $('notices');
 		if (n) n.innerHTML = noticesHtml(fv);
+		const hasSnaps = Boolean(fv.snaps?.length);
+		document.querySelectorAll('[data-action="replay-folder"]').forEach((btn) => { btn.disabled = !hasSnaps; });
 	}
 
 	function menuHtml() {
@@ -514,6 +573,7 @@
 			: '<button role="menuitem" type="button" data-action="publish-on">Publish proofs publicly…</button>';
 		return `<div class="menu" role="menu" aria-label="Folder actions">
 			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}" ${pn.disabled ? 'disabled' : ''}>Prove now</button>
+			<button role="menuitem" type="button" data-action="replay-folder" ${state.folder?.snaps?.length ? '' : 'disabled'}>Replay &amp; verify versions</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
 			${publishItem}
 			<button role="menuitem" type="button" data-action="settings">Settings</button>
@@ -542,7 +602,7 @@
 	}
 
 	function signature(snaps) {
-		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.anchored_at || ''}:${s.proof.public_seq ?? ''}`).join('|');
+		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.ots_status || ''}:${s.proof.anchored_at || ''}:${s.proof.public_seq ?? ''}`).join('|');
 	}
 
 	function renderTimeline(force = false) {
@@ -622,10 +682,13 @@
 		const p = s.proof;
 		const anchorLine = p.state === 'saved'
 			? 'Not proven yet. The next proof will cover it.'
-			: `Proven to exist by ${esc(fmtShort(p.anchored_at))}.`;
+			: p.state !== 'confirmed' && p.ots_status === 'provisional'
+				? `Proven to exist by ${esc(fmtShort(p.anchored_at))}. ${esc(Status.otsProvisionalText(p, Date.now()))}`
+				: `Proven to exist by ${esc(fmtShort(p.anchored_at))}.`;
 		return `${list}<p class="anchor-line">${anchorLine}</p>
 			<div class="panel-actions">
 				<button class="btn" type="button" data-action="restore-open" data-id="${esc(s.id)}">Restore this version</button>
+				<button class="btn ghost" type="button" data-action="replay-at" data-seq="${esc(s.sequence)}">Open in replay</button>
 				<button class="btn ghost" type="button" data-action="proof-open" data-id="${esc(s.id)}">Proof details</button>
 			</div>`;
 	}
@@ -805,6 +868,9 @@
 			localStorage.setItem(KEY_LAST, JSON.stringify(state.anchorLast));
 			if (info.problem?.step === 'timestamp') info.problem = null;
 			if (info.publish === true) await publishSteps(path);
+			if (anchorRes?.ots_status === 'provisional' && anchorRes?.ots_retry_until_ms) {
+				scheduleOtsRetry(path, anchorRes.ots_retry_until_ms);
+			}
 			if (state.folder?.path === path) {
 				const target = $('fv-oak') || $('fv-status');
 				Whimsy.ringRipple(target);
@@ -814,17 +880,20 @@
 				const latest = Status.newestProven(snapsOf(path));
 				const whenLabel = latest?.proof?.anchored_at ? fmtShort(latest.proof.anchored_at) : '';
 				const prefix = whenLabel ? `Proven ${whenLabel}.` : 'Proven.';
-				const btcLater = anchorRes?.ots_status === 'provisional'
-					? ' Bitcoin couldn’t be submitted yet — OAKe will try again later.'
-					: '';
+				let btcLater = '';
+				if (anchorRes?.ots_status === 'provisional') {
+					btcLater = anchorRes.ots_reason || anchorRes.ots_rate_limited || anchorRes.ots_error
+						? ` ${Status.otsProvisionalText(anchorRes, Date.now())}`
+						: ' Bitcoin couldn’t be submitted yet — OAKe will try again later.';
+				}
 				if (info.publish === true) {
 					if (info.problem?.step === 'publish') {
 						const retryTime = info.problem.retryAt ? fmtClock(new Date(info.problem.retryAt).toISOString()) : '';
 						outcome = {
 							kind: 'info',
 							text: retryTime
-								? `${prefix} Not published yet — OAKe will try again around ${retryTime}.`
-								: `${prefix} Not published yet — OAKe will try again later.`
+								? `${prefix} Not published yet — OAKe will try again around ${retryTime}.${btcLater}`
+								: `${prefix} Not published yet — OAKe will try again later.${btcLater}`
 						};
 					} else if (latest?.proof?.public_url) {
 						outcome = { kind: 'info', text: `${prefix} Public record published.${btcLater}` };
@@ -849,25 +918,43 @@
 		await proveFolder(path, { manual: true });
 	}
 
-	/** Publishes proofs not yet on the ledger, and reads Bitcoin progress back. */
-	async function publishSteps(path) {
+	function hasEligibleProvisional(path, nowMs = Date.now()) {
+		const snaps = snapsOf(path) || [];
+		return snaps.some((s) => {
+			const p = s.proof;
+			if (!p || p.state !== 'timestamped' || p.ots_status !== 'provisional') return false;
+			const retryUntil = Number(p.ots_retry_until_ms) || 0;
+			return retryUntil <= nowMs;
+		});
+	}
+
+	/** Submits eligible provisional proofs to Bitcoin calendars, publishes proofs, and reads Bitcoin progress back. */
+	async function publishSteps(path, { manualBitcoin = false } = {}) {
 		const info = infoOf(path);
-		if (offlineNow() || info.publish !== true) return;
-		setPhase(path, 'publishing');
+		if (offlineNow()) return null;
+		const provisionalDue = manualBitcoin || hasEligibleProvisional(path, Date.now());
+		if (info.publish !== true && !provisionalDue) return null;
+		setPhase(path, info.publish === true && !manualBitcoin ? 'publishing' : 'submitting');
+		let syncRes = null;
 		try {
 			const r = await call('sync_proofs', { path, offline: offlineNow() });
+			syncRes = r;
 			info.publish = r.publish ?? info.publish;
 			info.syncedAt = Date.now();
+			if (r.ots_retry_until_ms) scheduleOtsRetry(path, r.ots_retry_until_ms);
 			if (r.problem) {
 				info.problem = { step: 'publish', kind: r.problem.kind, message: r.problem.message, retryAt: Status.retryAt(r.problem, Date.now()) };
 			} else if (info.problem?.step === 'publish') {
 				info.problem = null;
 			}
 		} catch (err) {
-			info.problem = { step: 'publish', kind: 'busy', message: '', retryAt: Status.retryAt(null, Date.now()) };
-			console.debug('[oake] publishing failed', err);
+			if (info.publish === true) {
+				info.problem = { step: 'publish', kind: 'busy', message: '', retryAt: Status.retryAt(null, Date.now()) };
+			}
+			console.debug('[oake] sync failed', err);
 		}
 		await refreshSnaps(path);
+		return syncRes;
 	}
 
 	async function publishFolder(path) {
@@ -877,15 +964,49 @@
 		finally { state.busy.delete(path); setPhase(path, null); }
 	}
 
+	async function sendBitcoinNow(path) {
+		if (state.busy.has(path) || offlineNow()) return;
+		if ($('drawer').open) $('drawer').close();
+		state.busy.add(path);
+		let res = null;
+		try {
+			res = await publishSteps(path, { manualBitcoin: true });
+		} finally {
+			state.busy.delete(path);
+			setPhase(path, null);
+		}
+		if (!res) {
+			toast('Couldn’t send the Bitcoin proof right now. Try again in a moment.', 'error');
+			return;
+		}
+		if (res.ots_submitted > 0) {
+			const tail = res.published > 0 ? ' Public record updated.' : '';
+			toast(`Bitcoin proof submitted and waiting for confirmation.${tail}`);
+			if (state.folder?.path === path) {
+				const target = $('fv-oak') || $('fv-status');
+				Whimsy.ringRipple(target);
+				Whimsy.burstLeaves(target, { count: 7, acorns: 1 });
+			}
+		} else if (res.ots_reason || res.ots_error) {
+			toast(Status.otsProvisionalText(res, Date.now()), 'error');
+		} else if (res.provisional === 0) {
+			toast('Bitcoin proof is already submitted.');
+		} else {
+			toast('Bitcoin proof couldn’t be sent yet. OAKe will try again automatically.', 'error');
+		}
+	}
+
 	function needsPublishing(path) {
+		const now = Date.now();
+		if (hasEligibleProvisional(path, now)) return true;
 		const info = infoOf(path);
 		if (info.publish !== true) return false;
 		const snaps = snapsOf(path) || [];
 		const proven = snaps.filter((s) => s.proof.state === 'timestamped' || s.proof.state === 'confirmed');
 		const unpublished = proven.some((s) => s.proof.public_seq == null);
 		const waiting = proven.some((s) => s.proof.state !== 'confirmed');
-		if (info.problem?.step === 'publish' && Date.now() < info.problem.retryAt) return false;
-		return unpublished || (waiting && Date.now() - info.syncedAt >= SYNC_EVERY_MS);
+		if (info.problem?.step === 'publish' && now < info.problem.retryAt) return false;
+		return unpublished || (waiting && now - info.syncedAt >= SYNC_EVERY_MS);
 	}
 
 	/** Every minute: save each folder, prove the ones that are due, publish what is waiting. */
@@ -1029,10 +1150,17 @@
 			explain = `<p>The next proof will cover it${state.hours ? `, around ${esc(new Date(Status.nextProofAt(state.hours, state.anchorLast[state.folder.path] || 0, Date.now())).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}` : ''}. Until then, nothing proves it existed on this date.</p>`;
 		} else {
 			explain = '<p>Everything in this version existed at that moment. The proof doesn’t say how long before, so it is as precise as the time between proofs.</p>';
+			const isProvisional = p.state !== 'confirmed' && p.ots_status === 'provisional';
+			const sb = sendBitcoinOf(state.folder.path);
+			if (isProvisional) {
+				explain += `<p>${esc(Status.otsProvisionalText(p, Date.now()))} OAKe will send it automatically once eligible.${!offlineNow() ? ` <button class="btn" type="button" data-action="send-bitcoin" data-path="${esc(state.folder.path)}" ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>` : ''}</p>`;
+			}
 			if (p.public_url) {
 				explain += `<p>${p.state === 'confirmed'
 					? 'The public ledger checked its Bitcoin proof.'
-					: 'Bitcoin confirmation usually follows within a day. The public ledger checks it and OAKe shows it here.'}
+					: isProvisional
+						? 'Its public record is published, and will update once the Bitcoin proof is sent.'
+						: 'Bitcoin confirmation usually follows within a day. The public ledger checks it and OAKe shows it here.'}
 					<button class="link" type="button" data-action="open-record" data-seq="${esc(p.public_seq)}" data-url="${esc(p.public_url)}">See the public record ↗</button></p>`;
 			} else if (info.publish === true) {
 				explain += '<p>Its public record will be published shortly.</p>';
@@ -1051,7 +1179,16 @@
 			rows.push(['Proven at', p.anchored_at]);
 			rows.push(['Timestamp services', `${p.tsa_count} (signatures checked)`]);
 			rows.push(['Public record', p.public_seq != null ? `Number ${p.public_seq}` : 'Not published']);
-			rows.push(['Bitcoin', p.state === 'confirmed' && p.btc_block != null ? `Block ${p.btc_block}, checked by the public ledger` : p.public_seq != null ? 'Waiting for confirmation' : 'Shown only for published proofs']);
+			const btcDetail = p.state === 'confirmed' && p.btc_block != null
+				? `Block ${p.btc_block}, checked by the public ledger`
+				: p.ots_status === 'provisional'
+					? Status.otsProvisionalText(p, Date.now())
+					: p.public_seq != null
+						? 'Submitted to calendar, waiting for confirmation'
+						: p.ots_status === 'pending'
+							? 'Submitted to calendar (publish to check confirmation)'
+							: 'Shown only for published proofs';
+			rows.push(['Bitcoin', btcDetail]);
 		}
 		$('drawer').innerHTML = `<div class="dlg">
 			${Whimsy.treeRingSealSvg(p.state)}
@@ -1082,20 +1219,40 @@
 		const s = state.folder.snaps.find((x) => x.id === id);
 		const parent = await pickFolder('Choose where to put the restored copy');
 		if (!parent) return;
-		showRestore({ kind: 'restore', step: 'confirm', id, parent, snapLabel: fmtShort(s.taken_at) });
+		showRestore({ kind: 'restore', step: 'confirm', id, title: state.folder.name, parent, snapLabel: fmtShort(s.taken_at) });
+	}
+
+	async function startReplayRestore() {
+		const rp = state.replay;
+		if (!rp) return;
+		const frame = rp.frames[rp.index];
+		if (!frame || !frame.ok) return;
+		stopReplayPlay();
+		const parent = await pickFolder('Choose where to put the restored copy');
+		if (!parent) return;
+		showRestore({
+			kind: 'replay-restore',
+			step: 'confirm',
+			sessionId: rp.sessionId,
+			sequence: frame.sequence,
+			title: rp.title,
+			parent,
+			snapLabel: frame.taken_at ? fmtShort(frame.taken_at) : `version ${frame.sequence}`
+		});
 	}
 
 	function showRestore(f) {
 		state.flow = f;
-		const name = `${safeName(state.folder.name)} (restored ${safeName(f.snapLabel)})`;
+		const labelTitle = f.title || state.folder?.name || 'folder';
+		const name = `${safeName(labelTitle)} (restored ${safeName(f.snapLabel)})`;
 		f.dest = f.dest || joinPath(f.parent, name);
 		if (f.step === 'confirm') {
 			showModal(dlg('Restore this version',
-				`<p>OAKe will put a copy of <strong>${esc(state.folder.name)}</strong> as it was on <strong>${esc(f.snapLabel)}</strong> into a new folder. Your current folder is never changed.</p><div class="pathbox">${esc(f.dest)}</div>`,
+				`<p>OAKe will put a copy of <strong>${esc(labelTitle)}</strong> as it was on <strong>${esc(f.snapLabel)}</strong> into a new folder. Your current folder is never changed.</p><div class="pathbox">${esc(f.dest)}</div>`,
 				`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn ghost" type="button" data-action="restore-change">Choose another place</button><button class="btn primary" type="button" data-action="restore-run" data-autofocus>Restore</button>`));
 		} else if (f.step === 'running') {
 			state.busyModal = true;
-			showModal(dlg('Restoring…', `<div class="progress" role="progressbar" aria-label="Restoring"><span></span></div><p>Copying files into the new folder.</p>`, ''));
+			showModal(dlg('Restoring…', `<div class="progress" role="progressbar" aria-label="Restoring"><span></span></div><p>Copying and verifying files into the new folder.</p>`, ''));
 		} else if (f.step === 'done') {
 			state.busyModal = false;
 			showModal(dlg('Version restored',
@@ -1113,7 +1270,11 @@
 		const f = state.flow;
 		f.step = 'running'; showRestore(f);
 		try {
-			f.result = await call('restore_snapshot', { path: state.folder.path, snapshot_id: f.id, destination: f.dest });
+			if (f.kind === 'replay-restore') {
+				f.result = await call('replay_restore', { session_id: f.sessionId, sequence: f.sequence, destination: f.dest });
+			} else {
+				f.result = await call('restore_snapshot', { path: state.folder.path, snapshot_id: f.id, destination: f.dest });
+			}
 			f.step = 'done';
 		} catch (err) { f.error = err.message; f.step = 'error'; }
 		if (state.flow === f) showRestore(f);
@@ -1178,16 +1339,19 @@
 		if (state.flow === f) showExport();
 	}
 
-	// ----- Check a file -------------------------------------------------------
+	// ----- Check a file & Replay view -----------------------------------------
 
 	const isProofFile = (p) => /\.oake\.zip$/i.test(p);
 
 	async function verifyPath(path) {
-		const f = { kind: 'verify', step: 'running', name: baseName(path), proof: isProofFile(path), onlyProblems: false };
+		if (!isProofFile(path)) {
+			return openReplay('file', path);
+		}
+		const f = { kind: 'verify', step: 'running', name: baseName(path), proof: true, onlyProblems: false };
 		state.flow = f;
 		showVerify();
 		try {
-			f.result = f.proof ? await call('verify_bundle', { bundle_path: path }) : await call('verify_replay', { replay_path: path });
+			f.result = await call('verify_bundle', { bundle_path: path });
 			f.step = 'done';
 		} catch (err) { f.error = err.message; f.step = 'error'; }
 		if (state.flow === f) showVerify();
@@ -1205,38 +1369,583 @@
 			return showModal(dlg('Couldn’t check that file', `<p role="alert">${esc(f.error)}</p>`, close));
 		}
 		const r = f.result;
-		if (f.proof) {
-			const verdict = r.verdict || (r.valid ? 'verified' : 'failed');
-			// A file's own Bitcoin claim isn't checked here, so it is never shown as confirmed.
-			const text = {
-				verified: 'This proof checks out: its signature and timestamps are valid.',
-				incomplete: 'This proof is valid so far, but not every part of it could be checked.',
-				failed: 'This proof doesn’t check out.'
-			}[verdict];
-			const cls = { verified: '', incomplete: 'mid', failed: 'bad' }[verdict];
-			showModal(dlg(f.name,
-				`<p class="verdict ${cls}" role="status">${esc(text)}</p>
-				<ul class="vlist"><li>${verdict === 'failed' ? `<span class="vmark bad">${ICON.cross}</span>` : `<span class="vmark">${ICON.check}</span>`}
-				<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>`, close));
-			if (verdict === 'verified') {
-				Whimsy.ringRipple(modal());
-				Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
-			}
-			return;
-		}
-		const list = r.snapshots || [];
-		const bad = list.filter((s) => !s.ok).length;
-		const rows = (f.onlyProblems ? list.filter((s) => !s.ok) : list).map((s) => `<li>
-			<span class="vmark ${s.ok ? '' : 'bad'}">${s.ok ? ICON.check : ICON.cross}</span>
-			<span class="grow"><span>Version ${esc(s.sequence)}</span><span class="sr-only">${s.ok ? ' passed' : ' failed'}</span>${s.ok ? '' : `<div class="why">${esc(s.reason || 'This version doesn’t match its record.')}</div>`}</span>
-			${chip(s.proof_state === 'confirmed' ? 'timestamped' : s.proof_state)}</li>`).join('');
+		const verdict = r.verdict || (r.valid ? 'verified' : 'failed');
+		// A file's own Bitcoin claim isn't checked here, so it is never shown as confirmed.
+		const text = {
+			verified: 'This proof checks out: its signature and timestamps are valid.',
+			incomplete: 'This proof is valid so far, but not every part of it could be checked.',
+			failed: 'This proof doesn’t check out.'
+		}[verdict];
+		const cls = { verified: '', incomplete: 'mid', failed: 'bad' }[verdict];
 		showModal(dlg(f.name,
-			`<p class="verdict ${r.ok ? '' : 'bad'}" role="status">${esc(r.ok ? `Every version checks out (${plural(list.length, 'version')}).` : `${plural(bad, 'version')} didn’t check out.`)}</p>
-			${bad ? `<label class="opt"><input type="checkbox" data-action="only-problems" ${f.onlyProblems ? 'checked' : ''}> Show only problems</label>` : ''}
-			<ul class="vlist" tabindex="0" aria-label="Versions">${rows || '<li class="muted">No versions in this file.</li>'}</ul>`, close));
-		if (r.ok) {
+			`<p class="verdict ${cls}" role="status">${esc(text)}</p>
+			<ul class="vlist"><li>${verdict === 'failed' ? `<span class="vmark bad">${ICON.cross}</span>` : `<span class="vmark">${ICON.check}</span>`}
+			<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>`, close));
+		if (verdict === 'verified') {
 			Whimsy.ringRipple(modal());
 			Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
+		}
+	}
+
+	let replayTimer = null;
+
+	function stopReplayPlay() {
+		clearInterval(replayTimer);
+		replayTimer = null;
+		if (state.replay && state.replay.playing) {
+			state.replay.playing = false;
+			updateReplayPlayButton();
+		}
+	}
+
+	function disposeReplaySession() {
+		stopReplayPlay();
+		const sid = state.replay?.sessionId;
+		state.replay = null;
+		if (sid) rawInvoke('close_replay', { session_id: sid }).catch(() => {});
+	}
+
+	function replayProofState(rp, frame) {
+		const st = frame?.proof?.state || 'saved';
+		// A replay file's own Bitcoin claim is never shown as confirmed.
+		return rp.sourceKind === 'file' && st === 'confirmed' ? 'timestamped' : st;
+	}
+
+	function summarizeFrame(frame) {
+		if (!frame.parent_id) return `First version, ${plural(frame.file_count, 'file')}`;
+		const parts = [];
+		if (frame.added) parts.push(`+${frame.added} added`);
+		if (frame.modified) parts.push(`~${frame.modified} changed`);
+		if (frame.removed) parts.push(`−${frame.removed} removed`);
+		return parts.length ? parts.join(', ') : 'No file changes';
+	}
+
+	async function openReplay(sourceKind, path, { startSeq = null, returnFolderPath = null } = {}) {
+		stopReplayPlay();
+		const label = baseName(path);
+		state.flow = { kind: 'replay-open' };
+		state.busyModal = true;
+		showModal(dlg(
+			sourceKind === 'file' ? `Checking & opening ${label}` : `Opening replay for ${label}`,
+			`<div class="progress" role="progressbar" aria-label="Verifying and rehashing"><span></span></div>
+			<p>Rehashing every saved version from stored bytes and checking each proof.</p>`,
+			''
+		));
+		try {
+			const res = await call('open_replay', { source_kind: sourceKind, path });
+			disposeReplaySession();
+			const frames = res.snapshots || [];
+			let startIdx = frames.length ? 0 : 0;
+			if (startSeq != null) {
+				const found = frames.findIndex((x) => x.sequence === Number(startSeq));
+				if (found >= 0) startIdx = found;
+			} else if (sourceKind === 'file') {
+				const firstBad = frames.findIndex((x) => !x.ok);
+				startIdx = firstBad >= 0 ? firstBad : 0;
+			}
+			state.replay = {
+				sessionId: res.session_id,
+				sourceKind: res.source_kind,
+				title: res.title || label,
+				sourcePath: res.source_path || path,
+				returnFolderPath,
+				createdAt: res.created_at || null,
+				ok: Boolean(res.ok),
+				summary: res.summary || '',
+				rehashMs: res.rehash_ms ?? 0,
+				totalFilesRehashed: res.total_files_rehashed ?? 0,
+				totalBytesRehashed: res.total_bytes_rehashed ?? 0,
+				frames,
+				index: startIdx,
+				playing: false,
+				speedMs: 1200,
+				rehashBusy: false,
+				lastRehashNote: null,
+				fileFilter: 'changed',
+				inspectorMode: 'diff',
+				stateCache: {},
+				fileCache: {},
+				selectedFile: null
+			};
+			closeModal();
+			state.view = 'replay';
+			state.menuOpen = false;
+			render(true);
+			if (res.ok) {
+				Whimsy.ringRipple($('rp-banner') || $('main'));
+				Whimsy.burstLeaves($('rp-banner') || $('main'), { count: 7, acorns: 1 });
+			}
+			if (frames.length) loadReplayState(frames[startIdx].sequence);
+		} catch (err) {
+			state.busyModal = false;
+			showModal(dlg(
+				sourceKind === 'file' ? 'Couldn’t open that replay file' : 'Couldn’t open replay',
+				`<p role="alert">${esc(err.message)}</p>`,
+				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`
+			));
+		}
+	}
+
+	function leaveReplay() {
+		const backFolder = state.replay?.returnFolderPath || null;
+		disposeReplaySession();
+		if (backFolder) return openFolder(backFolder);
+		state.view = 'home';
+		state.folder = null;
+		render(true);
+		loadFolders();
+	}
+
+	function renderReplay(focus = false) {
+		const rp = state.replay;
+		if (!rp) return;
+		const frame = rp.frames[rp.index];
+		const total = rp.frames.length;
+		const backLabel = rp.returnFolderPath ? `Back to ${rp.title}` : 'All folders';
+		const sourcePill = rp.sourceKind === 'file' ? 'Replay file' : 'Protected folder';
+		setMain(`<div class="page replay-page">
+			<button class="back" type="button" data-action="replay-back">${ICON.back}${esc(backLabel)}</button>
+			<div class="rp-head">
+				<div class="rp-title">
+					<h1>${esc(rp.title)}</h1>
+					<div class="rp-title-meta">
+						<span class="pill">${esc(sourcePill)}</span>
+						<span id="rp-verdict-chip">${replayVerdictChipHtml(rp)}</span>
+						<span class="small muted">${esc(rp.sourcePath)}</span>
+					</div>
+				</div>
+				<div class="rp-actions">
+					<button class="btn" type="button" id="btn-rehash-all" data-action="replay-rehash-all" ${rp.rehashBusy ? 'disabled' : ''}>${ICON.rehash}${rp.rehashBusy ? 'Rehashing…' : 'Rehash &amp; verify all'}</button>
+					<button class="btn primary" type="button" id="btn-replay-restore" data-action="replay-restore-open" ${frame && frame.ok ? '' : 'disabled'}>Restore this version</button>
+				</div>
+			</div>
+			<div id="rp-banner">${replayBannerHtml(rp)}</div>
+			<section class="rp-player" aria-label="Replay controls" id="rp-player">
+				<div class="rp-transport" id="rp-transport">${replayTransportHtml(rp)}</div>
+				<div class="rp-scrubber">
+					<input class="rp-range" id="rp-range" type="range" min="0" max="${esc(Math.max(0, total - 1))}" value="${esc(rp.index)}" aria-label="Scrub through saved versions" ${total < 2 ? 'disabled' : ''} />
+					<div id="rp-ticks-wrap">${replayTicksHtml(rp)}</div>
+				</div>
+				<div class="rp-frame-bar" id="rp-frame-bar">${replayFrameBarHtml(rp)}</div>
+			</section>
+			<section class="rp-checks-card" aria-label="Saved state verification" id="rp-checks">${replayChecksHtml(rp)}</section>
+			<section class="rp-split" aria-label="Files and changes">
+				<div class="rp-pane" id="rp-files">${replayFilesPaneHtml(rp)}</div>
+				<div class="rp-pane" id="rp-inspector">${replayInspectorPaneHtml(rp)}</div>
+			</section>
+		</div>`, focus);
+	}
+
+	function replayVerdictChipHtml(rp) {
+		return `<span class="chip ${rp.ok ? 'chip-timestamped' : 'chip-problem'}">${rp.ok ? ICON.check : ICON.cross}${rp.ok ? 'All versions verified' : 'Verification problem'}</span>`;
+	}
+
+	function replayBannerHtml(rp) {
+		const firstBad = rp.frames.findIndex((f) => !f.ok);
+		const metrics = rp.lastRehashNote || `Rehashed ${plural(rp.totalFilesRehashed, 'file')} (${bytesLabel(rp.totalBytesRehashed)}) across ${plural(rp.frames.length, 'version')} in ${rp.rehashMs} ms.`;
+		return `<div class="rp-banner ${rp.ok ? '' : 'bad'}" role="status">
+			<div class="rp-banner-main">
+				<span class="rp-banner-title">${esc(rp.summary)}</span>
+				<span class="rp-banner-sub">${esc(metrics)}</span>
+			</div>
+			${firstBad >= 0 ? `<button class="btn danger" type="button" data-action="replay-jump" data-idx="${esc(firstBad)}">Jump to Version ${esc(rp.frames[firstBad].sequence)}</button>` : ''}
+		</div>`;
+	}
+
+	function replayTransportHtml(rp) {
+		const total = rp.frames.length;
+		const speeds = [[2400, '0.5×'], [1200, '1×'], [600, '2×'], [300, '4×']];
+		return `<div class="rp-controls">
+				<button class="icon-btn" type="button" data-action="replay-first" title="First version (Home)" aria-label="First version" ${rp.index <= 0 ? 'disabled' : ''}>${ICON.first}</button>
+				<button class="icon-btn" type="button" data-action="replay-prev" title="Previous version (Left arrow)" aria-label="Previous version" ${rp.index <= 0 ? 'disabled' : ''}>${ICON.prev}</button>
+				<button class="btn primary rp-play-btn" type="button" id="btn-replay-play" data-action="replay-play" ${total < 2 ? 'disabled' : ''}>${rp.playing ? `${ICON.pause}Pause` : `${ICON.play}Play`}</button>
+				<button class="icon-btn" type="button" data-action="replay-next" title="Next version (Right arrow)" aria-label="Next version" ${rp.index >= total - 1 ? 'disabled' : ''}>${ICON.next}</button>
+				<button class="icon-btn" type="button" data-action="replay-last" title="Last version (End)" aria-label="Last version" ${rp.index >= total - 1 ? 'disabled' : ''}>${ICON.last}</button>
+			</div>
+			<div class="rp-speeds" role="group" aria-label="Playback speed">
+				${speeds.map(([ms, label]) => `<button class="rp-speed" type="button" data-action="replay-speed" data-ms="${esc(ms)}" aria-pressed="${rp.speedMs === ms}">${esc(label)}</button>`).join('')}
+			</div>`;
+	}
+
+	function replayTicksHtml(rp) {
+		const total = rp.frames.length;
+		if (total > 80 || !total) return '';
+		return `<div class="rp-ticks" role="group" aria-label="Version timeline">${rp.frames.map((f, i) => {
+			const fst = replayProofState(rp, f);
+			const cls = !f.ok ? 'bad' : fst === 'confirmed' ? 'confirmed' : fst === 'timestamped' ? 'proven' : '';
+			const tip = `Version ${f.sequence}${f.taken_at ? ' · ' + fmtShort(f.taken_at) : ''} · ${f.ok ? (fst === 'saved' ? 'Saved' : 'Proven') : 'Failed verification'}`;
+			return `<button class="rp-tick ${cls} ${i === rp.index ? 'active' : ''}" type="button" data-action="replay-jump" data-idx="${esc(i)}" title="${esc(tip)}" aria-label="${esc(tip)}" ${i === rp.index ? 'aria-current="step"' : ''}></button>`;
+		}).join('')}</div>`;
+	}
+
+	function replayFrameBarHtml(rp) {
+		const frame = rp.frames[rp.index];
+		const total = rp.frames.length;
+		if (!frame) return `<p class="muted">No saved versions in this replay.</p>`;
+		const pState = replayProofState(rp, frame);
+		return `<div class="rp-frame-info">
+				<span class="rp-frame-num">Version ${esc(frame.sequence)} of ${esc(total)}</span>
+				${frame.taken_at ? `<span class="rp-frame-time">${esc(fmtShort(frame.taken_at))}</span>` : ''}
+				<span class="rp-frame-delta">${esc(summarizeFrame(frame))} · ${esc(bytesLabel(frame.total_bytes))}</span>
+			</div>
+			<div>${frame.ok ? chip(pState) : `<span class="chip chip-problem">${ICON.cross}Failed check</span>`}</div>`;
+	}
+
+	function replayChecksHtml(rp) {
+		const frame = rp.frames[rp.index];
+		if (!frame) return '';
+		const pState = replayProofState(rp, frame);
+		const p = frame.proof || {};
+		const pill = (ok, label) => `<span class="rp-check ${ok ? 'ok' : 'bad'}">${ok ? ICON.check : ICON.cross}${esc(label)}</span>`;
+		const proofPill = !frame.proof_ok
+			? `<span class="rp-check bad">${ICON.cross}Proof failed</span>`
+			: pState === 'confirmed'
+				? `<span class="rp-check ok">${ICON.check}Confirmed on Bitcoin</span>`
+				: pState === 'timestamped'
+					? `<span class="rp-check ok">${ICON.check}Proven (${esc(plural(p.tsa_count || 1, 'timestamp service'))})</span>`
+					: `<span class="rp-check">Saved (not proven yet)</span>`;
+		const chainLabel = frame.chain_ok
+			? (rp.index === 0 && frame.sequence === 1 ? 'Chain start' : rp.index > 0 ? `Linked to Version ${rp.frames[rp.index - 1].sequence}` : 'Chain intact')
+			: 'Chain broken';
+		const detailRows = [
+			['Recorded fingerprint', frame.recorded_manifest_hash, frame.recorded_manifest_hash],
+			['Recomputed fingerprint', frame.recomputed_manifest_hash || 'Unavailable', frame.recomputed_manifest_hash],
+			['Previous fingerprint', frame.parent_manifest_hash || 'Unavailable', frame.parent_manifest_hash],
+			['Saved at', frame.taken_at || 'Unknown']
+		];
+		if (pState !== 'saved') {
+			detailRows.push(['Proof id', p.anchor_entry_id || 'Unknown', p.anchor_entry_id]);
+			detailRows.push(['Proven at', p.anchored_at || 'Unknown']);
+			detailRows.push(['Timestamp services', `${p.tsa_count || 0} (signatures checked)`]);
+			if (rp.sourceKind === 'workspace' && p.public_seq != null) {
+				detailRows.push(['Public record', `Number ${p.public_seq}`]);
+			}
+			if (rp.sourceKind === 'workspace' && pState === 'confirmed' && p.btc_block != null) {
+				detailRows.push(['Bitcoin', `Block ${p.btc_block}, checked by the public ledger`]);
+			}
+		}
+		return `<div class="rp-checks-top">
+				<div class="rp-checks">
+					${pill(frame.files_ok, frame.files_ok ? `All ${plural(frame.file_count, 'file')} rehashed` : 'File hash mismatch')}
+					${pill(frame.manifest_ok, frame.manifest_ok ? 'Fingerprint matches' : 'Fingerprint mismatch')}
+					${pill(frame.chain_ok, chainLabel)}
+					${proofPill}
+				</div>
+				<button class="btn" type="button" data-action="replay-rehash-one" ${rp.rehashBusy ? 'disabled' : ''}>${ICON.rehash}Rehash this version</button>
+			</div>
+			${frame.ok ? '' : `<div class="rp-reason" role="alert">${esc(frame.reason || 'This version does not match its recorded fingerprint.')}</div>`}
+			<details>
+				<summary>Fingerprints &amp; hashes</summary>
+				<dl class="facts">${detailRows.map(([k, v, copy]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${copy ? `<button class="link" type="button" data-action="copy" data-text="${esc(copy)}">Copy</button>` : ''}</dd>`).join('')}</dl>
+			</details>`;
+	}
+
+	function replayFilesPaneHtml(rp) {
+		const frame = rp.frames[rp.index];
+		if (!frame) return '';
+		const entry = rp.stateCache[frame.sequence];
+		if (!entry || entry.status === 'loading') {
+			return `<div class="rp-pane-head"><span class="small muted">Files</span></div>
+				<div class="rp-empty-pane" aria-busy="true">Rehashing files for Version ${esc(frame.sequence)}…</div>`;
+		}
+		if (entry.status === 'error') {
+			return `<div class="rp-pane-head"><span class="small muted">Files</span></div>
+				<div class="rp-empty-pane"><p role="alert">${esc(entry.error)}</p><button class="btn" type="button" data-action="replay-reload-state">Try again</button></div>`;
+		}
+		const allFiles = entry.data.files || [];
+		const changedFiles = allFiles.filter((f) => f.status !== 'unchanged' || !f.ok);
+		const liveFiles = allFiles.filter((f) => f.status !== 'removed');
+		const list = (rp.fileFilter === 'changed' ? changedFiles : allFiles).slice().sort((a, b) => {
+			if (a.ok !== b.ok) return a.ok ? 1 : -1;
+			return a.path.localeCompare(b.path);
+		});
+		const sym = { added: '+', modified: '~', removed: '−', unchanged: '·' };
+		const rows = list.map((f) => {
+			const selected = rp.selectedFile === f.path;
+			const hashTitle = f.status === 'removed' ? 'Removed in this version' : f.ok ? 'SHA-256 matches manifest' : (f.reason || 'Hash mismatch');
+			return `<li><button class="rp-file-btn ${f.ok ? '' : 'bad'} ${f.status === 'removed' ? 'removed' : ''}" type="button" data-action="replay-select-file" data-file="${esc(f.path)}" ${selected ? 'aria-current="true"' : ''}>
+				<span class="rp-fstat rp-fstat-${esc(f.status)}" aria-hidden="true">${sym[f.status] || '·'}</span>
+				<span class="rp-fpath">${esc(f.path)}</span>
+				<span class="rp-fhash ${f.ok ? '' : 'bad'}" title="${esc(hashTitle)}">${f.status === 'removed' ? '' : f.ok ? ICON.check : ICON.cross}</span>
+			</button></li>`;
+		}).join('');
+		const skipped = entry.data.skipped || [];
+		return `<div class="rp-pane-head">
+				<div class="rp-tabs" role="tablist" aria-label="Filter files">
+					<button class="rp-tab" role="tab" type="button" data-action="replay-filter" data-filter="changed" aria-selected="${rp.fileFilter === 'changed'}">Changed (${esc(changedFiles.length)})</button>
+					<button class="rp-tab" role="tab" type="button" data-action="replay-filter" data-filter="all" aria-selected="${rp.fileFilter === 'all'}">All (${esc(liveFiles.length)})</button>
+				</div>
+				<span class="small muted">${esc(entry.data.rehash_ms)} ms</span>
+			</div>
+			${rows ? `<ul class="rp-filelist">${rows}</ul>` : `<div class="rp-empty-pane">${rp.fileFilter === 'changed' ? 'No files changed in this version.' : 'No files in this version.'}</div>`}
+			${skipped.length ? `<div class="rp-skipped">${esc(plural(skipped.length, 'skipped file'))}: ${esc(skipped.map((s) => `${s.path} (${s.reason})`).join(', '))}</div>` : ''}`;
+	}
+
+	function replayInspectorPaneHtml(rp) {
+		const frame = rp.frames[rp.index];
+		if (!frame || !rp.selectedFile) {
+			return `<div class="rp-pane-head"><span class="small muted">File inspector</span></div>
+				<div class="rp-empty-pane">Choose a file on the left to inspect its changes, content, and recomputed SHA-256 hash.</div>`;
+		}
+		const cacheKey = `${frame.sequence}:${rp.selectedFile}`;
+		const item = rp.fileCache[cacheKey];
+		if (!item || item.status === 'loading') {
+			return `<div class="rp-pane-head"><span class="rp-inspector-path">${esc(rp.selectedFile)}</span></div>
+				<div class="rp-empty-pane" aria-busy="true">Loading and rehashing file…</div>`;
+		}
+		if (item.status === 'error') {
+			return `<div class="rp-pane-head"><span class="rp-inspector-path">${esc(rp.selectedFile)}</span></div>
+				<div class="rp-empty-pane"><p role="alert">${esc(item.error)}</p></div>`;
+		}
+		const d = item.data;
+		const statusLabels = { added: 'Added', modified: 'Changed', removed: 'Removed', unchanged: 'Unchanged' };
+		const mode = d.status === 'removed' ? 'diff' : d.status === 'unchanged' ? 'content' : rp.inspectorMode;
+		const hashBar = d.status === 'removed'
+			? `<div class="rp-hashbar"><span>Removed in Version ${esc(frame.sequence)} (was ${esc(bytesLabel(d.prev_size || 0))}).</span></div>`
+			: `<div class="rp-hashbar ${d.hash_ok ? '' : 'bad'}">
+				<div><strong>${d.hash_ok ? 'Recomputed SHA-256 matches manifest' : 'SHA-256 mismatch'}</strong> · <span class="rp-hashcode">${esc(d.recomputed_sha256 || 'Missing')}</span>${d.recomputed_sha256 ? ` <button class="link" type="button" data-action="copy" data-text="${esc(d.recomputed_sha256)}">Copy</button>` : ''}
+				${!d.hash_ok && d.recorded_sha256 ? `<div>Manifest recorded: <span class="rp-hashcode">${esc(d.recorded_sha256)}</span></div>` : ''}</div>
+				<span>${esc(bytesLabel(d.size))}</span>
+			</div>`;
+
+		let body;
+		if (d.is_binary) {
+			body = d.image_data_url
+				? `<div class="rp-empty-pane"><img class="rp-img-preview" src="${esc(d.image_data_url)}" alt="${esc(d.path)}" /><span class="small muted">Image file · ${esc(bytesLabel(d.size))}</span></div>`
+				: `<div class="rp-empty-pane"><p>Binary file (${esc(bytesLabel(d.size))}). Text diff is not available, but its SHA-256 hash was verified against the manifest.</p></div>`;
+		} else if (mode === 'diff') {
+			if (!d.diff_lines || !d.diff_lines.length) {
+				body = `<div class="rp-empty-pane"><p>No text changes in this version.</p><button class="btn" type="button" data-action="replay-mode" data-mode="content">View full file</button></div>`;
+			} else {
+				const rows = d.diff_lines.map((l) => {
+					if (l.kind === 'hunk') {
+						return `<tr class="rp-line-hunk"><td class="rp-ln"></td><td class="rp-ln"></td><td class="rp-sign"></td><td>${esc(l.text)}</td></tr>`;
+					}
+					const sign = l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' ';
+					return `<tr class="rp-line-${esc(l.kind)}"><td class="rp-ln">${esc(l.old_line ?? '')}</td><td class="rp-ln">${esc(l.new_line ?? '')}</td><td class="rp-sign">${sign}</td><td>${esc(l.text)}</td></tr>`;
+				}).join('');
+				body = `<div class="rp-code-wrap"><table class="rp-diff-table"><tbody>${rows}</tbody></table></div>`;
+			}
+		} else {
+			const lines = (d.content ?? '').split('\n');
+			const rows = lines.map((line, i) => `<tr><td class="rp-ln">${esc(i + 1)}</td><td>${esc(line)}</td></tr>`).join('');
+			body = `<div class="rp-code-wrap"><table class="rp-diff-table"><tbody>${rows}</tbody></table></div>`;
+		}
+
+		return `<div class="rp-pane-head">
+				<div class="rp-inspector-title">
+					<span class="rp-inspector-path">${esc(d.path)}</span>
+					<span class="pill">${esc(statusLabels[d.status] || d.status)}</span>
+					${!d.is_binary && (d.additions || d.deletions) ? `<span class="rp-diff-stats"><span class="rp-stat-add">+${esc(d.additions)}</span><span class="rp-stat-del">−${esc(d.deletions)}</span></span>` : ''}
+				</div>
+				${!d.is_binary && d.status !== 'removed' ? `<div class="rp-tabs" role="tablist" aria-label="View mode">
+					<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="diff" aria-selected="${mode === 'diff'}">Changes</button>
+					<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="content" aria-selected="${mode === 'content'}">Full file</button>
+				</div>` : ''}
+			</div>
+			${hashBar}
+			${d.truncated ? `<div class="rp-skipped">Showing the first 256 KB of this file. The SHA-256 above was computed over the entire file.</div>` : ''}
+			${body}`;
+	}
+
+	function refreshReplaySections() {
+		const rp = state.replay;
+		if (!rp || state.view !== 'replay') return;
+		const vchip = $('rp-verdict-chip');
+		if (vchip) vchip.innerHTML = replayVerdictChipHtml(rp);
+		const banner = $('rp-banner');
+		if (banner) banner.innerHTML = replayBannerHtml(rp);
+		const transport = $('rp-transport');
+		if (transport) transport.innerHTML = replayTransportHtml(rp);
+		const range = $('rp-range');
+		if (range) {
+			range.max = String(Math.max(0, rp.frames.length - 1));
+			if (Number(range.value) !== rp.index) range.value = String(rp.index);
+			range.disabled = rp.frames.length < 2;
+		}
+		const ticksWrap = $('rp-ticks-wrap');
+		if (ticksWrap) ticksWrap.innerHTML = replayTicksHtml(rp);
+		const frameBar = $('rp-frame-bar');
+		if (frameBar) frameBar.innerHTML = replayFrameBarHtml(rp);
+		const checks = $('rp-checks');
+		if (checks) checks.innerHTML = replayChecksHtml(rp);
+		const filesEl = $('rp-files');
+		if (filesEl) filesEl.innerHTML = replayFilesPaneHtml(rp);
+		const inspEl = $('rp-inspector');
+		if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(rp);
+		const restoreBtn = $('btn-replay-restore');
+		const frame = rp.frames[rp.index];
+		if (restoreBtn) restoreBtn.disabled = !(frame && frame.ok);
+		const rehashAllBtn = $('btn-rehash-all');
+		if (rehashAllBtn) {
+			rehashAllBtn.disabled = rp.rehashBusy;
+			rehashAllBtn.innerHTML = `${ICON.rehash}${rp.rehashBusy ? 'Rehashing…' : 'Rehash &amp; verify all'}`;
+		}
+	}
+
+	function updateReplayPlayButton() {
+		const rp = state.replay;
+		const btn = $('btn-replay-play');
+		if (rp && btn) btn.innerHTML = rp.playing ? `${ICON.pause}Pause` : `${ICON.play}Play`;
+	}
+
+	function pickBestFile(rp, files) {
+		if (!files.length) return null;
+		const bad = files.find((f) => !f.ok);
+		if (bad) return bad.path;
+		const changed = files.filter((f) => f.status !== 'unchanged');
+		if (rp.selectedFile && changed.some((f) => f.path === rp.selectedFile)) return rp.selectedFile;
+		if (changed.length) return changed[0].path;
+		if (rp.selectedFile && files.some((f) => f.path === rp.selectedFile)) return rp.selectedFile;
+		return files[0].path;
+	}
+
+	async function loadReplayState(sequence, { force = false } = {}) {
+		const rp = state.replay;
+		if (!rp) return;
+		const existing = rp.stateCache[sequence];
+		if (!force && existing && existing.status === 'ready') {
+			rp.selectedFile = pickBestFile(rp, existing.data.files || []);
+			refreshReplaySections();
+			if (rp.selectedFile) loadReplayFileDiff(sequence, rp.selectedFile);
+			return;
+		}
+		rp.stateCache[sequence] = { status: 'loading' };
+		refreshReplaySections();
+		try {
+			const data = await call('replay_state', { session_id: rp.sessionId, sequence });
+			if (state.replay !== rp) return;
+			rp.stateCache[sequence] = { status: 'ready', data };
+			const idx = rp.frames.findIndex((f) => f.sequence === sequence);
+			if (idx >= 0 && data.frame) rp.frames[idx] = data.frame;
+			if (rp.frames[rp.index]?.sequence === sequence) {
+				rp.selectedFile = pickBestFile(rp, data.files || []);
+				if (rp.fileFilter === 'changed' && !(data.files || []).some((f) => f.status !== 'unchanged' || !f.ok)) {
+					rp.fileFilter = 'all';
+				}
+				refreshReplaySections();
+				if (rp.selectedFile) loadReplayFileDiff(sequence, rp.selectedFile, { force });
+			}
+		} catch (err) {
+			if (state.replay !== rp) return;
+			rp.stateCache[sequence] = { status: 'error', error: err.message };
+			refreshReplaySections();
+		}
+	}
+
+	async function loadReplayFileDiff(sequence, filePath, { force = false } = {}) {
+		const rp = state.replay;
+		if (!rp || !filePath) return;
+		const key = `${sequence}:${filePath}`;
+		const existing = rp.fileCache[key];
+		if (!force && existing && existing.status === 'ready') {
+			const inspEl = $('rp-inspector');
+			if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(rp);
+			return;
+		}
+		rp.fileCache[key] = { status: 'loading' };
+		const inspEl = $('rp-inspector');
+		if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(rp);
+		try {
+			const data = await call('replay_file_diff', { session_id: rp.sessionId, sequence, file_path: filePath });
+			if (state.replay !== rp) return;
+			rp.fileCache[key] = { status: 'ready', data };
+		} catch (err) {
+			if (state.replay !== rp) return;
+			rp.fileCache[key] = { status: 'error', error: err.message };
+		}
+		if (state.replay === rp && rp.frames[rp.index]?.sequence === sequence && rp.selectedFile === filePath) {
+			const el = $('rp-inspector');
+			if (el) el.innerHTML = replayInspectorPaneHtml(rp);
+		}
+	}
+
+	function selectReplayIndex(nextIdx, { keepPlaying = false } = {}) {
+		const rp = state.replay;
+		if (!rp || !rp.frames.length) return;
+		if (!keepPlaying) stopReplayPlay();
+		const clamped = Math.max(0, Math.min(rp.frames.length - 1, Number(nextIdx) || 0));
+		rp.index = clamped;
+		refreshReplaySections();
+		loadReplayState(rp.frames[clamped].sequence);
+	}
+
+	function toggleReplayPlay() {
+		const rp = state.replay;
+		if (!rp || rp.frames.length < 2) return;
+		if (rp.playing) {
+			stopReplayPlay();
+			return;
+		}
+		if (rp.index >= rp.frames.length - 1) selectReplayIndex(0, { keepPlaying: true });
+		rp.playing = true;
+		updateReplayPlayButton();
+		replayTimer = setInterval(() => {
+			if (!state.replay || state.replay !== rp || !rp.playing) { stopReplayPlay(); return; }
+			if (rp.index >= rp.frames.length - 1) { stopReplayPlay(); return; }
+			selectReplayIndex(rp.index + 1, { keepPlaying: true });
+		}, rp.speedMs);
+	}
+
+	function setReplaySpeed(ms) {
+		const rp = state.replay;
+		if (!rp) return;
+		rp.speedMs = Number(ms) || 1200;
+		const wasPlaying = rp.playing;
+		if (wasPlaying) {
+			stopReplayPlay();
+			toggleReplayPlay();
+		} else {
+			refreshReplaySections();
+		}
+	}
+
+	async function rehashReplay(sequence = null) {
+		const rp = state.replay;
+		if (!rp || rp.rehashBusy) return;
+		stopReplayPlay();
+		rp.rehashBusy = true;
+		refreshReplaySections();
+		try {
+			const res = await call('replay_rehash', { session_id: rp.sessionId, sequence });
+			if (state.replay !== rp) return;
+			if (sequence == null) {
+				rp.frames = res.snapshots || rp.frames;
+				rp.ok = Boolean(res.ok);
+				rp.summary = res.summary || rp.summary;
+				rp.rehashMs = res.rehash_ms ?? 0;
+				rp.totalFilesRehashed = res.files_rehashed ?? 0;
+				rp.totalBytesRehashed = res.bytes_rehashed ?? 0;
+				rp.lastRehashNote = `Rehashed ${plural(res.files_rehashed, 'file')} (${bytesLabel(res.bytes_rehashed)}) across all ${plural(rp.frames.length, 'version')} in ${res.rehash_ms} ms.`;
+				rp.stateCache = {};
+				rp.fileCache = {};
+			} else {
+				const updated = (res.snapshots || [])[0];
+				if (updated) {
+					const idx = rp.frames.findIndex((f) => f.sequence === sequence);
+					if (idx >= 0) rp.frames[idx] = updated;
+				}
+				rp.ok = rp.frames.every((f) => f.ok);
+				rp.lastRehashNote = `Rehashed Version ${sequence}: ${plural(res.files_rehashed, 'file')} (${bytesLabel(res.bytes_rehashed)}) in ${res.rehash_ms} ms.`;
+				delete rp.stateCache[sequence];
+				for (const k of Object.keys(rp.fileCache)) {
+					if (k.startsWith(`${sequence}:`)) delete rp.fileCache[k];
+				}
+			}
+			rp.rehashBusy = false;
+			refreshReplaySections();
+			const curSeq = rp.frames[rp.index]?.sequence;
+			if (curSeq != null) await loadReplayState(curSeq, { force: true });
+			toast(res.summary, res.ok ? 'info' : 'error');
+			if (res.ok) {
+				Whimsy.ringRipple($('rp-banner'));
+				Whimsy.burstLeaves($('rp-banner'), { count: 6, acorns: 1 });
+			}
+		} catch (err) {
+			if (state.replay !== rp) return;
+			rp.rehashBusy = false;
+			refreshReplaySections();
+			toast(err.message, 'error');
 		}
 	}
 
@@ -1334,6 +2043,7 @@
 	const ACTIONS = {
 		home: (el) => {
 			if (state.view === 'home') Whimsy.burstLeaves(el, { count: 5, acorns: 0 });
+			disposeReplaySession();
 			scheduleCooldownRefresh(null); state.view = 'home'; state.folder = null; state.menuOpen = false; render(true); loadFolders();
 		},
 		'rustle-oak': (el) => Whimsy.rustle(el, { count: 8, acorns: 1 }),
@@ -1350,6 +2060,57 @@
 		},
 		menu: () => { state.menuOpen = !state.menuOpen; renderFolder(); if (state.menuOpen) document.querySelector('.menu button:not([disabled])')?.focus(); else $('btn-menu')?.focus(); },
 		'prove-now': (el) => proveNow(el.dataset.path),
+		'replay-folder': () => {
+			if (!state.folder) return;
+			state.menuOpen = false;
+			openReplay('workspace', state.folder.path, { returnFolderPath: state.folder.path });
+		},
+		'replay-at': (el) => {
+			if (!state.folder) return;
+			openReplay('workspace', state.folder.path, { startSeq: Number(el.dataset.seq), returnFolderPath: state.folder.path });
+		},
+		'replay-back': leaveReplay,
+		'replay-first': () => selectReplayIndex(0),
+		'replay-prev': () => state.replay && selectReplayIndex(state.replay.index - 1),
+		'replay-next': () => state.replay && selectReplayIndex(state.replay.index + 1),
+		'replay-last': () => state.replay && selectReplayIndex(state.replay.frames.length - 1),
+		'replay-play': toggleReplayPlay,
+		'replay-speed': (el) => setReplaySpeed(Number(el.dataset.ms)),
+		'replay-jump': (el) => selectReplayIndex(Number(el.dataset.idx)),
+		'replay-rehash-all': () => rehashReplay(null),
+		'replay-rehash-one': () => {
+			const rp = state.replay;
+			const seq = rp?.frames[rp.index]?.sequence;
+			if (seq != null) rehashReplay(seq);
+		},
+		'replay-reload-state': () => {
+			const rp = state.replay;
+			const seq = rp?.frames[rp.index]?.sequence;
+			if (seq != null) loadReplayState(seq, { force: true });
+		},
+		'replay-filter': (el) => {
+			if (!state.replay) return;
+			state.replay.fileFilter = el.dataset.filter === 'all' ? 'all' : 'changed';
+			const filesEl = $('rp-files');
+			if (filesEl) filesEl.innerHTML = replayFilesPaneHtml(state.replay);
+		},
+		'replay-select-file': (el) => {
+			const rp = state.replay;
+			if (!rp) return;
+			stopReplayPlay();
+			rp.selectedFile = el.dataset.file;
+			const filesEl = $('rp-files');
+			if (filesEl) filesEl.innerHTML = replayFilesPaneHtml(rp);
+			const seq = rp.frames[rp.index]?.sequence;
+			if (seq != null) loadReplayFileDiff(seq, rp.selectedFile);
+		},
+		'replay-mode': (el) => {
+			if (!state.replay) return;
+			state.replay.inspectorMode = el.dataset.mode === 'content' ? 'content' : 'diff';
+			const inspEl = $('rp-inspector');
+			if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(state.replay);
+		},
+		'replay-restore-open': startReplayRestore,
 		'export-open': () => { state.menuOpen = false; renderFolder(); openExport(); },
 		'publish-on': () => { state.menuOpen = false; renderFolder(); askPublishOn(); },
 		'publish-off': () => { state.menuOpen = false; renderFolder(); askPublishOff(); },
@@ -1387,6 +2148,7 @@
 			if (step === 'publish') publishFolder(path);
 			else proveFolder(path);
 		},
+		'send-bitcoin': (el) => sendBitcoinNow(el.dataset.path),
 		copy: async (el) => { try { await navigator.clipboard.writeText(el.dataset.text); toast('Copied.'); } catch { toast('Couldn’t copy. Select the text and copy it by hand.', 'error'); } },
 		'restore-open': (el) => startRestore(el.dataset.id),
 		'restore-change': async () => { const p = await pickFolder('Choose where to put the restored copy'); if (p) { const f = state.flow; f.parent = p; f.dest = null; showRestore(f); } },
@@ -1423,6 +2185,13 @@
 		else if (t.dataset.action === 'only-problems') { state.flow.onlyProblems = t.checked; showVerify(); modal().querySelector('[data-action="only-problems"]')?.focus(); }
 	});
 
+	document.addEventListener('input', (ev) => {
+		const t = ev.target;
+		if (t.id === 'rp-range' && state.replay) {
+			selectReplayIndex(Number(t.value));
+		}
+	});
+
 	document.addEventListener('keydown', (ev) => {
 		if (ev.key === 'Escape' && state.menuOpen) { state.menuOpen = false; renderFolder(); $('btn-menu')?.focus(); return; }
 		const menu = ev.target.closest?.('.menu');
@@ -1432,6 +2201,16 @@
 			if (!items.length) return;
 			const i = items.indexOf(document.activeElement);
 			items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+			return;
+		}
+		if (state.view === 'replay' && state.replay && !modal().open && !$('drawer').open) {
+			const tag = document.activeElement?.tagName;
+			if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+			if (ev.key === ' ') { ev.preventDefault(); toggleReplayPlay(); }
+			else if (ev.key === 'ArrowLeft') { ev.preventDefault(); selectReplayIndex(state.replay.index - 1); }
+			else if (ev.key === 'ArrowRight') { ev.preventDefault(); selectReplayIndex(state.replay.index + 1); }
+			else if (ev.key === 'Home') { ev.preventDefault(); selectReplayIndex(0); }
+			else if (ev.key === 'End') { ev.preventDefault(); selectReplayIndex(state.replay.frames.length - 1); }
 		}
 	});
 

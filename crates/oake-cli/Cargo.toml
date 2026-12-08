@@ -1,0 +1,16 @@
+[package]
+name = "oake-cli"
+version.workspace = true
+description = "OAKe — Local-first cryptographic provenance CLI"
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "oake"
+path = "src/main.rs"
+
+[dependencies]
+oake-core = { path = "../oake-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

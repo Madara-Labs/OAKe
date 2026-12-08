@@ -49,7 +49,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: desktop/src-tauri
+          workspaces: .
 
       - name: Generate desktop icons
         run: node scripts/generate-icons.mjs
@@ -57,14 +57,17 @@ jobs:
       - name: Run cross-platform desktop readiness check
         run: node scripts/build-desktop.mjs --check
 
-      - name: Verify Rust crate compilation
-        run: cargo check --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Verify Rust workspace compilation
+        run: cargo check --workspace
 
-      - name: Run Rust tests
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
 
-      - name: Smoke test standalone CLI
-        run: node cli/oake.mjs --help
+      - name: Build native OAKe CLI binary
+        run: cargo build -p oake-cli
 
-      - name: Run JavaScript tests
+      - name: Smoke test native CLI
+        run: node scripts/oake-bin.mjs --help
+
+      - name: Run integration tests
         run: npm test

@@ -80,6 +80,104 @@ describe('Desktop folder status', () => {
 		assert.equal(saved.text, 'Saved, not proven yet');
 	});
 
+	it('distinguishes provisional vs pending vs upgraded and never labels provisional as "Waiting for Bitcoin"', () => {
+		const url = 'https://madaralabs.cc/records/view?seq=6';
+		const pending = S.folderStatus({
+			...base,
+			now: NOW,
+			snaps: [snap('a', proof('timestamped', { ots_status: 'pending', public_seq: 6, public_url: url }))]
+		});
+		assert.equal(pending.tone, 'ok');
+		assert.match(pending.text, /^Proven .* · Waiting for Bitcoin$/);
+
+		const provisionalCooldown = S.folderStatus({
+			...base,
+			now: NOW,
+			snaps: [snap('a', proof('timestamped', {
+				ots_status: 'provisional',
+				ots_reason: 'cooldown',
+				ots_retry_until_ms: NOW + 29_000,
+				public_seq: 6,
+				public_url: url
+			}))]
+		});
+		assert.equal(provisionalCooldown.tone, 'warn');
+		assert.doesNotMatch(provisionalCooldown.text, /Waiting for Bitcoin/);
+		assert.match(provisionalCooldown.text, /Bitcoin proof not sent yet$/);
+		assert.match(provisionalCooldown.sub, /cooldown active \(29s remaining\)/);
+
+		const provisionalBackoff = S.folderStatus({
+			...base,
+			now: NOW,
+			snaps: [snap('a', proof('timestamped', {
+				ots_status: 'provisional',
+				ots_reason: 'calendar_backoff',
+				ots_retry_until_ms: NOW + 5 * 60_000,
+				public_seq: 6,
+				public_url: url
+			}))]
+		});
+		assert.equal(provisionalBackoff.tone, 'warn');
+		assert.doesNotMatch(provisionalBackoff.text, /Waiting for Bitcoin/);
+		assert.match(provisionalBackoff.sub, /temporarily in backoff until /);
+
+		const provisionalUnreachable = S.folderStatus({
+			...base,
+			now: NOW,
+			publish: false,
+			snaps: [snap('a', proof('timestamped', {
+				ots_status: 'provisional',
+				ots_reason: 'calendar_unreachable',
+				ots_error: 'HTTP 503 from alice'
+			}))]
+		});
+		assert.equal(provisionalUnreachable.tone, 'warn');
+		assert.match(provisionalUnreachable.text, /Kept private · Bitcoin proof not sent yet$/);
+		assert.match(provisionalUnreachable.sub, /HTTP 503 from alice/);
+
+		const upgraded = S.folderStatus({
+			...base,
+			now: NOW,
+			snaps: [snap('a', proof('confirmed', { ots_status: 'upgraded', public_seq: 6, public_url: url, btc_block: 925000 }))]
+		});
+		assert.equal(upgraded.tone, 'ok');
+		assert.match(upgraded.text, /Confirmed on Bitcoin$/);
+	});
+
+	it('enables "Send to Bitcoin now" only when a provisional proof exists and cooldown/backoff has cleared', () => {
+		const pendingOnly = S.sendBitcoinState({
+			exists: true, phase: null, busy: false, offline: false, now: NOW,
+			snaps: [snap('a', proof('timestamped', { ots_status: 'pending' }))]
+		});
+		assert.equal(pendingOnly.show, false);
+
+		const inCooldown = S.sendBitcoinState({
+			exists: true, phase: null, busy: false, offline: false, now: NOW,
+			snaps: [snap('a', proof('timestamped', { ots_status: 'provisional', ots_reason: 'cooldown', ots_retry_until_ms: NOW + 29_000 }))]
+		});
+		assert.equal(inCooldown.show, true);
+		assert.equal(inCooldown.disabled, true);
+		assert.equal(inCooldown.reason, 'cooldown');
+		assert.equal(inCooldown.retryUntil, NOW + 29_000);
+		assert.match(inCooldown.note, /29s remaining/);
+
+		const ready = S.sendBitcoinState({
+			exists: true, phase: null, busy: false, offline: false, now: NOW + 30_000,
+			snaps: [snap('a', proof('timestamped', { ots_status: 'provisional', ots_reason: 'cooldown', ots_retry_until_ms: NOW + 29_000 }))]
+		});
+		assert.equal(ready.show, true);
+		assert.equal(ready.disabled, false);
+		assert.equal(ready.retryUntil, null);
+
+		const offlineState = S.sendBitcoinState({
+			exists: true, phase: null, busy: false, offline: true, now: NOW + 30_000,
+			snaps: [snap('a', proof('timestamped', { ots_status: 'provisional', ots_reason: 'offline' }))]
+		});
+		assert.equal(offlineState.show, true);
+		assert.equal(offlineState.disabled, true);
+		assert.equal(offlineState.reason, 'offline');
+	});
+
 	it('retries no sooner than ten minutes, or later if the ledger asks', () => {
 		assert.equal(S.retryAt(null, NOW), NOW + 10 * 60_000);
 		assert.equal(S.retryAt({ retry_after_secs: 3600 }, NOW), NOW + HOUR);
@@ -223,5 +321,12 @@ describe('Desktop preview mock', () => {
 		} finally {
 			await h.remove_workspace({ path: added.path });
 		}
+	});
+
+	it('surfaces provisional status in UI controls and upgrades provisional proofs once eligible', async () => {
+		const app = fs.readFileSync('desktop/ui/app.js', 'utf8');
+		assert.match(app, /data-action="send-bitcoin"[^>]*>Send to Bitcoin now<\/button>/);
+		assert.match(app, /otsProvisionalText/);
+		assert.match(app, /hasEligibleProvisional/);
 	});
 });

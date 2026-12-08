@@ -50,7 +50,7 @@ describe('Desktop preview server saves and checks proofs like the other tools', 
 				assert.equal(entry.canonicalization, 'raw-bytes/v1');
 				assert.equal(files.get('proof.ots')!.subarray(33, 65).toString('hex'), digest);
 				assert.match(files.get('VERIFY.md')!.toString(), new RegExp(`ots verify -d ${digest} proof\\.ots`));
-				assert.equal(scan.history.find((h: any) => h.entry_id === entry.entry_id).stamp_digest, `sha256:${digest}`);
+				assert.equal((scan.commits ?? scan.history).find((h: any) => h.entry_id === entry.entry_id).stamp_digest, `sha256:${digest}`);
 
 				const checked = await call('verify_bundle', { bundle_path: bundle });
 				assert.equal(checked.verdict, 'incomplete', checked.details);

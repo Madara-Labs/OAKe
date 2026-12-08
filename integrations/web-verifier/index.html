@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+  <title>OAKe Offline Proof Verifier</title>
+  <style>
+    :root {
+      --bg: #f6f8f5;
+      --card: #ffffff;
+      --ink: #1b241d;
+      --muted: #526156;
+      --border: #d5dfd7;
+      --accent: #1f6f43;
+      --ok-bg: #e7f6ec;
+      --ok-fg: #14532d;
+      --warn-bg: #fef7e0;
+      --warn-fg: #7c4d03;
+      --fail-bg: #fdecec;
+      --fail-fg: #8c1d18;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1rem 4rem;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+    main { max-width: 780px; margin: 0 auto; }
+    header { margin-bottom: 1.5rem; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.65rem; letter-spacing: -0.02em; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    .privacy-pill {
+      display: inline-block;
+      margin-top: 0.65rem;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.25rem;
+    }
+    .dropzone {
+      background: var(--card);
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .dropzone.dragover { border-color: var(--accent); background: #eff7f1; }
+    .dropzone strong { display: block; margin-bottom: 0.25rem; }
+    .dropzone small { color: var(--muted); display: block; margin-bottom: 0.75rem; }
+    .dropzone input[type="file"] { max-width: 100%; font-size: 0.85rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-top: 1rem;
+    }
+    .banner {
+      padding: 0.85rem 1rem;
+      border-radius: 8px;
+      font-weight: 600;
+      margin-bottom: 1rem;
+    }
+    .banner.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .banner.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .banner.fail { background: var(--fail-bg); color: var(--fail-fg); }
+    dl {
+      display: grid;
+      grid-template-columns: 165px 1fr;
+      gap: 0.45rem 0.9rem;
+      margin: 0;
+      font-size: 0.92rem;
+    }
+    dt { color: var(--muted); font-weight: 600; }
+    dd { margin: 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+    .note {
+      margin-top: 1rem;
+      padding: 0.85rem 1rem;
+      border-radius: 8px;
+      background: #f3f6f4;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    pre {
+      background: #141b16;
+      color: #e6f0e8;
+      padding: 0.85rem 1rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>OAKe Offline Proof Verifier</h1>
+    <p class="subtitle">Inspect and verify <code>.oake.zip</code> provenance bundles for manuscripts, datasets, notebooks, and code directly in your browser.</p>
+    <span class="privacy-pill">100% Local &amp; Offline — Your files never leave this device</span>
+  </header>
+
+  <section class="grid">
+    <label class="dropzone" id="bundleZone">
+      <strong>1. Proof Bundle (.oake.zip)</strong>
+      <small>Drop a <code>.oake.zip</code> file here or click to choose</small>
+      <input type="file" id="bundleInput" accept=".zip,.oake.zip">
+    </label>
+
+    <label class="dropzone" id="artifactZone">
+      <strong>2. Original File (Optional)</strong>
+      <small>Drop the manuscript, PDF, Word doc, LaTeX, notebook, or CSV to verify an exact match</small>
+      <input type="file" id="artifactInput">
+    </label>
+  </section>
+
+  <section class="card hidden" id="resultCard">
+    <div class="banner" id="verdictBanner"></div>
+    <dl id="detailsList"></dl>
+    <div class="note" id="tsaNote"></div>
+    <pre class="hidden" id="opensslBlock"></pre>
+  </section>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const MAX_ZIP_ENTRIES = 64;
+  const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+  const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
+  const STAMP_V2 = 'OAKe-stamp/v2';
+  const STAMP_V3 = 'OAKe-stamp/v3';
+  const SPKI_ED25519_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+  const OTS_MAGIC = new Uint8Array([
+    0x00, 0x4f, 0x70, 0x65, 0x6e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70, 0x73, 0x00,
+    0x00, 0x50, 0x72, 0x6f, 0x6f, 0x66, 0x00, 0xbf, 0x89, 0xe2, 0xe8, 0x84, 0xe8, 0x92, 0x94
+  ]);
+
+  let currentBundleFile = null;
+  let currentArtifactFile = null;
+
+  const bundleInput = document.getElementById('bundleInput');
+  const artifactInput = document.getElementById('artifactInput');
+  const bundleZone = document.getElementById('bundleZone');
+  const artifactZone = document.getElementById('artifactZone');
+  const resultCard = document.getElementById('resultCard');
+  const verdictBanner = document.getElementById('verdictBanner');
+  const detailsList = document.getElementById('detailsList');
+  const tsaNote = document.getElementById('tsaNote');
+  const opensslBlock = document.getElementById('opensslBlock');
+
+  function toHex(bytes) {
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function fromHex(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  async function sha256Bytes(data) {
+    const buf = data instanceof Uint8Array ? data : new TextEncoder().encode(String(data));
+    const hash = await crypto.subtle.digest('SHA-256', buf);
+    return new Uint8Array(hash);
+  }
+
+  async function sha256Hex(data) {
+    return toHex(await sha256Bytes(data));
+  }
+
+  function sanitizeZipPath(name) {
+    const norm = name.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm || norm.includes('\0')) throw new Error('Invalid ZIP entry name');
+    const segs = norm.split('/');
+    if (segs.some((s) => s === '.' || s === '..')) throw new Error('Unsafe ZIP path traversal');
+    return norm;
+  }
+
+  async function inflateRawLimited(compressed, maxBytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('This browser does not support DecompressionStream("deflate-raw"). Use Chrome, Firefox, Safari, or Edge.');
+    }
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    writer.write(compressed);
+    writer.close();
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { reader.cancel(); } catch {}
+        throw new Error('Proof bundle exceeds safe size limits');
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+
+  async function readZipEntries(arrayBuffer) {
+    const bytes = new Uint8Array(arrayBuffer);
+    const view = new DataView(arrayBuffer);
+    let eocd = -1;
+    const minOff = Math.max(0, bytes.length - 65557);
+    for (let i = bytes.length - 22; i >= minOff; i--) {
+      if (view.getUint32(i, true) === 0x06054b50) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd === -1) throw new Error('Invalid ZIP archive: End of Central Directory not found');
+
+    const totalEntries = view.getUint16(eocd + 10, true);
+    const cdOffset = view.getUint32(eocd + 16, true);
+    if (totalEntries > MAX_ZIP_ENTRIES) throw new Error('Proof bundle has too many files');
+
+    const files = new Map();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let pos = cdOffset;
+
+    for (let i = 0; i < totalEntries; i++) {
+      if (pos + 46 > bytes.length || view.getUint32(pos, true) !== 0x02014b50) {
+        throw new Error('Corrupt ZIP central directory');
+      }
+      const method = view.getUint16(pos + 10, true);
+      const compSize = view.getUint32(pos + 20, true);
+      const fnLen = view.getUint16(pos + 28, true);
+      const extraLen = view.getUint16(pos + 30, true);
+      const commentLen = view.getUint16(pos + 32, true);
+      const lfhOffset = view.getUint32(pos + 42, true);
+      const filename = sanitizeZipPath(decoder.decode(bytes.subarray(pos + 46, pos + 46 + fnLen)));
+
+      if (lfhOffset + 30 > bytes.length || view.getUint32(lfhOffset, true) !== 0x04034b50) {
+        throw new Error('Bad ZIP local header');
+      }
+      const lfhFnLen = view.getUint16(lfhOffset + 26, true);
+      const lfhExtraLen = view.getUint16(lfhOffset + 28, true);
+      const dataStart = lfhOffset + 30 + lfhFnLen + lfhExtraLen;
+      const compData = bytes.subarray(dataStart, dataStart + compSize);
+      const limit = Math.min(MAX_ENTRY_BYTES, MAX_TOTAL_BYTES - totalBytes);
+
+      let content;
+      if (method === 0) {
+        if (compData.byteLength > limit) throw new Error('Proof bundle exceeds safe size limits');
+        content = compData.slice();
+      } else if (method === 8) {
+        content = await inflateRawLimited(compData, limit);
+      } else {
+        throw new Error(`Unsupported ZIP compression method ${method}`);
+      }
+      totalBytes += content.byteLength;
+      files.set(filename, content);
+      pos += 46 + fnLen + extraLen + commentLen;
+    }
+    return files;
+  }
+
+  async function canonicalizeAndHash(bytes, method) {
+    if (method === 'raw-bytes/v1') {
+      return `sha256:${await sha256Hex(bytes)}`;
+    }
+    if (method === 'text-normalized/v1') {
+      const text = new TextDecoder('utf-8').decode(bytes);
+      const norm = text
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((line) => line.replace(/[ \t]+$/, ''))
+        .join('\n');
+      return `sha256:${await sha256Hex(norm)}`;
+    }
+    if (method === 'ipynb-cells/v1') {
+      const parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+      const cells = Array.isArray(parsed?.cells) ? parsed.cells : [];
+      const digests = [];
+      for (const cell of cells) {
+        const cellType = typeof cell?.cell_type === 'string' ? cell.cell_type : 'unknown';
+        const src = Array.isArray(cell?.source)
+          ? cell.source.join('')
+          : typeof cell?.source === 'string'
+            ? cell.source
+            : '';
+        digests.push(await sha256Bytes(`${cellType}\n${src}`));
+      }
+      const combined = new Uint8Array(digests.length * 32);
+      digests.forEach((d, idx) => combined.set(d, idx * 32));
+      return `sha256:${await sha256Hex(combined)}`;
+    }
+    throw new Error(`Unsupported canonicalization method: ${method}`);
+  }
+
+  async function computeStampedDigest(entry) {
+    if (entry.stamp === undefined) return String(entry.artifact_hash);
+    const base = `${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}|${entry.user_pubkey}|${entry.signature}`;
+    if (entry.stamp === STAMP_V2) {
+      return `sha256:${await sha256Hex(`${STAMP_V2}\n${base}`)}`;
+    }
+    if (entry.stamp === STAMP_V3) {
+      const seq = entry.chain?.sequence;
+      const prev = entry.chain?.prev_entry_hash;
+      if (!Number.isSafeInteger(seq) || seq < 1 || typeof prev !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(prev)) {
+        throw new Error('Proof is missing a valid chain position');
+      }
+      return `sha256:${await sha256Hex(`${STAMP_V3}\n${base}|${seq}|${prev}`)}`;
+    }
+    throw new Error(`Unknown timestamp version: ${entry.stamp}`);
+  }
+
+  async function verifyEd25519(entry) {
+    if (entry.user_pubkey === 'anonymous') return { signed: false, valid: true, note: 'anonymous (unsigned)' };
+    if (
+      typeof entry.user_pubkey !== 'string' ||
+      !/^ed25519:[0-9a-f]{64}$/i.test(entry.user_pubkey) ||
+      typeof entry.signature !== 'string' ||
+      !/^ed25519:[0-9a-f]{128}$/i.test(entry.signature)
+    ) {
+      return { signed: true, valid: false, note: 'INVALID format' };
+    }
+    try {
+      const rawPub = fromHex(entry.user_pubkey.slice('ed25519:'.length));
+      const spki = new Uint8Array(SPKI_ED25519_PREFIX.length + rawPub.length);
+      spki.set(SPKI_ED25519_PREFIX, 0);
+      spki.set(rawPub, SPKI_ED25519_PREFIX.length);
+      const key = await crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
+      const payload = new TextEncoder().encode(`${entry.artifact_hash}|${entry.canonicalization}|${entry.client_ts}`);
+      const sig = fromHex(entry.signature.slice('ed25519:'.length));
+      const valid = await crypto.subtle.verify('Ed25519', key, sig, payload);
+      return { signed: true, valid, note: valid ? 'VALID (Ed25519)' : 'INVALID' };
+    } catch {
+      return { signed: true, valid: null, note: 'Browser lacks WebCrypto Ed25519 — verify with OAKe CLI/Desktop' };
+    }
+  }
+
+  function inspectOtsHeader(otsBytes, expectedDigest) {
+    if (!otsBytes || otsBytes.length < OTS_MAGIC.length + 34) {
+      return { present: Boolean(otsBytes), validHeader: false, digestMatches: false };
+    }
+    for (let i = 0; i < OTS_MAGIC.length; i++) {
+      if (otsBytes[i] !== OTS_MAGIC[i]) return { present: true, validHeader: false, digestMatches: false };
+    }
+    const version = otsBytes[OTS_MAGIC.length];
+    const hashOp = otsBytes[OTS_MAGIC.length + 1];
+    if (version !== 0x01 || hashOp !== 0x08) {
+      return { present: true, validHeader: false, digestMatches: false };
+    }
+    const digestHex = toHex(otsBytes.subarray(OTS_MAGIC.length + 2, OTS_MAGIC.length + 34));
+    const expectedHex = expectedDigest.replace(/^sha256:/i, '').toLowerCase();
+    return { present: true, validHeader: true, digestMatches: digestHex === expectedHex };
+  }
+
+  function addRow(label, value) {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = String(value);
+    detailsList.appendChild(dt);
+    detailsList.appendChild(dd);
+  }
+
+  async function runVerification() {
+    if (!currentBundleFile) return;
+    resultCard.classList.remove('hidden');
+    detailsList.textContent = '';
+    opensslBlock.classList.add('hidden');
+    opensslBlock.textContent = '';
+
+    try {
+      const files = await readZipEntries(await currentBundleFile.arrayBuffer());
+      const entryBytes = files.get('entry.json');
+      if (!entryBytes) throw new Error('Missing entry.json inside proof bundle');
+      const entry = JSON.parse(new TextDecoder('utf-8').decode(entryBytes));
+
+      const sig = await verifyEd25519(entry);
+      const stampDigest = await computeStampedDigest(entry);
+      const otsCheck = inspectOtsHeader(files.get('proof.ots'), stampDigest);
+      const tsrNames = Array.from(files.keys())
+        .filter((k) => k.startsWith('rfc3161/') && k.endsWith('.tsr'))
+        .sort();
+
+      let fileMatch = null;
+      if (currentArtifactFile) {
+        const artifactBytes = new Uint8Array(await currentArtifactFile.arrayBuffer());
+        const computed = await canonicalizeAndHash(artifactBytes, entry.canonicalization || 'raw-bytes/v1');
+        fileMatch = computed === entry.artifact_hash;
+      }
+
+      const failed =
+        (sig.signed && sig.valid === false) ||
+        fileMatch === false ||
+        !otsCheck.present ||
+        !otsCheck.validHeader ||
+        !otsCheck.digestMatches;
+
+      verdictBanner.className = `banner ${failed ? 'fail' : 'warn'}`;
+      if (failed) {
+        verdictBanner.textContent = 'FAILED — One or more cryptographic checks did not pass.';
+      } else if (sig.signed && sig.valid === true) {
+        verdictBanner.textContent =
+          tsrNames.length > 0
+            ? 'SIGNATURE & HASH CHECKED — Verify RFC 3161 timestamp tokens with OAKe CLI/Desktop or OpenSSL to confirm time.'
+            : 'INCOMPLETE — Signature is valid, but no RFC 3161 timestamp token is present.';
+      } else {
+        verdictBanner.textContent = 'INCOMPLETE — Local inspection completed; full verification requires OAKe CLI/Desktop.';
+      }
+
+      addRow('Entry ID', entry.entry_id || '(missing)');
+      addRow('Artifact Hash', `${entry.artifact_hash || '(missing)'} (${entry.canonicalization || 'raw-bytes/v1'})`);
+      addRow('Ed25519 Signature', sig.note);
+      addRow('Signing Key', entry.user_pubkey || '(missing)');
+      if (fileMatch !== null) {
+        addRow('Original File Match', fileMatch ? `MATCHES (${currentArtifactFile.name})` : `MISMATCH (${currentArtifactFile.name})`);
+      }
+      addRow(
+        'Stamp Binding',
+        entry.stamp === STAMP_V3
+          ? 'key + chain order (OAKe-stamp/v3)'
+          : entry.stamp === STAMP_V2
+            ? 'signing key (OAKe-stamp/v2)'
+            : 'file hash only (legacy)'
+      );
+      addRow('Stamped Digest', stampDigest);
+      addRow(
+        'proof.ots',
+        otsCheck.present
+          ? otsCheck.validHeader
+            ? `header OK, digest ${otsCheck.digestMatches ? 'OK' : 'MISMATCH'}`
+            : 'INVALID OTS header'
+          : 'MISSING'
+      );
+      addRow('RFC 3161 Tokens', tsrNames.length > 0 ? tsrNames.join(', ') : 'none');
+
+      const safeTsr = tsrNames.find((n) => /^rfc3161\/[A-Za-z0-9._-]+\.tsr$/.test(n));
+      const digestHex = stampDigest.replace(/^sha256:/i, '').toLowerCase();
+      tsaNote.textContent =
+        'Browsers cannot verify X.509 RFC 3161 CMS timestamp tokens natively. For full offline timestamp verification, run OAKe Desktop, `oake verify <bundle> --offline`, or the OpenSSL command below:';
+      if (safeTsr && /^[0-9a-f]{64}$/.test(digestHex)) {
+        opensslBlock.textContent =
+          `unzip -o proof.oake.zip "${safeTsr}"\n` +
+          `openssl ts -verify -digest "${digestHex}" -in "${safeTsr}" -CAfile tsa-roots.pem`;
+        opensslBlock.classList.remove('hidden');
+      }
+    } catch (err) {
+      verdictBanner.className = 'banner fail';
+      verdictBanner.textContent = `FAILED — ${err instanceof Error ? err.message : String(err)}`;
+      tsaNote.textContent = '';
+    }
+  }
+
+  function wireDropzone(zone, input, onFile) {
+    input.addEventListener('change', () => {
+      if (input.files && input.files[0]) {
+        onFile(input.files[0]);
+        runVerification();
+      }
+    });
+    zone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      zone.classList.add('dragover');
+    });
+    zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
+    zone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      zone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        onFile(file);
+        runVerification();
+      }
+    });
+  }
+
+  wireDropzone(bundleZone, bundleInput, (f) => { currentBundleFile = f; });
+  wireDropzone(artifactZone, artifactInput, (f) => { currentArtifactFile = f; });
+})();
+</script>
+</body>
+</html>

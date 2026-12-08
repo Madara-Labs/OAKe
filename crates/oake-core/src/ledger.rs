@@ -49,9 +49,16 @@ pub fn record_url(endpoint: &str, seq: u64) -> String {
 }
 
 pub(crate) fn http_client() -> Result<Client, String> {
-    Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(LEDGER_TIMEOUT_SECS))
-        .redirect(Policy::none())
+        .redirect(Policy::none());
+    if std::env::var("OAKE_LEDGER")
+        .ok()
+        .is_some_and(|v| v.trim().starts_with("http://127.0.0.1") || v.trim().starts_with("http://localhost"))
+    {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
@@ -285,36 +292,38 @@ pub(crate) fn fetch_record(client: &Client, endpoint: &str, seq: u64) -> Result<
 }
 
 // ============================================================================
-// Bitcoin (OpenTimestamps) upgrade, same steps as `oake upgrade` in cli/oake.mjs
+// Bitcoin (OpenTimestamps) upgrade shared by both `oake upgrade` and Desktop sync.
 // ============================================================================
 
 /// Addresses inside `.ots` files are untrusted: only calendars from our own list are contacted.
-fn known_calendar(uri: &str) -> Option<&'static str> {
+pub(crate) fn known_calendar(uri: &str) -> Option<&'static str> {
     let rest = uri.trim().strip_prefix("https://")?;
     let host = rest.split('/').next()?;
     OTS_CALENDARS.iter().find(|(_, h)| *h == host).map(|(url, _)| *url)
 }
 
-enum PollOutcome {
+pub(crate) enum PollOutcome {
     Upgraded(Vec<u8>),
     Pending,
-    Skipped,
+    RateLimited(u64),
+    Error(String),
 }
 
-fn poll_calendar(client: &Client, oake_home: &Path, base_url: &str, commitment_hex: &str) -> PollOutcome {
+pub(crate) fn poll_calendar(client: &Client, oake_home: &Path, base_url: &str, commitment_hex: &str) -> PollOutcome {
     let mut guard = load_ots_rate_guard(oake_home);
     let now = now_ms();
     let key = commitment_hex.to_ascii_lowercase();
     if let Some(last) = guard.last_poll_by_commitment.get(&key) {
-        if now.saturating_sub(*last) < OTS_MIN_POLL_INTERVAL_MS {
+        let elapsed = now.saturating_sub(*last);
+        if elapsed < OTS_MIN_POLL_INTERVAL_MS {
             guard.blocked_poll_floods += 1;
             save_ots_rate_guard(oake_home, &guard);
-            return PollOutcome::Skipped;
+            return PollOutcome::RateLimited(OTS_MIN_POLL_INTERVAL_MS - elapsed);
         }
     }
     let host_state = guard.host_backoffs.get(base_url).cloned().unwrap_or_default();
     if host_state.backoff_until_ms > now {
-        return PollOutcome::Skipped;
+        return PollOutcome::RateLimited(host_state.backoff_until_ms - now);
     }
     guard.last_poll_by_commitment.insert(key.clone(), now);
     guard.total_http_gets += 1;
@@ -342,14 +351,15 @@ fn poll_calendar(client: &Client, oake_home: &Path, base_url: &str, commitment_h
             PollOutcome::Pending
         }
         Ok(resp) => {
-            state.last_status = Some(resp.status().as_u16());
+            let status = resp.status().as_u16();
+            state.last_status = Some(status);
             state.backoff_until_ms = now + OTS_CIRCUIT_BREAKER_MS;
-            PollOutcome::Skipped
+            PollOutcome::Error(format!("HTTP {}", status))
         }
-        Err(_) => {
+        Err(e) => {
             state.last_status = None;
             state.backoff_until_ms = now + OTS_CIRCUIT_BREAKER_MS;
-            PollOutcome::Skipped
+            PollOutcome::Error(e.to_string())
         }
     };
     guard.host_backoffs.insert(base_url.to_string(), state);
@@ -382,10 +392,17 @@ pub(crate) fn splice_upgrade(ots: &[u8], commitment_hex: &str, upgrade: &[u8]) -
 /// What `upgrade_bundle` did to a proof file.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UpgradeResult {
-    /// Nothing to do yet (still waiting, or a cooldown is running).
+    /// Nothing to do yet (still waiting for Bitcoin confirmation).
     Unchanged,
     /// The proof file was rewritten; carries the new OTS status.
     Rewritten(String),
+    /// A provisional proof couldn't be submitted to an OTS calendar yet.
+    Blocked {
+        reason: String,
+        retry_after_secs: Option<u64>,
+        retry_until_ms: Option<u64>,
+        error: Option<String>,
+    },
 }
 
 /// Moves a proof's Bitcoin part forward: a provisional proof is sent to a calendar, a
@@ -426,7 +443,30 @@ pub(crate) fn upgrade_bundle(
                     }
                     (blob, "pending")
                 }
-                _ => return Ok(UpgradeResult::Unchanged),
+                OtsSubmitOutcome::RateLimited { retry_after_ms, retry_until_ms } => {
+                    return Ok(UpgradeResult::Blocked {
+                        reason: "cooldown".to_string(),
+                        retry_after_secs: Some(retry_after_ms.div_ceil(1000)),
+                        retry_until_ms: Some(retry_until_ms),
+                        error: None,
+                    });
+                }
+                OtsSubmitOutcome::CalendarBackoff { retry_after_ms, retry_until_ms } => {
+                    return Ok(UpgradeResult::Blocked {
+                        reason: "calendar_backoff".to_string(),
+                        retry_after_secs: Some(retry_after_ms.div_ceil(1000)),
+                        retry_until_ms: Some(retry_until_ms),
+                        error: None,
+                    });
+                }
+                OtsSubmitOutcome::Failed { error, retry_until_ms } => {
+                    return Ok(UpgradeResult::Blocked {
+                        reason: "calendar_unreachable".to_string(),
+                        retry_after_secs: retry_until_ms.map(|u| u.saturating_sub(now_ms()).div_ceil(1000)),
+                        retry_until_ms,
+                        error: Some(error),
+                    });
+                }
             }
         }
         "pending" => {

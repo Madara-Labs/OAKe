@@ -2352,7 +2352,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "oake-desktop"
+name = "oake-cli"
+version = "0.1.2"
+dependencies = [
+ "oake-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oake-core"
 version = "0.1.2"
 dependencies = [
  "chrono",
@@ -2366,13 +2375,22 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zip 2.6.1",
+]
+
+[[package]]
+name = "oake-desktop"
+version = "0.1.2"
+dependencies = [
+ "oake-core",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
- "tempfile",
- "windows-sys 0.61.2",
- "zip 2.6.1",
 ]
 
 [[package]]
