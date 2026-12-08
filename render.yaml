@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: oake-github-app
+    runtime: docker
+    dockerfilePath: ./github-app/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: OAKE_APP_BASE_URL
+        sync: false
+      - key: GITHUB_APP_ID
+        sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
+      - key: GITHUB_PRIVATE_KEY
+        sync: false

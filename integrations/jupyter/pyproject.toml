@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oake-jupyter"
+version = "0.1.2"
+description = "OAKe local-first cryptographic provenance magic and canonical hashing for JupyterLab, Jupyter Notebook, and Google Colab"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Madara Labs" }]
+keywords = ["provenance", "timestamp", "jupyter", "colab", "reproducibility", "rfc3161", "oake"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: Jupyter",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Homepage = "https://github.com/Madara-Labs/OAKe"
+Repository = "https://github.com/Madara-Labs/OAKe"
+
+[tool.setuptools]
+py-modules = ["oake_magic"]

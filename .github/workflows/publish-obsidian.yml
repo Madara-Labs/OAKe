@@ -1,0 +1,58 @@
+name: Package Obsidian Plugin
+
+on:
+  release:
+    types:
+      - published
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to attach plugin zip to"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to checkout"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package Obsidian Plugin
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Validate and package Obsidian plugin
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("integrations/obsidian/manifest.json", "utf8"));
+            if (m.id !== "oake-provenance" || !m.version) process.exit(1);
+          '
+          mkdir -p dist-obsidian
+          (cd integrations/obsidian && zip -q ../../dist-obsidian/oake-obsidian-plugin.zip manifest.json main.js versions.json README.md)
+          ls -la dist-obsidian
+
+      - name: Upload Obsidian plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oake-obsidian-plugin
+          path: dist-obsidian/oake-obsidian-plugin.zip
+
+      - name: Attach Obsidian plugin archive to GitHub Release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "${RELEASE_TAG}" dist-obsidian/oake-obsidian-plugin.zip --clobber

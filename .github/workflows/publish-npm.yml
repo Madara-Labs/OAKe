@@ -1,0 +1,71 @@
+name: Publish npm Package
+
+on:
+  release:
+    types:
+      - published
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to checkout"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run npm pack and publish --dry-run without publishing to npm"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish @madara-labs/oake
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Run CLI test suite
+        run: npm test
+
+      - name: Inspect npm tarball contents
+        run: npm pack --dry-run
+
+      - name: Publish dry-run
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm publish --dry-run --access public
+
+      - name: Publish to npm with provenance
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "Skipped npm publish: NPM_TOKEN secret is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npm publish --provenance --access public

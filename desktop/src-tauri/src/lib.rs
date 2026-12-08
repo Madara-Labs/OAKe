@@ -1,16 +1,16 @@
-mod oake_core;
 mod updates;
-#[cfg(windows)]
-mod win_tsr;
-mod snapshot;
 
+use oake_core::snapshot::{
+    self, FolderPriorProofs, FolderSettings, ReplayExportResult, ReplayVerifyResult,
+    RestoreResult, SnapshotAnchorResult, SnapshotChanges, SnapshotResult, SnapshotSummary,
+    SyncResult,
+};
 use oake_core::{
     AnchorBatchResult, BundleVerifyResult, IdentityInfo, PushSummary, WorkspaceScanResult,
     WorkspaceSummary,
 };
-use snapshot::{
-    FolderSettings, SyncResult, ReplayExportResult, ReplayVerifyResult, RestoreResult, SnapshotAnchorResult, SnapshotChanges,
-    SnapshotResult, SnapshotSummary,
+use snapshot::replay::{
+    ReplayFileInspection, ReplayRehashResult, ReplaySessionInfo, ReplayStateDetail,
 };
 
 /// Run blocking/network OAKe work on a dedicated OS thread outside the Tokio runtime
@@ -129,6 +129,49 @@ async fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String
 }
 
 #[tauri::command]
+async fn open_replay(source_kind: String, path: String) -> Result<ReplaySessionInfo, String> {
+    run_on_worker_thread(move || snapshot::replay::open_replay(source_kind, path)).await
+}
+
+#[tauri::command]
+async fn close_replay(session_id: String) -> Result<(), String> {
+    run_on_worker_thread(move || snapshot::replay::close_replay(session_id)).await
+}
+
+#[tauri::command]
+async fn replay_rehash(
+    session_id: String,
+    sequence: Option<u64>,
+) -> Result<ReplayRehashResult, String> {
+    run_on_worker_thread(move || snapshot::replay::replay_rehash(session_id, sequence)).await
+}
+
+#[tauri::command]
+async fn replay_state(session_id: String, sequence: u64) -> Result<ReplayStateDetail, String> {
+    run_on_worker_thread(move || snapshot::replay::replay_state(session_id, sequence)).await
+}
+
+#[tauri::command]
+async fn replay_file_diff(
+    session_id: String,
+    sequence: u64,
+    file_path: String,
+) -> Result<ReplayFileInspection, String> {
+    run_on_worker_thread(move || snapshot::replay::replay_file_diff(session_id, sequence, file_path))
+        .await
+}
+
+#[tauri::command]
+async fn replay_restore(
+    session_id: String,
+    sequence: u64,
+    destination: String,
+) -> Result<RestoreResult, String> {
+    run_on_worker_thread(move || snapshot::replay::replay_restore(session_id, sequence, destination))
+        .await
+}
+
+#[tauri::command]
 async fn folder_settings(path: String) -> Result<FolderSettings, String> {
     run_on_worker_thread(move || snapshot::folder_settings(path)).await
 }
@@ -136,6 +179,11 @@ async fn folder_settings(path: String) -> Result<FolderSettings, String> {
 #[tauri::command]
 async fn set_folder_publish(path: String, publish: bool) -> Result<FolderSettings, String> {
     run_on_worker_thread(move || snapshot::set_folder_publish(path, publish)).await
+}
+
+#[tauri::command]
+async fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String> {
+    run_on_worker_thread(move || snapshot::inspect_folder_proofs(path)).await
 }
 
 #[tauri::command]
@@ -191,8 +239,15 @@ pub fn run() {
             restore_snapshot,
             export_replay,
             verify_replay,
+            open_replay,
+            close_replay,
+            replay_rehash,
+            replay_state,
+            replay_file_diff,
+            replay_restore,
             folder_settings,
             set_folder_publish,
+            inspect_folder_proofs,
             sync_proofs,
             open_public_record,
         ])

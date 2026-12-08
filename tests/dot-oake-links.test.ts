@@ -9,13 +9,14 @@ import path from 'node:path';
 // a link planted there: not to append to or overwrite another file, not to write proofs
 // into another folder, and not to read a device that never ends.
 
-const CLI = path.resolve('cli/oake.mjs');
+import { getOakeBin } from './helpers/oake-bin.ts';
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-links-'));
 const home = path.join(root, 'home');
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 function run(dir: string, ...args: string[]) {
-	return spawnSync(process.execPath, [CLI, ...args, '--dir', dir], {
+	return spawnSync(getOakeBin(), [...args, '--dir', dir], {
 		cwd: dir,
 		env: { ...process.env, OAKE_HOME: home },
 		encoding: 'utf8',

@@ -8,14 +8,37 @@
     "type": "git",
     "url": "https://github.com/Madara-Labs/OAKe.git"
   },
+  "homepage": "https://github.com/Madara-Labs/OAKe#readme",
+  "keywords": [
+    "provenance",
+    "attestation",
+    "timestamp",
+    "rfc3161",
+    "opentimestamps",
+    "ed25519",
+    "research",
+    "oake"
+  ],
+  "files": [
+    "scripts/oake-bin.mjs",
+    "scripts/install-bin.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
   "bin": {
-    "oake": "./cli/oake.mjs"
+    "oake": "./scripts/oake-bin.mjs"
   },
   "scripts": {
-    "oake": "node cli/oake.mjs",
+    "postinstall": "node scripts/install-bin.mjs --postinstall",
+    "oake": "node scripts/oake-bin.mjs",
+    "cli:build": "cargo build --release -p oake-cli",
+    "github-app": "node github-app/server.mjs",
     "desktop:icons": "node scripts/generate-icons.mjs",
     "desktop:preview": "node desktop/dev-server.mjs",
     "desktop:check": "node scripts/build-desktop.mjs --check",

@@ -1,0 +1,7 @@
+- id: oake-verify
+  name: Verify OAKe provenance bundles
+  description: Verify committed .oake.zip proof bundles offline (Ed25519 signature, stamp binding, and RFC 3161 timestamps)
+  entry: scripts/pre-commit-verify.sh
+  language: script
+  files: '\.oake\.zip$'
+  pass_filenames: true

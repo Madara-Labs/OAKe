@@ -1,7 +1,10 @@
 node_modules/
+target/
 desktop/src-tauri/target/
 dist/
 .oake/
 *.db
 .DS_Store
 desktop/src-tauri/gen/
+__pycache__/
+vendor/

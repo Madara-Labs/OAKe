@@ -1,0 +1,10 @@
+{
+  "id": "oake-provenance",
+  "name": "OAKe Provenance",
+  "version": "0.1.2",
+  "minAppVersion": "1.4.0",
+  "description": "Create and verify local-first cryptographic provenance proofs (Ed25519 + RFC 3161 + OpenTimestamps) for your Obsidian notes and manuscripts.",
+  "author": "Madara Labs",
+  "authorUrl": "https://github.com/Madara-Labs/OAKe",
+  "isDesktopOnly": true
+}

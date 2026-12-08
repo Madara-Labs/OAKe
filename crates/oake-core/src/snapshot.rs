@@ -11,13 +11,16 @@
 //! * Append-only: nothing here rewrites history. If a user edits the store by hand, the
 //!   hashes no longer match and replay fails, by design.
 
+use crate::ignore::IgnoreMatcher;
 use crate::oake_core::ledger::{self, LedgerProblem, LedgerRecord, UpgradeResult};
 use crate::oake_core::{
     anchor_prepared, clean_path_string, ensure_real_dir, expand_user_path, format_iso_millis, generate_ulid_at,
-    get_oake_home, load_or_create_identity_internal, normalize_rel_path, now_iso, now_ms,
-    read_limited, serialize_canonical_json, sha256_prefixed, sign_artifact_payload,
-    verify_bundle, write_atomic, PreparedFilePayload,
+    get_oake_home, load_or_create_identity_internal, normalize_rel_path, now_iso, now_ms, one_line,
+    read_existing_pubkey, read_limited, serialize_canonical_json, sha256_prefixed,
+    sign_artifact_payload, verify_bundle, write_atomic, PreparedFilePayload,
 };
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use git2::{ObjectType, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,10 +28,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::UNIX_EPOCH;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+#[path = "replay.rs"]
+pub mod replay;
 
 pub const MANIFEST_CANON: &str = "manifest/v1";
 const MANIFEST_VERSION: &str = "oake-manifest/v1";
@@ -67,12 +74,31 @@ pub struct ProofInfo {
     pub public_seq: Option<u64>,
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Bitcoin OpenTimestamps status: "provisional" | "pending" | "upgraded".
+    #[serde(default)]
+    pub ots_status: Option<String>,
+    /// Why OTS is still provisional: "offline" | "cooldown" | "calendar_backoff" | "calendar_unreachable".
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    /// Epoch milliseconds when OTS cooldown or calendar backoff ends.
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    /// Last OTS submission error when `ots_reason == "calendar_unreachable"`.
+    #[serde(default)]
+    pub ots_error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FolderSettings {
     /// `None` until the user chooses. Undecided folders are never published.
     pub publish: Option<bool>,
+    /// Whether `.gitignore` rules are respected when snapshotting (default: true).
+    #[serde(default = "default_true")]
+    pub respect_gitignore: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +111,21 @@ pub struct SyncResult {
     /// Why publishing stopped, if it did. The rest is retried on the next call.
     pub problem: Option<LedgerProblem>,
     pub ledger: String,
+    /// Provisional proofs that were submitted to an OTS calendar during this call.
+    #[serde(default)]
+    pub ots_submitted: usize,
+    /// Timestamped proofs still provisional (not yet sent to any OTS calendar).
+    #[serde(default)]
+    pub provisional: usize,
+    /// Why a provisional OTS submission was skipped/blocked, if any.
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    #[serde(default)]
+    pub ots_retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    #[serde(default)]
+    pub ots_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +164,18 @@ pub struct SnapshotAnchorResult {
     pub covers_snapshots: usize,
     pub ots_status: String,
     pub tsas: Vec<String>,
+    #[serde(default)]
+    pub ots_reason: Option<String>,
+    #[serde(default)]
+    pub ots_rate_limited: bool,
+    #[serde(default)]
+    pub ots_retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub ots_retry_until_ms: Option<u64>,
+    #[serde(default)]
+    pub ots_error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +205,39 @@ pub struct ReplayVerifyResult {
     pub ok: bool,
     pub snapshots: Vec<ReplaySnapshotCheck>,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriorProofEntry {
+    pub entry_id: String,
+    /// "snapshot" (manifest/v1 folder proof) or "file" (single-file proof).
+    pub kind: String,
+    pub captured_at: String,
+    pub artifact_hash: String,
+    pub signed_by_this_device: bool,
+    pub tsa_verified_count: usize,
+    /// "timestamped" when at least one RFC 3161 TSA token checked out; otherwise "saved".
+    /// Never "confirmed" from a local proof file.
+    pub proof_state: String,
+    pub in_current_store: bool,
+    pub bundle_file: String,
+    pub bundle_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderPriorProofs {
+    pub found: bool,
+    pub verified_count: usize,
+    pub earlier_count: usize,
+    pub snapshot_proof_count: usize,
+    pub file_proof_count: usize,
+    pub owned_by_this_device: bool,
+    pub other_key_count: usize,
+    pub unverified_count: usize,
+    pub earliest_at: Option<String>,
+    pub latest_at: Option<String>,
+    pub has_local_store: bool,
+    pub proofs: Vec<PriorProofEntry>,
 }
 
 // ============================================================================
@@ -216,6 +302,15 @@ struct TrustedAnchor {
     /// Tokens whose signature was checked. `None` for anchors made before this was recorded.
     #[serde(default)]
     tsa_checked: Option<usize>,
+    /// Why OTS is still provisional: "offline" | "cooldown" | "calendar_backoff" | "calendar_unreachable".
+    #[serde(default)]
+    ots_reason: Option<String>,
+    /// Epoch ms when cooldown or calendar backoff ends.
+    #[serde(default)]
+    ots_retry_until_ms: Option<u64>,
+    /// Last OTS submission error when `ots_reason == "calendar_unreachable"`.
+    #[serde(default)]
+    ots_error: Option<String>,
 }
 
 /// A proof published to a ledger, as this computer recorded it. The last line per
@@ -453,7 +548,10 @@ fn read_settings(store: &Store) -> FolderSettings {
     fs::read(store.dir.join("settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(FolderSettings { publish: None })
+        .unwrap_or(FolderSettings {
+            publish: None,
+            respect_gitignore: true,
+        })
 }
 
 fn manifest_path(store: &Store, sequence: u64) -> PathBuf {
@@ -495,16 +593,117 @@ struct ScannedFile {
     oid: Oid,
 }
 
-fn is_junk_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".oake" | "node_modules" | "__pycache__" | ".venv")
+fn is_already_compressed(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "heic"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "aac"
+            | "ogg"
+            | "flac"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "br"
+            | "pdf"
+            | "rlib"
+            | "rmeta"
+            | "crate"
+            | "wasm"
+            | "jar"
+            | "whl"
+            | "parquet"
+            | "dmg"
+            | "pkg"
+            | "ico"
+            | "icns"
+            | "woff"
+            | "woff2"
+            | "safetensors"
+            | "onnx"
+            | "pt"
+            | "pth"
+            | "ckpt"
+            | "sqlite"
+            | "db"
+    )
 }
 
-fn is_junk_file(name: &str) -> bool {
-    name == ".DS_Store"
-        || name == "Thumbs.db"
-        || name.starts_with("~$")
-        || name.starts_with(".~lock.")
-        || name.ends_with(".tmp")
+static LOOSE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes a standard git loose blob (`blob <len>\0<bytes>`) using adaptive zlib compression:
+/// level 0 (store) for already-compressed/binary formats and level 1 (fast deflate) for text.
+/// Safe to invoke concurrently across worker threads; deduplicates by content OID.
+fn write_loose_blob_adaptive(
+    git_dir: &Path,
+    data: &[u8],
+    rel: &str,
+    seen_oids: &Mutex<HashSet<Oid>>,
+) -> Result<Oid, String> {
+    let oid = Oid::hash_object(ObjectType::Blob, data).map_err(ge)?;
+    {
+        let mut seen = seen_oids.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.insert(oid) {
+            return Ok(oid);
+        }
+    }
+
+    let hex_oid = oid.to_string();
+    let obj_dir = git_dir.join("objects").join(&hex_oid[..2]);
+    let obj_path = obj_dir.join(&hex_oid[2..]);
+    if obj_path.exists() {
+        return Ok(oid);
+    }
+
+    fs::create_dir_all(&obj_dir)
+        .map_err(|e| format!("Failed to create {}: {}", obj_dir.display(), e))?;
+
+    let level = if is_already_compressed(rel) {
+        Compression::none()
+    } else {
+        Compression::fast()
+    };
+    let header = format!("blob {}\0", data.len());
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(data.len().min(65_536) + 32), level);
+    enc.write_all(header.as_bytes())
+        .map_err(|e| format!("Snapshot compression error: {}", e))?;
+    enc.write_all(data)
+        .map_err(|e| format!("Snapshot compression error: {}", e))?;
+    let compressed = enc
+        .finish()
+        .map_err(|e| format!("Snapshot compression error: {}", e))?;
+
+    let seq = LOOSE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = obj_dir.join(format!("tmp_oake_{}_{}", seq, &hex_oid[2..]));
+    fs::write(&tmp, &compressed)
+        .map_err(|e| format!("Failed to write snapshot object {}: {}", tmp.display(), e))?;
+    if let Err(e) = fs::rename(&tmp, &obj_path) {
+        let _ = fs::remove_file(&tmp);
+        if !obj_path.exists() {
+            return Err(format!("Failed to store snapshot object {}: {}", obj_path.display(), e));
+        }
+    }
+    Ok(oid)
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> u64 {
@@ -528,19 +727,63 @@ fn save_cache(store: &Store, cache: &HashMap<String, CacheEntry>) {
     }
 }
 
+struct PendingFile {
+    abs: PathBuf,
+    rel: String,
+    size: u64,
+    mtime: u64,
+}
+
+fn ingest_pending_file(
+    git_dir: &Path,
+    pending: &PendingFile,
+    seen_oids: &Mutex<HashSet<Oid>>,
+) -> Result<Result<(ScannedFile, CacheEntry), SkippedFile>, String> {
+    let bytes = match fs::read(&pending.abs) {
+        Ok(b) => b,
+        Err(_) => {
+            return Ok(Err(SkippedFile {
+                path: pending.rel.clone(),
+                size: pending.size,
+                reason: "unreadable".into(),
+            }));
+        }
+    };
+    let sha = sha256_prefixed(&bytes);
+    let oid = write_loose_blob_adaptive(git_dir, &bytes, &pending.rel, seen_oids)?;
+    let byte_len = bytes.len() as u64;
+    let entry = CacheEntry {
+        size: byte_len,
+        mtime_ns: pending.mtime,
+        sha256: sha.clone(),
+        oid: oid.to_string(),
+    };
+    let file = ScannedFile {
+        path: pending.rel.clone(),
+        sha256: sha,
+        size: byte_len,
+        oid,
+    };
+    Ok(Ok((file, entry)))
+}
+
 fn scan_folder(
     store: &Store,
     root: &Path,
 ) -> Result<(Vec<ScannedFile>, Vec<SkippedFile>), String> {
+    let settings = read_settings(store);
+    let mut matcher = IgnoreMatcher::new(root, settings.respect_gitignore);
     let mut cache = load_cache(store);
-    let mut fresh_cache: HashMap<String, CacheEntry> = HashMap::new();
+    let mut fresh_cache: HashMap<String, CacheEntry> = HashMap::with_capacity(cache.len());
     let odb = store.repo.odb().map_err(ge)?;
+    let git_dir = store.dir.join("git");
     let now_ns = now_ms().saturating_mul(1_000_000);
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut pending = Vec::new();
+    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
 
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, ancestor_ignored)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
@@ -549,16 +792,19 @@ fn scan_folder(
             let Ok(file_type) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().to_string();
             let abs = entry.path();
-            if file_type.is_dir() {
-                if !is_junk_dir(&name) {
-                    stack.push(abs);
-                }
-                continue;
-            }
-            if !file_type.is_file() || is_junk_file(&name) {
-                continue;
-            }
             let rel = normalize_rel_path(abs.strip_prefix(root).unwrap_or(&abs));
+            if file_type.is_dir() {
+                let dir_ignored = matcher.is_ignored(&rel, &name, true, ancestor_ignored);
+                if dir_ignored && matcher.can_prune_dir(&rel, &name) {
+                    continue;
+                }
+                matcher.load_dir(&abs, &rel);
+                stack.push((abs, dir_ignored));
+                continue;
+            }
+            if !file_type.is_file() || matcher.is_ignored(&rel, &name, false, ancestor_ignored) {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 skipped.push(SkippedFile { path: rel, size: 0, reason: "unreadable".into() });
                 continue;
@@ -586,23 +832,97 @@ fn scan_folder(
                     }
                 }
             }
-            let bytes = match fs::read(&abs) {
-                Ok(b) => b,
-                Err(_) => {
-                    skipped.push(SkippedFile { path: rel, size, reason: "unreadable".into() });
-                    continue;
-                }
-            };
-            let sha = sha256_prefixed(&bytes);
-            let oid = store.repo.blob(&bytes).map_err(ge)?;
-            fresh_cache.insert(
-                rel.clone(),
-                CacheEntry { size: bytes.len() as u64, mtime_ns: mtime, sha256: sha.clone(), oid: oid.to_string() },
-            );
-            files.push(ScannedFile { path: rel, sha256: sha, size: bytes.len() as u64, oid });
+            pending.push(PendingFile { abs, rel, size, mtime });
         }
     }
-    save_cache(store, &fresh_cache);
+
+    let mut cache_dirty = !cache.is_empty();
+    if !pending.is_empty() {
+        cache_dirty = true;
+        let seen_oids = Mutex::new(HashSet::with_capacity(pending.len()));
+        if pending.len() == 1 {
+            match ingest_pending_file(&git_dir, &pending[0], &seen_oids)? {
+                Ok((file, entry)) => {
+                    fresh_cache.insert(file.path.clone(), entry);
+                    files.push(file);
+                }
+                Err(skip) => skipped.push(skip),
+            }
+        } else {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(pending.len());
+            let next_idx = AtomicUsize::new(0);
+            let collected_files: Mutex<Vec<(ScannedFile, CacheEntry)>> =
+                Mutex::new(Vec::with_capacity(pending.len()));
+            let collected_skipped: Mutex<Vec<SkippedFile>> = Mutex::new(Vec::new());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+            std::thread::scope(|s| {
+                for _ in 0..num_threads {
+                    let pending = &pending;
+                    let git_dir = &git_dir;
+                    let seen_oids = &seen_oids;
+                    let next_idx = &next_idx;
+                    let collected_files = &collected_files;
+                    let collected_skipped = &collected_skipped;
+                    let first_err = &first_err;
+                    s.spawn(move || {
+                        let mut local_files = Vec::new();
+                        let mut local_skipped = Vec::new();
+                        loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= pending.len() {
+                                break;
+                            }
+                            match ingest_pending_file(git_dir, &pending[idx], seen_oids) {
+                                Ok(Ok(pair)) => local_files.push(pair),
+                                Ok(Err(skip)) => local_skipped.push(skip),
+                                Err(err) => {
+                                    let mut slot =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if !local_files.is_empty() {
+                            collected_files
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_files);
+                        }
+                        if !local_skipped.is_empty() {
+                            collected_skipped
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_skipped);
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
+            for (file, entry) in collected_files.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                fresh_cache.insert(file.path.clone(), entry);
+                files.push(file);
+            }
+            skipped.extend(collected_skipped.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    if cache_dirty {
+        save_cache(store, &fresh_cache);
+    }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((files, skipped))
@@ -738,6 +1058,29 @@ fn proof_infos(
                 let state = proof_state_of(a, p);
                 let confirmed = state == "confirmed";
                 let ledger = p.and_then(|p| p.ledger.as_ref());
+                let effective_ots = if confirmed {
+                    "upgraded".to_string()
+                } else {
+                    let mut best = a.ots_status.as_str();
+                    if let Some(sent) = p.map(|p| p.sent_ots_status.as_str()) {
+                        if ots_rank(sent) > ots_rank(best) {
+                            best = sent;
+                        }
+                    }
+                    if let Some(led) = ledger.and_then(|r| r.ots_status.as_deref()) {
+                        if ots_rank(led) > ots_rank(best) {
+                            best = led;
+                        }
+                    }
+                    if best == "upgraded" {
+                        "pending".to_string()
+                    } else if best.is_empty() {
+                        "provisional".to_string()
+                    } else {
+                        best.to_string()
+                    }
+                };
+                let is_provisional = effective_ots == "provisional";
                 ProofInfo {
                     state: state.to_string(),
                     anchor_entry_id: Some(a.entry_id.clone()),
@@ -750,6 +1093,10 @@ fn proof_infos(
                         (Some(p), Some(e)) => Some(ledger::record_url(e, p.seq)),
                         _ => None,
                     },
+                    ots_status: Some(effective_ots),
+                    ots_reason: if is_provisional { a.ots_reason.clone() } else { None },
+                    ots_retry_until_ms: if is_provisional { a.ots_retry_until_ms } else { None },
+                    ots_error: if is_provisional { a.ots_error.clone() } else { None },
                 }
             }
             None => saved_proof(),
@@ -785,6 +1132,10 @@ fn saved_proof() -> ProofInfo {
         btc_time: None,
         public_seq: None,
         public_url: None,
+        ots_status: None,
+        ots_reason: None,
+        ots_retry_until_ms: None,
+        ots_error: None,
     }
 }
 
@@ -946,6 +1297,12 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
             covers_snapshots: 0,
             ots_status: String::new(),
             tsas: Vec::new(),
+            ots_reason: None,
+            ots_rate_limited: false,
+            ots_retry_after_secs: None,
+            ots_retry_until_ms: None,
+            ots_error: None,
+            warnings: Vec::new(),
         });
     }
     let last_anchored_seq = rows
@@ -972,6 +1329,7 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     let batch = anchor_prepared(&root, clean_path_string(&root), repo_name, vec![payload], Some(note), offline)?;
     let entry = batch.entries.first();
     if let Some(e) = entry {
+        let is_provisional = e.ots_status == "provisional";
         let mut anchor = TrustedAnchor {
             manifest_hash: head.manifest_hash.clone(),
             entry_id: e.entry_id.clone(),
@@ -980,6 +1338,9 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
             tsa_count: e.tsa_count,
             ots_status: e.ots_status.clone(),
             tsa_checked: None,
+            ots_reason: if is_provisional { batch.ots_reason.clone() } else { None },
+            ots_retry_until_ms: if is_provisional { batch.ots_retry_until_ms } else { None },
+            ots_error: if is_provisional { batch.ots_error.clone() } else { None },
         };
         anchor.tsa_checked = Some(checked_tokens(&root, &anchor));
         append_trusted_anchor(&store, &anchor)?;
@@ -991,6 +1352,12 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
         covers_snapshots: covers,
         ots_status: entry.map(|e| e.ots_status.clone()).unwrap_or_default(),
         tsas: entry.map(|e| e.tsas.clone()).unwrap_or_default(),
+        ots_reason: batch.ots_reason,
+        ots_rate_limited: batch.ots_rate_limited,
+        ots_retry_after_secs: batch.ots_retry_after_secs,
+        ots_retry_until_ms: batch.ots_retry_until_ms,
+        ots_error: batch.ots_error,
+        warnings: batch.warnings,
     })
 }
 
@@ -1016,12 +1383,238 @@ pub fn folder_settings(path: String) -> Result<FolderSettings, String> {
 pub fn set_folder_publish(path: String, publish: bool) -> Result<FolderSettings, String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
     let store = open_store(&workspace_root(&path)?)?;
-    let settings = FolderSettings { publish: Some(publish) };
+    let mut settings = read_settings(&store);
+    settings.publish = Some(publish);
     write_atomic(
         &store.dir.join("settings.json"),
         serde_json::to_string(&settings).map_err(|e| e.to_string())?.as_bytes(),
     )?;
     Ok(settings)
+}
+
+pub fn set_folder_respect_gitignore(
+    path: String,
+    respect_gitignore: bool,
+) -> Result<FolderSettings, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let store = open_store(&workspace_root(&path)?)?;
+    let mut settings = read_settings(&store);
+    settings.respect_gitignore = respect_gitignore;
+    write_atomic(
+        &store.dir.join("settings.json"),
+        serde_json::to_string(&settings).map_err(|e| e.to_string())?.as_bytes(),
+    )?;
+    Ok(settings)
+}
+
+const MAX_PRIOR_PROOF_FILES: usize = 500;
+
+/// Read-only lookup for an existing store belonging to `root` in `OAKE_HOME` without creating
+/// any files or directories.
+fn existing_store_dir(root: &Path) -> Option<PathBuf> {
+    let repos = get_oake_home().ok()?.join("repos");
+    if !repos.is_dir() {
+        return None;
+    }
+    let root_str = root.to_string_lossy().to_string();
+    if let Some(id) = read_repo_id(root) {
+        let dir = repos.join(&id);
+        if let Ok(owner) = fs::read_to_string(dir.join("root")) {
+            if owner == root_str
+                || read_repo_id(Path::new(&owner)).as_deref() != Some(id.as_str())
+            {
+                return Some(dir);
+            }
+        }
+    }
+    find_store_by_root(&repos, &root_str).map(|id| repos.join(id))
+}
+
+/// Cryptographically inspects `.oake/proofs/*.oake.zip` inside a folder without trusting
+/// `.oake/index.jsonl` and without mutating the folder or `OAKE_HOME`.
+///
+/// Only bundles whose Ed25519 signature checks out (and whose verdict is not "failed") are
+/// reported as verified proofs. Timestamp state is strictly "timestamped" (when at least one
+/// RFC 3161 TSA token passes signature & digest verification) or "saved" — Bitcoin confirmation
+/// is never claimed from a local file.
+pub fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String> {
+    let root = workspace_root(&path)?;
+
+    // Read current store's known anchor entry IDs (read-only, under STORE_LOCK briefly).
+    let (has_local_store, current_entry_ids) = {
+        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        if let Some(store_dir) = existing_store_dir(&root) {
+            let has_snaps = store_dir.join("snapshots.jsonl").is_file();
+            let mut ids = HashSet::new();
+            if let Ok(raw) = fs::read_to_string(store_dir.join("anchors.jsonl")) {
+                for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(a) = serde_json::from_str::<TrustedAnchor>(line) {
+                        ids.insert(a.entry_id);
+                    }
+                }
+            }
+            (has_snaps, ids)
+        } else {
+            (false, HashSet::new())
+        }
+    };
+
+    let empty = FolderPriorProofs {
+        found: false,
+        verified_count: 0,
+        earlier_count: 0,
+        snapshot_proof_count: 0,
+        file_proof_count: 0,
+        owned_by_this_device: false,
+        other_key_count: 0,
+        unverified_count: 0,
+        earliest_at: None,
+        latest_at: None,
+        has_local_store,
+        proofs: Vec::new(),
+    };
+
+    // Symlink-confined check of `<root>/.oake/proofs`.
+    let oake_dir = root.join(".oake");
+    let proofs_dir = oake_dir.join("proofs");
+    let is_real_dir = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    if !is_real_dir(&oake_dir) || !is_real_dir(&proofs_dir) {
+        return Ok(empty);
+    }
+    let expected_dir = root.join(".oake").join("proofs");
+    let Ok(canon_proofs_dir) = fs::canonicalize(&proofs_dir) else {
+        return Ok(empty);
+    };
+    if canon_proofs_dir != expected_dir {
+        return Ok(empty);
+    }
+
+    let Ok(entries) = fs::read_dir(&proofs_dir) else {
+        return Ok(empty);
+    };
+    let mut bundle_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".oake.zip") {
+            continue;
+        }
+        let abs = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_PROOF_BYTES {
+            continue;
+        }
+        let Ok(resolved) = fs::canonicalize(&abs) else {
+            continue;
+        };
+        if resolved.parent() != Some(expected_dir.as_path()) {
+            continue;
+        }
+        bundle_files.push((name, resolved));
+        if bundle_files.len() >= MAX_PRIOR_PROOF_FILES {
+            break;
+        }
+    }
+    bundle_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let local_pubkey = read_existing_pubkey();
+    let mut proofs: Vec<PriorProofEntry> = Vec::new();
+    let mut unverified_count = 0usize;
+
+    for (bundle_file, abs_path) in bundle_files {
+        let abs_str = clean_path_string(&abs_path);
+        match verify_bundle(abs_str.clone(), None) {
+            Ok(res) if res.signature_valid && res.verdict != "failed" => {
+                let tsa_verified_count = res
+                    .tsa_tokens
+                    .iter()
+                    .filter(|t| t.openssl_verified == Some(true) && t.digest_matches)
+                    .count();
+                let verified_tsa_time = res
+                    .tsa_tokens
+                    .iter()
+                    .filter(|t| t.openssl_verified == Some(true) && t.digest_matches)
+                    .filter_map(|t| t.gen_time.as_deref())
+                    .map(one_line)
+                    .filter(|s| !s.is_empty())
+                    .min();
+                let captured_at = verified_tsa_time.unwrap_or_else(|| {
+                    let c = one_line(&res.client_ts);
+                    if c.is_empty() {
+                        one_line(&res.received_ts)
+                    } else {
+                        c
+                    }
+                });
+                let kind = if res.canonicalization == MANIFEST_CANON {
+                    "snapshot".to_string()
+                } else {
+                    "file".to_string()
+                };
+                let signed_by_this_device = local_pubkey
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(&res.user_pubkey));
+                let proof_state = if tsa_verified_count > 0 {
+                    "timestamped".to_string()
+                } else {
+                    "saved".to_string()
+                };
+                let entry_id = one_line(&res.entry_id);
+                let in_current_store = current_entry_ids.contains(&entry_id);
+                proofs.push(PriorProofEntry {
+                    entry_id,
+                    kind,
+                    captured_at,
+                    artifact_hash: one_line(&res.artifact_hash),
+                    signed_by_this_device,
+                    tsa_verified_count,
+                    proof_state,
+                    in_current_store,
+                    bundle_file: one_line(&bundle_file),
+                    bundle_path: abs_str,
+                });
+            }
+            _ => {
+                unverified_count += 1;
+            }
+        }
+    }
+
+    // Sort newest first by captured_at, with entry_id as deterministic tie-breaker.
+    proofs.sort_by(|a, b| {
+        b.captured_at
+            .cmp(&a.captured_at)
+            .then_with(|| b.entry_id.cmp(&a.entry_id))
+    });
+
+    let verified_count = proofs.len();
+    let earlier_count = proofs.iter().filter(|p| !p.in_current_store).count();
+    let snapshot_proof_count = proofs.iter().filter(|p| p.kind == "snapshot").count();
+    let file_proof_count = proofs.iter().filter(|p| p.kind == "file").count();
+    let owned_by_this_device = proofs.iter().any(|p| p.signed_by_this_device);
+    let other_key_count = proofs.iter().filter(|p| !p.signed_by_this_device).count();
+    let earliest_at = proofs.last().map(|p| p.captured_at.clone());
+    let latest_at = proofs.first().map(|p| p.captured_at.clone());
+
+    Ok(FolderPriorProofs {
+        found: verified_count > 0,
+        verified_count,
+        earlier_count,
+        snapshot_proof_count,
+        file_proof_count,
+        owned_by_this_device,
+        other_key_count,
+        unverified_count,
+        earliest_at,
+        latest_at,
+        has_local_store,
+        proofs,
+    })
 }
 
 /// Most proofs published in one call, so a backlog can't use the key's daily allowance at once.
@@ -1065,86 +1658,171 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
         unpublished: 0,
         problem: None,
         ledger: endpoint.clone(),
+        ots_submitted: 0,
+        provisional: 0,
+        ots_reason: None,
+        ots_retry_after_secs: None,
+        ots_retry_until_ms: None,
+        ots_error: None,
     };
     let mut new_published = Vec::new();
-    let candidates: Vec<&TrustedAnchor> = anchors.iter().filter(|a| a.tsa_checked.unwrap_or(0) > 0).collect();
+    let candidate_indices: Vec<usize> = anchors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.tsa_checked.unwrap_or(0) > 0)
+        .map(|(i, _)| i)
+        .collect();
 
-    if !offline && settings.publish == Some(true) {
+    if !offline {
         let client = ledger::http_client()?;
         let now = now_ms();
-        for a in &candidates {
-            // A proof file that isn't this anchor's proof is never upgraded or published.
-            let Some((bundle, _)) = anchor_bundle(&root, a) else { continue };
-            let known = published.get(&a.entry_id).cloned();
-            if known.as_ref().and_then(|p| p.ledger.as_ref()).and_then(|r| r.ots_status.as_deref()) == Some("upgraded") {
+
+        // Phase 1: Submit provisional proofs to an OTS calendar once cooldown/backoff clears.
+        // Works for both published and private folders; stops on the first rate-limit/backoff.
+        let mut ots_blocked = false;
+        for &idx in &candidate_indices {
+            if ots_blocked {
+                break;
+            }
+            let a = &mut anchors[idx];
+            let Some((bundle, parts)) = anchor_bundle(&root, a) else { continue };
+            let current_ots = parts.entry_ots_status();
+            if current_ots != "provisional" {
+                if a.ots_status == "provisional" && ots_rank(&current_ots) > ots_rank(&a.ots_status) {
+                    a.ots_status = current_ots;
+                    a.ots_reason = None;
+                    a.ots_retry_until_ms = None;
+                    a.ots_error = None;
+                    new_anchor_lines.push(a.clone());
+                }
                 continue;
             }
-            // Bitcoin: only for proofs already on the ledger, so a new proof is published first.
-            let mut upgraded_to = None;
-            if known.is_some() {
-                if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
-                    upgraded_to = Some(status);
+            match ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
+                Ok(UpgradeResult::Rewritten(status)) => {
+                    result.ots_submitted += 1;
+                    a.ots_status = status;
+                    a.ots_reason = None;
+                    a.ots_retry_until_ms = None;
+                    a.ots_error = None;
+                    new_anchor_lines.push(a.clone());
                 }
-            }
-            let needs_post = match (&known, &upgraded_to) {
-                (None, _) => true,
-                (Some(p), Some(s)) => ots_rank(s) > ots_rank(&p.sent_ots_status),
-                (Some(_), None) => false,
-            };
-            let mut record = known.clone();
-            if needs_post {
-                if result.published >= MAX_PUBLISH_PER_SYNC {
-                    break;
-                }
-                // Read again: an upgrade may have just rewritten it.
-                let Some((_, parts)) = anchor_bundle(&root, a) else { continue };
-                let proof = ledger::public_bundle(&parts)?;
-                match ledger::post_witness(&client, &endpoint, &proof) {
-                    Ok(reply) => {
-                        result.published += 1;
-                        record = Some(PublishedProof {
-                            entry_id: a.entry_id.clone(),
-                            endpoint: endpoint.clone(),
-                            seq: reply.seq,
-                            user_pubkey: proof.user_pubkey.clone(),
-                            published_at: now_iso(),
-                            sent_ots_status: parts.entry_ots_status(),
-                            ledger: known.as_ref().and_then(|p| p.ledger.clone()),
-                            checked_at_ms: 0,
-                        });
+                Ok(UpgradeResult::Blocked {
+                    reason,
+                    retry_after_secs,
+                    retry_until_ms,
+                    error,
+                }) => {
+                    let changed = a.ots_reason.as_deref() != Some(reason.as_str())
+                        || a.ots_retry_until_ms != retry_until_ms
+                        || a.ots_error != error;
+                    a.ots_reason = Some(reason.clone());
+                    a.ots_retry_until_ms = retry_until_ms;
+                    a.ots_error = error.clone();
+                    if changed {
+                        new_anchor_lines.push(a.clone());
                     }
-                    Err(problem) => {
-                        result.problem = Some(problem);
+                    result.ots_reason = Some(reason);
+                    result.ots_retry_after_secs = retry_after_secs;
+                    result.ots_retry_until_ms = retry_until_ms;
+                    result.ots_error = error;
+                    ots_blocked = true;
+                }
+                Ok(UpgradeResult::Unchanged) | Err(_) => {}
+            }
+        }
+
+        // Phase 2: Publish timestamped proofs to the ledger and poll pending proofs for Bitcoin confirmation.
+        if settings.publish == Some(true) {
+            for &idx in &candidate_indices {
+                let a = &mut anchors[idx];
+                // A proof file that isn't this anchor's proof is never upgraded or published.
+                let Some((bundle, parts)) = anchor_bundle(&root, a) else { continue };
+                let known = published.get(&a.entry_id).cloned();
+                if known.as_ref().and_then(|p| p.ledger.as_ref()).and_then(|r| r.ots_status.as_deref()) == Some("upgraded") {
+                    continue;
+                }
+                let mut current_ots = parts.entry_ots_status();
+                if known.is_some() && current_ots == "pending" {
+                    if let Ok(UpgradeResult::Rewritten(status)) = ledger::upgrade_bundle(&client, &bundle, (&a.entry_id, &a.manifest_hash, MANIFEST_CANON)) {
+                        current_ots = status.clone();
+                        if ots_rank(&status) > ots_rank(&a.ots_status) {
+                            a.ots_status = status;
+                            a.ots_reason = None;
+                            a.ots_retry_until_ms = None;
+                            a.ots_error = None;
+                            new_anchor_lines.push(a.clone());
+                        }
+                    }
+                }
+                // Post when unpublished OR whenever local OTS progressed (e.g. provisional -> pending -> upgraded)
+                // so the ledger deduplicates the same entry_id and upgrades its stored OTS record.
+                let needs_post = match &known {
+                    None => true,
+                    Some(p) => ots_rank(&current_ots) > ots_rank(&p.sent_ots_status),
+                };
+                let mut record = known.clone();
+                if needs_post {
+                    if result.published >= MAX_PUBLISH_PER_SYNC {
                         break;
                     }
-                }
-            }
-            // Read the record back when something changed, or now and then while Bitcoin is pending.
-            if let Some(mut rec) = record {
-                if needs_post || now.saturating_sub(rec.checked_at_ms) >= RECORD_RECHECK_MS {
-                    match ledger::fetch_record(&client, &endpoint, rec.seq) {
-                        Ok(found) => {
-                            // Trust the record only if it is this proof, signed by this key.
-                            rec.ledger = found.filter(|r| {
-                                r.entry_id == a.entry_id
-                                    && r.public_key == rec.user_pubkey
-                                    && r.artifact_hash.eq_ignore_ascii_case(&a.manifest_hash)
+                    // Read again: an upgrade may have just rewritten it.
+                    let Some((_, parts)) = anchor_bundle(&root, a) else { continue };
+                    let proof = ledger::public_bundle(&parts)?;
+                    match ledger::post_witness(&client, &endpoint, &proof) {
+                        Ok(reply) => {
+                            result.published += 1;
+                            record = Some(PublishedProof {
+                                entry_id: a.entry_id.clone(),
+                                endpoint: endpoint.clone(),
+                                seq: reply.seq,
+                                user_pubkey: proof.user_pubkey.clone(),
+                                published_at: now_iso(),
+                                sent_ots_status: parts.entry_ots_status(),
+                                ledger: known.as_ref().and_then(|p| p.ledger.clone()),
+                                checked_at_ms: 0,
                             });
-                            rec.checked_at_ms = now;
                         }
                         Err(problem) => {
-                            if !needs_post {
-                                result.problem.get_or_insert(problem);
-                            }
+                            result.problem = Some(problem);
+                            break;
                         }
                     }
-                    published.insert(rec.entry_id.clone(), rec.clone());
-                    new_published.push(rec);
+                }
+                // Read the record back when something changed, or now and then while Bitcoin is pending.
+                if let Some(mut rec) = record {
+                    if needs_post || now.saturating_sub(rec.checked_at_ms) >= RECORD_RECHECK_MS {
+                        match ledger::fetch_record(&client, &endpoint, rec.seq) {
+                            Ok(found) => {
+                                // Trust the record only if it is this proof, signed by this key.
+                                rec.ledger = found.filter(|r| {
+                                    r.entry_id == a.entry_id
+                                        && r.public_key == rec.user_pubkey
+                                        && r.artifact_hash.eq_ignore_ascii_case(&a.manifest_hash)
+                                });
+                                rec.checked_at_ms = now;
+                            }
+                            Err(problem) => {
+                                if !needs_post {
+                                    result.problem.get_or_insert(problem);
+                                }
+                            }
+                        }
+                        published.insert(rec.entry_id.clone(), rec.clone());
+                        new_published.push(rec);
+                    }
                 }
             }
         }
     }
-    result.unpublished = candidates.iter().filter(|a| !published.contains_key(&a.entry_id)).count();
+    result.unpublished = candidate_indices.iter().filter(|&&i| !published.contains_key(&anchors[i].entry_id)).count();
+    result.provisional = candidate_indices
+        .iter()
+        .filter(|&&i| {
+            let a = &anchors[i];
+            let sent = published.get(&a.entry_id).map(|p| p.sent_ots_status.as_str()).unwrap_or("");
+            ots_rank(&a.ots_status).max(ots_rank(sent)) <= ots_rank("provisional")
+        })
+        .count();
 
     if !new_anchor_lines.is_empty() || !new_published.is_empty() {
         let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
@@ -1847,6 +2525,154 @@ mod tests {
         assert_eq!(list_snapshots(wss.clone()).unwrap()[0].proof.state, "saved");
     }
 
+    /// A minimal local OTS calendar on 127.0.0.1 that answers `POST /digest` with a valid
+    /// pending attestation continuation for the submitted 32-byte digest.
+    fn fake_ots_calendar() -> String {
+        use std::io::{BufRead, BufReader, Read as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                // Return OP_ATTESTATION + PendingAttestation tag (8 bytes) + varuint payload len + varuint uri len + uri
+                let uri = b"https://alice.btc.calendar.opentimestamps.org";
+                let mut payload = Vec::new();
+                payload.push(uri.len() as u8);
+                payload.extend_from_slice(uri);
+                let mut resp = Vec::new();
+                resp.push(0x00); // OP_ATTESTATION
+                resp.extend_from_slice(&[0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e]); // pending tag
+                resp.push(payload.len() as u8);
+                resp.extend_from_slice(&payload);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.opentimestamps.v1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    resp.len()
+                );
+                let _ = stream.write_all(&resp);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn provisional_proof_upgrades_to_pending_and_republishes_once_cooldown_clears() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (wss, a) = proven_folder(tmp.path());
+        let home = tmp.path().join("home");
+        let ots_url = fake_ots_calendar();
+        let key = entry_pubkey(&wss, &a);
+        let ok = (201, json!({"witnessed": true, "entry_id": a.entry_id, "seq": 6}).to_string());
+        let fake = fake_ledger(ok, record_json(&a, &key, "provisional", None));
+        std::env::set_var("OAKE_LEDGER", &fake.url);
+        std::env::set_var("OAKE_TEST_OTS_URL", &ots_url);
+        set_folder_publish(wss.clone(), true).unwrap();
+
+        // 1. Seed a recent OTS submission so the 60s cooldown blocks OTS calendar submission.
+        let now = now_ms();
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(30_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 0,
+                "hostBackoffs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let first = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(first.ots_submitted, 0);
+        assert_eq!(first.provisional, 1);
+        assert_eq!(first.ots_reason.as_deref(), Some("cooldown"));
+        assert!(first.ots_retry_after_secs.unwrap_or(0) > 0);
+        assert!(first.ots_retry_until_ms.unwrap_or(0) > now);
+        assert_eq!(first.published, 1);
+
+        let snap_while_cool = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_while_cool.ots_status.as_deref(), Some("provisional"));
+        assert_eq!(snap_while_cool.ots_reason.as_deref(), Some("cooldown"));
+
+        // 2. Simulate calendar circuit-breaker backoff after cooldown expires.
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(120_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 1,
+                "hostBackoffs": {
+                    ots_url.clone(): { "backoffUntilMs": now + 300_000, "lastStatus": 503 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let backed_off = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(backed_off.ots_submitted, 0);
+        assert_eq!(backed_off.provisional, 1);
+        assert_eq!(backed_off.ots_reason.as_deref(), Some("calendar_backoff"));
+        assert!(backed_off.ots_retry_until_ms.unwrap_or(0) > now);
+
+        let snap_backoff = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_backoff.ots_status.as_deref(), Some("provisional"));
+        assert_eq!(snap_backoff.ots_reason.as_deref(), Some("calendar_backoff"));
+
+        // 3. Clear cooldown & backoff -> sync_proofs submits to calendar, upgrades bundle to pending,
+        // and re-POSTs the same bundle to the ledger so the public record upgrades provisional -> pending.
+        fs::write(
+            home.join("ots-rate-guard.json"),
+            json!({
+                "lastSubmitMs": now.saturating_sub(120_000),
+                "totalHttpPosts": 1,
+                "blockedSubmitFloods": 1,
+                "hostBackoffs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let upgraded = sync_proofs(wss.clone(), false).unwrap();
+        assert_eq!(upgraded.ots_submitted, 1);
+        assert_eq!(upgraded.provisional, 0);
+        assert_eq!(upgraded.ots_reason, None);
+        assert_eq!(upgraded.published, 1, "must re-POST upgraded bundle to ledger");
+
+        let bodies = fake.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "expected initial provisional POST + upgraded pending re-POST");
+        let mut zip2 = ZipArchive::new(Cursor::new(bodies[1].clone())).unwrap();
+        let mut entry2 = String::new();
+        std::io::Read::read_to_string(&mut zip2.by_name("entry.json").unwrap(), &mut entry2).unwrap();
+        assert!(entry2.contains("\"status\":\"pending\""), "re-posted bundle must have ots.status = pending: {}", entry2);
+
+        let snap_after = &list_snapshots(wss.clone()).unwrap()[0].proof;
+        assert_eq!(snap_after.ots_status.as_deref(), Some("pending"));
+        assert_eq!(snap_after.ots_reason, None);
+        assert_eq!(snap_after.ots_retry_until_ms, None);
+
+        std::env::remove_var("OAKE_TEST_OTS_URL");
+        std::env::remove_var("OAKE_LEDGER");
+    }
+
     /// Real network: timestamp services and the ledger in OAKE_LEDGER (use the preview site).
     /// OAKE_LEDGER=https://preview.madara-labs.pages.dev cargo test publishes_to_a_real_ledger -- --ignored --nocapture
     #[test]
@@ -2089,6 +2915,162 @@ mod tests {
         symlink(&other, ws2.join(".oake")).unwrap();
         assert!(snapshot_workspace(ws2.to_string_lossy().to_string()).is_err());
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snapshot_respects_gitignore_defaults_and_oakeignore_negation() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let ws = tmp.path().join("project");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("target/debug")).unwrap();
+        fs::create_dir_all(ws.join("dist")).unwrap();
+        fs::create_dir_all(ws.join("scratch")).unwrap();
+
+        fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(ws.join("target/debug/huge.rlib"), "build artifact").unwrap();
+        fs::write(ws.join("dist/release.zip"), "release bytes").unwrap();
+        fs::write(ws.join("dist/junk.map"), "sourcemap").unwrap();
+        fs::write(ws.join("paper.pdf"), "%PDF-1.7 draft").unwrap();
+        fs::write(ws.join("ignored.log"), "noise").unwrap();
+        fs::write(ws.join("scratch/notes.txt"), "temp").unwrap();
+        fs::write(ws.join(".gitignore"), "*.log\npaper.pdf\n").unwrap();
+        fs::write(ws.join(".oakeignore"), "scratch/\n!paper.pdf\n!dist/release.zip\n").unwrap();
+
+        let wss = ws.to_string_lossy().to_string();
+        let s1 = snapshot_workspace(wss.clone()).unwrap().snapshot.unwrap();
+        let store = open_store(&fs::canonicalize(&ws).unwrap()).unwrap();
+        let m1 = load_manifest(&store, s1.sequence).unwrap();
+        let paths: Vec<&str> = m1.files.iter().map(|f| f.path.as_str()).collect();
+
+        assert!(paths.contains(&"src/main.rs"));
+        assert!(paths.contains(&"paper.pdf"), "negated in .oakeignore: {:?}", paths);
+        assert!(paths.contains(&"dist/release.zip"), "negated inside default-ignored dir: {:?}", paths);
+        assert!(!paths.contains(&"target/debug/huge.rlib"));
+        assert!(!paths.contains(&"dist/junk.map"));
+        assert!(!paths.contains(&"ignored.log"));
+        assert!(!paths.contains(&"scratch/notes.txt"));
+
+        // Turning off `.gitignore` includes `ignored.log` while keeping defaults and `.oakeignore`.
+        let cfg = set_folder_respect_gitignore(wss.clone(), false).unwrap();
+        assert!(!cfg.respect_gitignore);
+        let s2 = snapshot_workspace(wss.clone()).unwrap().snapshot.unwrap();
+        let m2 = load_manifest(&store, s2.sequence).unwrap();
+        let paths2: Vec<&str> = m2.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths2.contains(&"ignored.log"));
+        assert!(!paths2.contains(&"target/debug/huge.rlib"));
+        assert!(!paths2.contains(&"scratch/notes.txt"));
+    }
+
+    #[test]
+    fn parallel_adaptive_snapshot_roundtrips_through_restore_and_replay() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+        let ws = tmp.path().join("large_mix");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("media")).unwrap();
+
+        // Mix of compressible text, incompressible binary extensions, and identical duplicates.
+        for i in 0..24 {
+            fs::write(
+                ws.join(format!("src/mod_{:02}.rs", i)),
+                format!("pub fn f{}() -> usize {{ {} }}\n", i, i).repeat(50),
+            )
+            .unwrap();
+        }
+        let bin_payload: Vec<u8> = (0u8..=255).cycle().take(8192).collect();
+        for i in 0..12 {
+            let mut data = bin_payload.clone();
+            data[0] = (i % 4) as u8; // intentional duplicates across workers
+            fs::write(ws.join(format!("media/img_{:02}.png", i)), &data).unwrap();
+        }
+
+        let wss = ws.to_string_lossy().to_string();
+        let s1 = snapshot_workspace(wss.clone()).unwrap();
+        assert!(s1.created);
+        let snap = s1.snapshot.unwrap();
+        assert_eq!(snap.file_count, 36);
+
+        // No-op re-scan creates no new snapshot.
+        assert!(!snapshot_workspace(wss.clone()).unwrap().created);
+
+        // Restore verifies every parallel-written adaptive loose blob is readable by libgit2.
+        let dest = tmp.path().join("restored_mix");
+        let restored = restore_snapshot(wss.clone(), snap.id.clone(), dest.to_string_lossy().to_string()).unwrap();
+        assert_eq!(restored.files_restored, 36);
+        assert_eq!(
+            fs::read(dest.join("media/img_05.png")).unwrap(),
+            fs::read(ws.join("media/img_05.png")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("src/mod_17.rs")).unwrap(),
+            fs::read_to_string(ws.join("src/mod_17.rs")).unwrap()
+        );
+
+        // Export + verify replay confirms every blob's SHA-256 matches the canonical manifest.
+        let replay = tmp.path().join("mix.oake-replay");
+        export_replay(wss, None, None, replay.to_string_lossy().to_string()).unwrap();
+        let verified = verify_replay(replay.to_string_lossy().to_string()).unwrap();
+        assert!(verified.ok, "{:?}", verified);
+    }
+
+    #[test]
+    fn inspect_folder_proofs_detects_prior_proofs_after_store_deletion_and_rejects_forgeries() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::env::set_var("OAKE_HOME", &home);
+
+        // 1. Inspecting a fresh folder with no `.oake` does not mutate it.
+        let ws = tmp.path().join("project");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("draft.txt"), "hello world").unwrap();
+        let wss = ws.to_string_lossy().to_string();
+        let before = inspect_folder_proofs(wss.clone()).unwrap();
+        assert!(!before.found);
+        assert!(!ws.join(".oake").exists(), "inspect must be read-only");
+
+        // 2. Anchor once offline, verify it is recognized as in_current_store.
+        let anchored = anchor_workspace(wss.clone(), true).unwrap();
+        assert!(anchored.anchored);
+        let while_active = inspect_folder_proofs(wss.clone()).unwrap();
+        assert!(while_active.found);
+        assert_eq!(while_active.verified_count, 1);
+        assert_eq!(while_active.earlier_count, 0);
+        assert_eq!(while_active.snapshot_proof_count, 1);
+        assert!(while_active.owned_by_this_device);
+        assert!(while_active.has_local_store);
+        assert!(while_active.proofs[0].in_current_store);
+
+        // 3. Delete the local snapshot store + repo-id (simulating disk reclaim or new machine)
+        //    and plant a forged/corrupt proof bundle alongside the genuine one.
+        fs::remove_dir_all(home.join("repos")).unwrap();
+        let _ = fs::remove_file(ws.join(".oake/repo-id"));
+        fs::write(ws.join(".oake/proofs/FAKE.oake.zip"), b"not a valid zip").unwrap();
+
+        let after_delete = inspect_folder_proofs(wss.clone()).unwrap();
+        assert!(after_delete.found);
+        assert!(!after_delete.has_local_store);
+        assert_eq!(after_delete.verified_count, 1);
+        assert_eq!(after_delete.earlier_count, 1);
+        assert_eq!(after_delete.unverified_count, 1);
+        assert!(after_delete.owned_by_this_device);
+        assert!(!after_delete.proofs[0].in_current_store);
+        assert_eq!(after_delete.proofs[0].kind, "snapshot");
+        assert_eq!(after_delete.proofs[0].proof_state, "saved");
+
+        // 4. Inspecting from a different device identity still verifies the proof,
+        //    but reports `owned_by_this_device == false` and `other_key_count == 1`.
+        let other_home = tmp.path().join("other_home");
+        std::env::set_var("OAKE_HOME", &other_home);
+        let _ = load_or_create_identity_internal().unwrap();
+        let from_other = inspect_folder_proofs(wss).unwrap();
+        assert!(from_other.found);
+        assert!(!from_other.owned_by_this_device);
+        assert_eq!(from_other.other_key_count, 1);
+        assert_eq!(from_other.verified_count, 1);
     }
 }
 

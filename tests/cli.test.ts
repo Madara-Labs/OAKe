@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-const REPO_ROOT = process.cwd();
-const CLI_PATH = path.join(REPO_ROOT, 'cli', 'oake.mjs');
+import { getOakeBin, REPO_ROOT } from './helpers/oake-bin.ts';
+
 const SPKI_ED25519_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const OTS_MAGIC = Buffer.from('004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e89294', 'hex');
 
@@ -21,7 +21,7 @@ function makeTempDir(prefix: string): string {
 }
 
 function runCli(args: string[], env: Record<string, string | undefined> = {}, cwd = REPO_ROOT): string {
-	return execFileSync('node', [CLI_PATH, ...args], {
+	return execFileSync(getOakeBin(), args, {
 		cwd,
 		env: { ...process.env, ...env },
 		encoding: 'utf8'
@@ -120,7 +120,7 @@ function expectIncomplete(run: () => string): string {
 	assert.fail('expected an INCOMPLETE verdict (exit 2)');
 }
 
-describe('OAKe CLI (cli/oake.mjs)', () => {
+describe('OAKe CLI (oake-cli)', () => {
 	it('init creates id_ed25519.json (0600) and config.yaml', () => {
 		const oakeHome = path.join(makeTempDir('oake-init-'), 'oake-home');
 		const out = runCli(['init'], { OAKE_HOME: oakeHome });

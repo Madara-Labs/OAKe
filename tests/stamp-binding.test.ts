@@ -5,14 +5,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createTsa } from './helpers/local-tsa.mjs';
+import { startFakeNetwork } from './helpers/test-servers.mjs';
+import { getOakeBin } from './helpers/oake-bin.ts';
 import { changeEntry, readZip } from './helpers/zip.ts';
 
-const CLI = path.resolve('cli/oake.mjs');
-const NETWORK = pathToFileURL(path.resolve('tests/helpers/fake-network.mjs')).href;
 const SAMPLE = path.resolve('tests/fixtures/sample.oake.zip');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oake-binding-'));
+const serversToClose: Array<{ close: () => Promise<void> }> = [];
 
 /** The digest a version 3 proof timestamps, written out here so the tool cannot define it for us. */
 const stamped = (e: any) =>
@@ -31,11 +31,18 @@ function resign(entry: any) {
 	entry.signature = `ed25519:${crypto.sign(null, Buffer.from(payload), privateKey).toString('hex')}`;
 }
 
-function workspace(tsaOptions = {}) {
+async function workspace(tsaOptions = {}) {
 	const dir = fs.mkdtempSync(path.join(root, 'ws-'));
 	const tsa = createTsa(path.join(dir, 'tsa'), tsaOptions);
-	const env = { ...process.env, OAKE_HOME: path.join(dir, 'home'), TEST_TSA_DIR: tsa.dir };
-	const run = (...args: string[]) => spawnSync(process.execPath, ['--import', NETWORK, CLI, ...args], { cwd: dir, env, encoding: 'utf8' });
+	const net = await startFakeNetwork(tsa.dir);
+	serversToClose.push(net);
+	const env = {
+		...process.env,
+		OAKE_HOME: path.join(dir, 'home'),
+		OAKE_TEST_TSA_URL: net.tsaUrl,
+		OAKE_TEST_OTS_URL: net.otsUrl
+	};
+	const run = (...args: string[]) => spawnSync(getOakeBin(), args, { cwd: dir, env, encoding: 'utf8' });
 	const capture = (name: string, text: string, ...flags: string[]) => {
 		fs.writeFileSync(path.join(dir, name), text);
 		const res = run('capture', name, '--dir', dir, ...flags);
@@ -54,13 +61,16 @@ function workspace(tsaOptions = {}) {
 const entryOf = (files: Map<string, Buffer>) => JSON.parse(files.get('entry.json')!.toString());
 const otsDigest = (files: Map<string, Buffer>) => files.get('proof.ots')!.subarray(33, 65).toString('hex');
 
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(async () => {
+	for (const s of serversToClose) await s.close();
+	fs.rmSync(root, { recursive: true, force: true });
+});
 
 describe('timestamps cover the signing key', () => {
-	let ws: ReturnType<typeof workspace>;
-	let proof: ReturnType<ReturnType<typeof workspace>['capture']>;
-	before(() => {
-		ws = workspace();
+	let ws: Awaited<ReturnType<typeof workspace>>;
+	let proof: ReturnType<Awaited<ReturnType<typeof workspace>>['capture']>;
+	before(async () => {
+		ws = await workspace();
 		proof = ws.capture('paper.tex', 'draft');
 	});
 	const verify = (bundle: string) => ws.run('verify', bundle, '--offline', '--ca-file', ws.tsa.rootFile);
@@ -117,8 +127,8 @@ describe('timestamps cover the signing key', () => {
 		assert.match(res.stderr, /newer version of OAKe/);
 	});
 
-	it('keeps the stamped digest when an offline proof is sent to a calendar later', () => {
-		const later = workspace();
+	it('keeps the stamped digest when an offline proof is sent to a calendar later', async () => {
+		const later = await workspace();
 		const saved = later.capture('notes.md', 'offline', '--offline');
 		const res = later.run('upgrade', saved.bundle);
 		assert.equal(res.status, 0, res.stdout + res.stderr);
@@ -129,7 +139,7 @@ describe('timestamps cover the signing key', () => {
 });
 
 describe('older proofs', () => {
-	const run = (file: string) => spawnSync(process.execPath, [CLI, 'verify', file, '--offline'], { encoding: 'utf8' });
+	const run = (file: string) => spawnSync(getOakeBin(), ['verify', file, '--offline'], { encoding: 'utf8' });
 
 	it('still verify, with a warning that the timestamps date the file only', () => {
 		const res = run(SAMPLE);
@@ -145,27 +155,29 @@ describe('timestamp trust', () => {
 	const isLibre = fs.existsSync(apple) && spawnSync(apple, ['version'], { encoding: 'utf8' }).stdout.startsWith('LibreSSL');
 
 	it('reports a genuine proof as incomplete, not failed, when only LibreSSL cannot check it', { skip: !isLibre }, () => {
-		const res = spawnSync(process.execPath, [CLI, 'verify', SAMPLE, '--offline'], { env: { ...process.env, OAKE_OPENSSL: apple }, encoding: 'utf8' });
+		const res = spawnSync(getOakeBin(), ['verify', SAMPLE, '--offline'], { env: { ...process.env, OAKE_OPENSSL: apple }, encoding: 'utf8' });
 		assert.equal(res.status, 2, res.stdout + res.stderr);
 		assert.match(res.stdout, /LibreSSL/);
 	});
 
-	it('builds the same roots into the command-line tool and the desktop app', () => {
+	it('builds the same roots into the command-line tool and the desktop app via oake-core', () => {
 		const pems = (text: string) => text.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)!.map((p) => p.replace(/\s/g, ''));
-		const shipped = pems(fs.readFileSync('desktop/src-tauri/tsa-roots.pem', 'utf8'));
+		const shipped = pems(fs.readFileSync('crates/oake-core/tsa-roots.pem', 'utf8'));
 		assert.ok(shipped.length >= 2);
-		assert.deepEqual(pems(fs.readFileSync(CLI, 'utf8')), shipped);
+		const rpc = spawnSync(getOakeBin(), ['rpc', 'tsa_roots'], { input: '{}', encoding: 'utf8' });
+		assert.equal(rpc.status, 0, rpc.stderr);
+		assert.deepEqual(pems(JSON.parse(rpc.stdout).pem), shipped);
 	});
 
-	it('trusts only the shipped roots unless told otherwise', () => {
-		const ws = workspace();
+	it('trusts only the shipped roots unless told otherwise', async () => {
+		const ws = await workspace();
 		const proof = ws.capture('a.txt', 'a');
 		const res = ws.run('verify', proof.bundle, '--offline');
 		assert.equal(res.status, 1, res.stdout);
 	});
 
 	it('still verifies after the timestamp certificate has expired', async () => {
-		const ws = workspace({ lifetimeSeconds: 6 });
+		const ws = await workspace({ lifetimeSeconds: 6 });
 		const proof = ws.capture('a.txt', 'a');
 		await new Promise((resolve) => setTimeout(resolve, 8000));
 		const res = ws.run('verify', proof.bundle, '--offline', '--ca-file', ws.tsa.rootFile);
@@ -176,8 +188,8 @@ describe('timestamp trust', () => {
 describe('notebooks', () => {
 	const notebook = (output: string) => JSON.stringify({ cells: [{ cell_type: 'code', source: ['print(acc)'], outputs: [{ text: output }] }] });
 
-	it('cover their outputs by default', () => {
-		const ws = workspace();
+	it('cover their outputs by default', async () => {
+		const ws = await workspace();
 		const proof = ws.capture('run.ipynb', notebook('0.51'), '--offline');
 		assert.equal(entryOf(proof.files()).canonicalization, 'raw-bytes/v1');
 		fs.writeFileSync(path.join(ws.dir, 'run.ipynb'), notebook('0.99'));
@@ -185,8 +197,8 @@ describe('notebooks', () => {
 		assert.match(res.stdout, /local --file\s+: MISMATCH/);
 	});
 
-	it('say so when only cell text was covered', () => {
-		const ws = workspace();
+	it('say so when only cell text was covered', async () => {
+		const ws = await workspace();
 		const proof = ws.capture('run.ipynb', notebook('0.51'), '--offline', '--canon', 'ipynb-cells/v1');
 		const res = ws.run('verify', proof.bundle, '--offline');
 		assert.match(res.stdout, /outputs are not covered/);

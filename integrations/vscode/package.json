@@ -1,0 +1,81 @@
+{
+  "name": "oake-provenance",
+  "displayName": "OAKe Provenance",
+  "description": "Create and verify local-first cryptographic provenance proofs (Ed25519 + RFC 3161 + OpenTimestamps) for code, LaTeX papers, notebooks, and datasets.",
+  "version": "0.1.2",
+  "publisher": "madara-labs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Madara-Labs/OAKe.git"
+  },
+  "homepage": "https://github.com/Madara-Labs/OAKe#readme",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Notebooks",
+    "Data Science"
+  ],
+  "keywords": [
+    "provenance",
+    "timestamp",
+    "rfc3161",
+    "opentimestamps",
+    "latex",
+    "research",
+    "oake"
+  ],
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "oake.captureActiveFile",
+        "title": "OAKe: Capture Proof for Active File"
+      },
+      {
+        "command": "oake.captureWorkspace",
+        "title": "OAKe: Capture Proofs for Workspace"
+      },
+      {
+        "command": "oake.verifyBundle",
+        "title": "OAKe: Verify Proof Bundle (.oake.zip)"
+      },
+      {
+        "command": "oake.showLog",
+        "title": "OAKe: Show Provenance Log"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "oake.verifyBundle",
+          "when": "resourceFilename =~ /\\.oake\\.zip$/",
+          "group": "oake"
+        },
+        {
+          "command": "oake.captureActiveFile",
+          "when": "!explorerResourceIsFolder && resourceFilename !~ /\\.oake\\.zip$/",
+          "group": "oake"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "OAKe Provenance",
+      "properties": {
+        "oake.cliPath": {
+          "type": "string",
+          "default": "oake",
+          "description": "Path to the oake CLI executable (defaults to 'oake' on PATH)."
+        },
+        "oake.offline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Capture proofs offline without contacting RFC 3161 TSAs or OpenTimestamps calendars."
+        }
+      }
+    }
+  }
+}

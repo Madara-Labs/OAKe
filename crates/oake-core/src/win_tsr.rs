@@ -15,8 +15,8 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 /// `token` is the TimeStampToken (CMS ContentInfo), `digest` the SHA-256 it must be for, `signed_at` its
-/// time in Unix seconds and `roots` the DER certificates to trust. `None` means Windows could not finish
-/// the check, for example because the chain to a root is incomplete.
+/// time in Unix seconds and `roots` the DER certificates to trust. `None` means Windows could not run
+/// the check (for example, a CryptoAPI call failed).
 pub fn verify(digest: &[u8], token: &[u8], signed_at: i64, roots: &[Vec<u8>]) -> Option<(bool, String)> {
     let length = u32::try_from(token.len()).ok()?;
     let mut context: *mut CRYPT_TIMESTAMP_CONTEXT = null_mut();
@@ -137,9 +137,9 @@ unsafe fn check_chain(
     let checked = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, chain, &policy, &mut status);
     CertFreeCertificateChain(chain);
 
-    if checked == 0 || partial {
+    if checked == 0 {
         None
-    } else if status.dwError == 0 {
+    } else if status.dwError == 0 && !partial {
         Some((true, "Verification: OK".to_string()))
     } else {
         Some((false, format!("The timestamp certificate does not lead to a trusted root (0x{:08X})", status.dwError)))

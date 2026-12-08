@@ -11,6 +11,16 @@ on:
         description: Version tag to release, such as v0.2.0
         required: true
         type: string
+      ref:
+        description: Git commit SHA or ref to build and tag (defaults to caller commit)
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: Publish the GitHub Release automatically after all installers and provenance artifacts are attached
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +28,7 @@ permissions:
 env:
   # Empty for a test build, which produces workflow artifacts but no release.
   RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  RELEASE_REF: ${{ inputs.ref || github.sha }}
 
 jobs:
   draft-release:
@@ -31,6 +42,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -56,7 +69,7 @@ jobs:
           fi
           if [ -z "$id" ]; then
             id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
-              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" -f name="OAKe $RELEASE_TAG" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_REF" -f name="OAKe $RELEASE_TAG" \
               -F draft=true -F generate_release_notes=true --jq .id)
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
@@ -88,6 +101,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Install Linux WebKitGTK dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -114,7 +129,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: desktop/src-tauri
+          workspaces: .
 
       - name: Generate desktop icons and run readiness check
         run: |
@@ -181,19 +196,46 @@ jobs:
           projectPath: desktop/src-tauri
           args: --target ${{ matrix.target }}
 
+      - name: Build and package native oake CLI binaries
+        shell: bash
+        env:
+          RUST_TARGETS: ${{ matrix.rust_targets }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-cli
+          IFS=',' read -ra targets <<< "$RUST_TARGETS"
+          for t in "${targets[@]}"; do
+            cargo build --release -p oake-cli --target "$t"
+            if [[ "$t" == *windows* ]]; then
+              powershell.exe -NoProfile -Command "Compress-Archive -Path 'target/$t/release/oake.exe' -DestinationPath 'dist-cli/oake-cli-$t.zip' -Force"
+            else
+              tar -czf "dist-cli/oake-cli-$t.tar.gz" -C "target/$t/release" oake
+            fi
+          done
+          ls -la dist-cli
+
+      - name: Upload native oake CLI binaries to the draft release
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist-cli/* --clobber
+
       - name: Upload built installers as workflow artifacts
         uses: actions/upload-artifact@v7
         with:
           name: installers-${{ matrix.os_label }}
           if-no-files-found: error
           path: |
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.msi
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.rpm
+            target/${{ matrix.target }}/release/bundle/**/*.dmg
+            target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
+            target/${{ matrix.target }}/release/bundle/**/*.msi
+            target/${{ matrix.target }}/release/bundle/**/*.exe
+            target/${{ matrix.target }}/release/bundle/**/*.AppImage
+            target/${{ matrix.target }}/release/bundle/**/*.deb
+            target/${{ matrix.target }}/release/bundle/**/*.rpm
+            dist-cli/*
 
   provenance-attestation:
     name: Provenance Attestation (OAKe Self-Stamp)
@@ -205,6 +247,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -245,10 +289,18 @@ jobs:
           done > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Build OAKe CLI binary
+        run: cargo build --release -p oake-cli
+
       - name: Stamp SHA256SUMS.txt via OAKe (Certum EU + DigiCert US + OpenTimestamps Alice)
         run: |
-          node cli/oake.mjs init
-          node cli/oake.mjs capture release-artifacts/SHA256SUMS.txt --plain-paths --dir .
+          ./target/release/oake init
+          ./target/release/oake capture release-artifacts/SHA256SUMS.txt --plain-paths --dir .
           ls -la .oake/proofs/
 
       - name: Upload SHA256SUMS.txt and OAKe provenance bundle as artifacts
@@ -289,4 +341,94 @@ jobs:
           done < signature-assets.txt
           node scripts/update-manifest.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG" signatures latest.json
           gh release upload "$RELEASE_TAG" latest.json --clobber
+
+      - name: Publish GitHub Release
+        if: env.RELEASE_TAG != '' && inputs.publish == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.draft-release.outputs.id }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false > /dev/null
+          echo "Published release $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-npm:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-npm.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-pypi:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-pypi.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-crates:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-crates.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-homebrew:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-homebrew.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-vscode:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-vscode.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-obsidian:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-obsidian.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+
+  publish-github-app:
+    needs: [draft-release, provenance-attestation]
+    if: needs.draft-release.outputs.skip != 'true' && inputs.publish == true && inputs.tag != ''
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-github-app.yml
+    with:
+      tag: ${{ inputs.tag }}
+      ref: ${{ inputs.ref }}
+    secrets: inherit
 

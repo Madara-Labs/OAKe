@@ -26,8 +26,10 @@ OAKe provides verifiable, offline-capable provenance proofs for research artifac
    - Batches local artifact digests into a Merkle tree with a 16-byte blinding nonce and submits commitments to **OpenTimestamps Alice** (`https://alice.btc.calendar.opentimestamps.org`, with Finney / Bob failover) using built-in anti-spam rate guards.
    - Upgrades pending `.ots` proofs to confirmed Bitcoin block headers via `oake upgrade`.
 
-4. **Desktop Application (Tauri v2)**
-   - Cross-platform native shell (`desktop/src-tauri/`) with zero-dependency WebView UI (`desktop/ui/`) for Windows 11, macOS, and Linux.
+4. **Unified Rust Kernel (`crates/oake-core`) + Thin Frontends**
+   - **`crates/oake-core`**: Single source of truth for identity, canonical hashing, RFC 3161 TSA verification, OpenTimestamps batching/upgrading, key succession, snapshots, and replays.
+   - **`crates/oake-cli`**: Thin native CLI binary (`oake`).
+   - **`desktop/src-tauri/` + `desktop/ui/`**: Thin Tauri v2 desktop shell for Windows 11, macOS, and Linux.
 
 ---
 
@@ -71,28 +73,54 @@ npm run desktop:build:linux
 
 ### Standalone CLI Usage
 
+Build the native CLI binary (backed by `crates/oake-core`, the same Rust kernel used by OAKe Desktop):
+
 ```bash
-node cli/oake.mjs init
-node cli/oake.mjs capture ./paper.tex
-node cli/oake.mjs verify .oake/proofs/<entry_id>.oake.zip --file ./paper.tex --offline
+cargo build --release -p oake-cli
+./target/release/oake init
+./target/release/oake capture ./paper.tex
+./target/release/oake verify .oake/proofs/<entry_id>.oake.zip --file ./paper.tex --offline
+./target/release/oake verify .oake/proofs/<entry_id>.oake.zip --offline --json
 ```
+
+---
+
+## GitHub App, GitHub Action & Platform Portability
+
+OAKe includes ready-to-use integrations for coders, authors, writers, scientists, and university teams (see [`docs/PORTABILITY.md`](docs/PORTABILITY.md) for the full matrix and roadmap):
+
+- **GitHub Action** ([`action.yml`](action.yml)): Verify `.oake/proofs/*.oake.zip` or capture proofs in any repository workflow (`uses: Madara-Labs/OAKe@main`).
+- **GitHub App** ([`github-app/`](github-app/README.md)): Zero-dependency webhook server + one-click GitHub App Manifest setup that posts `OAKe Provenance` Check Runs on PRs and pushes (`npm run github-app`).
+- **Offline Browser Verifier** ([`integrations/web-verifier/index.html`](integrations/web-verifier/index.html)): Single-file, zero-upload drag-and-drop verifier for manuscripts, PDFs, Word docs, LaTeX, and notebooks.
+- **JupyterLab / Colab** ([`integrations/jupyter/`](integrations/jupyter/README.md)): Zero-dependency `%oake` IPython magic and pure-Python canonical hashing.
+- **Obsidian** ([`integrations/obsidian/`](integrations/obsidian/README.md)) & **VS Code / Cursor / Positron** ([`integrations/vscode/`](integrations/vscode/README.md)): Editor plugins for proving notes, papers, and code.
+- **`pre-commit` Hook** ([`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml)): Verify committed `.oake.zip` bundles automatically.
 
 ---
 
 ## 3-OS GitHub Actions Release Pipeline
 
-`.github/workflows/release-desktop.yml` builds native installers across **macOS (`macos-latest`, `universal-apple-darwin`)**, **Windows 11 (`windows-latest`, `x86_64-pc-windows-msvc`)**, and **Linux (`ubuntu-22.04`, `x86_64-unknown-linux-gnu`)**, then runs a `provenance-attestation` job that generates `SHA256SUMS.txt` and stamps it with `node cli/oake.mjs capture` against Certum EU + DigiCert US + OpenTimestamps Alice.
+`.github/workflows/release-desktop.yml` builds native installers across **macOS (`macos-latest`, `universal-apple-darwin`)**, **Windows 11 (`windows-latest`, `x86_64-pc-windows-msvc`)**, and **Linux (`ubuntu-22.04`, `x86_64-unknown-linux-gnu`)**, then runs a `provenance-attestation` job that generates `SHA256SUMS.txt` and stamps it with `./target/release/oake capture` against Certum EU + DigiCert US + OpenTimestamps Alice.
 
 ### Triggering a Release or Test Build
 
-- **New Release** (the usual way): change the version, merge it into `main` through a pull request, and the
-  **New Release** workflow builds a draft GitHub Release with installers, `SHA256SUMS.txt` and an `.oake.zip` proof.
-  Review the draft and publish it.
-  ```bash
-  npm run version:set 0.2.0
-  ```
-  If a build fails, use **Re-run failed jobs** on that run.
-- **Manual Tag** (the tag must match the version in the repository):
+- **Merge to `main` (Automatic Release)**: when a pull request is merged into `main` and all 3-OS CI checks pass,
+  the **CI** workflow automatically initiates a new release:
+  - If the version in the repo was not bumped manually (i.e. `v<version>` already exists), CI auto-bumps the patch
+    version (`0.1.2` → `0.1.3`) across `package.json`, `Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, and
+    `Cargo.lock` and pushes a `chore(release): vX.Y.Z [skip ci]` commit to `main`.
+  - To choose a specific minor or major version instead, set it in your PR before merging:
+    ```bash
+    npm run version:set 0.2.0
+    ```
+  - CI then invokes `.github/workflows/release-desktop.yml` to build all 3-OS installers, generate `SHA256SUMS.txt`
+    and an `.oake.zip` provenance proof, attach `latest.json` (when update signing is configured), and publish the
+    GitHub Release automatically once every build and attestation job succeeds.
+  - Include `[skip release]` in the merge commit message to skip creating a release for a specific merge.
+  - If `main` has branch protection rules that block `GITHUB_TOKEN` pushes, configure a `RELEASE_TOKEN` repository
+    secret with push access to `main`.
+  - If a build fails, use **Re-run failed jobs** on that run.
+- **Manual Tag** (creates a draft release; the tag must match the version in the repository):
   ```bash
   git tag v0.2.0
   git push origin v0.2.0

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getOakeBin } from './helpers/oake-bin.ts';
 
 const REPO_ROOT = process.cwd();
 const OAKE_DIR = REPO_ROOT;
@@ -85,7 +86,7 @@ describe('OAKe Standalone Repo Scaffold & Metadata', () => {
 		assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
 		assert.equal(pkg.license, 'Apache-2.0');
 		assert.equal(pkg.type, 'module');
-		assert.deepEqual(pkg.bin, { oake: './cli/oake.mjs' });
+		assert.deepEqual(pkg.bin, { oake: './scripts/oake-bin.mjs' });
 
 		const expectedScripts = [
 			'oake',
@@ -126,7 +127,18 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 		assert.match(ciText, /swatinem\/rust-cache@[0-9a-f]{40}\b/);
 		assert.match(ciText, /node scripts\/generate-icons\.mjs/);
 		assert.match(ciText, /node scripts\/build-desktop\.mjs --check/);
-		assert.match(ciText, /cargo check --manifest-path desktop\/src-tauri\/Cargo\.toml/);
+		assert.match(ciText, /cargo check --workspace/);
+
+		// Automatic release initiation after 3-OS checks pass on main
+		assert.match(ciText, /prepare-release:/);
+		assert.match(ciText, /needs:\s*check/);
+		assert.match(ciText, /scripts\/set-version\.mjs --next/);
+		assert.match(ciText, /uses:\s*\.\/\.github\/workflows\/release-desktop\.yml/);
+		assert.match(ciText, /publish:\s*true/);
+		assert.ok(
+			!fs.existsSync(path.join(OAKE_DIR, '.github', 'workflows', 'new-release.yml')),
+			'new-release.yml should be removed so it does not race with ci.yml on pushes to main'
+		);
 	});
 
 	it('release-desktop.yml is valid YAML and defines 3-OS release builds + provenance attestation', () => {
@@ -137,6 +149,9 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 		// Triggers
 		assert.match(relText, /tags:\s*\n\s*-\s*["']?v\*["']?/);
 		assert.match(relText, /workflow_dispatch:/);
+		assert.match(relText, /workflow_call:/);
+		assert.match(relText, /publish:/);
+		assert.match(relText, /RELEASE_REF:/);
 
 		// 3-OS matrix & targets
 		assert.match(relText, /macos-latest/);
@@ -161,20 +176,21 @@ describe('GitHub Actions Workflows (3-OS Matrix & Provenance)', () => {
 			assert.ok(relText.includes(secret), `release-desktop.yml missing secret ${secret}`);
 		}
 
-		// Provenance attestation job
+		// Provenance attestation job + optional publish
 		assert.match(relText, /provenance-attestation:/);
 		assert.match(relText, /needs:\s*(\[[^\]]*)?build-desktop/);
 		assert.match(relText, /SHA256SUMS\.txt/);
-		assert.match(relText, /node cli\/oake\.mjs capture/);
+		assert.match(relText, /\.\/target\/release\/oake capture/);
 		assert.match(relText, /\.oake\/proofs\/\*\.oake\.zip/);
+		assert.match(relText, /-F draft=false/);
 	});
 });
 
 describe('Command-line tool execution', () => {
 	it('runs a standalone offline capture and verify', () => {
-		const oakeCliPath = path.join(OAKE_DIR, 'cli', 'oake.mjs');
+		const oakeBin = getOakeBin();
 		if (process.platform !== 'win32') {
-			assert.ok((fs.statSync(oakeCliPath).mode & 0o111) !== 0, 'cli/oake.mjs must be executable');
+			assert.ok((fs.statSync(oakeBin).mode & 0o111) !== 0, 'oake binary must be executable');
 		}
 
 		const workDir = makeTempDir('oake-standalone-cli-');
@@ -182,20 +198,20 @@ describe('Command-line tool execution', () => {
 		const sampleFile = path.join(workDir, 'artifact.txt');
 		fs.writeFileSync(sampleFile, 'hello standalone oake\n', 'utf8');
 
-		const helpOut = execFileSync(process.execPath, [oakeCliPath, '--help'], {
+		const helpOut = execFileSync(oakeBin, ['--help'], {
 			cwd: workDir,
 			env: { ...process.env, OAKE_HOME: oakeHome },
 			encoding: 'utf8'
 		});
 		assert.match(helpOut, /OAKe Local-First Provenance CLI/);
 
-		execFileSync(process.execPath, [oakeCliPath, 'init'], {
+		execFileSync(oakeBin, ['init'], {
 			cwd: workDir,
 			env: { ...process.env, OAKE_HOME: oakeHome },
 			encoding: 'utf8'
 		});
 
-		execFileSync(process.execPath, [oakeCliPath, 'capture', sampleFile, '--offline', '--dir', workDir], {
+		execFileSync(oakeBin, ['capture', sampleFile, '--offline', '--dir', workDir], {
 			cwd: workDir,
 			env: { ...process.env, OAKE_HOME: oakeHome },
 			encoding: 'utf8'
@@ -206,15 +222,16 @@ describe('Command-line tool execution', () => {
 		assert.equal(proofs.length, 1, 'Expected one .oake.zip proof bundle');
 
 		const verifyOut = expectIncomplete(() =>
-execFileSync(
-			process.execPath,
-			[oakeCliPath, 'verify', path.join(proofsDir, proofs[0]), '--file', sampleFile, '--offline'],
-			{
-				cwd: workDir,
-				env: { ...process.env, OAKE_HOME: oakeHome },
-				encoding: 'utf8'
-			}
-		));
+			execFileSync(
+				oakeBin,
+				['verify', path.join(proofsDir, proofs[0]), '--file', sampleFile, '--offline'],
+				{
+					cwd: workDir,
+					env: { ...process.env, OAKE_HOME: oakeHome },
+					encoding: 'utf8'
+				}
+			)
+		);
 		assert.match(verifyOut, /VERIFIED|valid|Ed25519/i);
 	});
 });
@@ -236,10 +253,13 @@ describe('build-desktop.mjs --export-repo', () => {
 		// Required exported files
 		for (const rel of [
 			'package.json',
+			'Cargo.toml',
+			'Cargo.lock',
 			'LICENSE',
 			'.gitignore',
 			'README.md',
-			'cli/oake.mjs',
+			'crates/oake-core/Cargo.toml',
+			'crates/oake-cli/Cargo.toml',
 			'scripts/build-desktop.mjs',
 			'.github/workflows/ci.yml',
 			'.github/workflows/release-desktop.yml'
@@ -250,6 +270,7 @@ describe('build-desktop.mjs --export-repo', () => {
 		// Excluded directories should not be present
 		for (const excluded of [
 			'node_modules',
+			'target',
 			'dist',
 			'.oake',
 			'desktop/src-tauri/target',
@@ -266,12 +287,5 @@ describe('build-desktop.mjs --export-repo', () => {
 			encoding: 'utf8'
 		}).trim();
 		assert.equal(branch, 'main');
-
-		// CLI executes directly inside exported repo
-		const exportedHelp = execFileSync(process.execPath, ['cli/oake.mjs', '--help'], {
-			cwd: exportDir,
-			encoding: 'utf8'
-		});
-		assert.match(exportedHelp, /OAKe Local-First Provenance CLI/);
 	});
 });
