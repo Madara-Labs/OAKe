@@ -125,12 +125,14 @@ jobs:
           tag="v$next"
 
           if [ "$next" != "$current" ]; then
+            allowed_files="package.json Cargo.toml crates/oake-cli/Cargo.toml desktop/src-tauri/tauri.conf.json Cargo.lock integrations/jupyter/pyproject.toml integrations/vscode/package.json integrations/obsidian/manifest.json packaging/homebrew/oake.rb"
             node scripts/set-version.mjs "$next"
             node scripts/set-version.mjs --check "$next"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add package.json Cargo.toml crates/oake-cli/Cargo.toml desktop/src-tauri/tauri.conf.json Cargo.lock integrations/jupyter/pyproject.toml integrations/vscode/package.json integrations/obsidian/manifest.json packaging/homebrew/oake.rb
+            git add $allowed_files
             git commit -m "chore(release): $tag [skip ci]"
+            bump_sha=$(git rev-parse HEAD)
 
             branch="release/$tag"
             git push origin "HEAD:refs/heads/$branch"
@@ -140,12 +142,18 @@ jobs:
               --head "$branch" \
               --title "chore(release): $tag" \
               --body "Automated version bump for $tag.")
-            gh pr merge "$pr_url" --squash --auto --delete-branch
+            gh pr merge "$pr_url" --squash --auto --delete-branch --match-head-commit "$bump_sha"
 
             echo "Opened $pr_url and enabled auto-merge; waiting for it to merge..." >> "$GITHUB_STEP_SUMMARY"
 
             for _ in $(seq 1 120); do
-              state=$(gh pr view "$pr_url" --json state,mergeCommit --jq '.state')
+              pr_json=$(gh pr view "$pr_url" --json state,mergeCommit,headRefOid)
+              state=$(printf '%s' "$pr_json" | jq -r '.state')
+              head_sha=$(printf '%s' "$pr_json" | jq -r '.headRefOid')
+              if [ "$head_sha" != "$bump_sha" ]; then
+                echo "::error::$pr_url head moved to $head_sha, expected $bump_sha; aborting"
+                exit 1
+              fi
               if [ "$state" = "MERGED" ]; then
                 break
               fi
@@ -162,6 +170,18 @@ jobs:
             fi
 
             release_sha=$(gh pr view "$pr_url" --json mergeCommit --jq '.mergeCommit.oid')
+            git fetch origin main --depth=2
+
+            changed_files=$(git diff --name-only "$release_sha^" "$release_sha")
+            for f in $changed_files; do
+              case " $allowed_files " in
+                *" $f "*) ;;
+                *)
+                  echo "::error::Merge commit $release_sha touched unexpected file: $f"
+                  exit 1
+                  ;;
+              esac
+            done
           else
             release_sha=$(git rev-parse HEAD)
           fi
