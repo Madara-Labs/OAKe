@@ -2,9 +2,14 @@
   "name": "oake-provenance",
   "displayName": "OAKe Provenance",
   "description": "Create and verify local-first cryptographic provenance proofs (Ed25519 + RFC 3161 + OpenTimestamps) for code, LaTeX papers, notebooks, and datasets.",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "madara-labs",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Madara-Labs/OAKe.git"
+  },
+  "homepage": "https://github.com/Madara-Labs/OAKe#readme",
   "engines": {
     "vscode": "^1.85.0"
   },

@@ -1279,6 +1279,7 @@ fn cmd_rpc(args: &ParsedArgs) -> Result<i32, String> {
         "verify_replay" => serde_json::to_value(snapshot::verify_replay(req_str("replay_path")?)?).map_err(|e| e.to_string())?,
         "folder_settings" => serde_json::to_value(snapshot::folder_settings(req_str("path")?)?).map_err(|e| e.to_string())?,
         "set_folder_publish" => serde_json::to_value(snapshot::set_folder_publish(req_str("path")?, opt_bool("publish"))?).map_err(|e| e.to_string())?,
+        "inspect_folder_proofs" => serde_json::to_value(snapshot::inspect_folder_proofs(req_str("path")?)?).map_err(|e| e.to_string())?,
         "sync_proofs" => serde_json::to_value(snapshot::sync_proofs(req_str("path")?, opt_bool("offline"))?).map_err(|e| e.to_string())?,
         "tsa_roots" => json!({ "pem": oake_core::tsa_roots_pem() }),
         other => return Err(format!("Unknown RPC command: {}", other)),

@@ -21,6 +21,7 @@
   ],
   "files": [
     "scripts/oake-bin.mjs",
+    "scripts/install-bin.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -34,6 +35,7 @@
     "oake": "./scripts/oake-bin.mjs"
   },
   "scripts": {
+    "postinstall": "node scripts/install-bin.mjs --postinstall",
     "oake": "node scripts/oake-bin.mjs",
     "cli:build": "cargo build --release -p oake-cli",
     "github-app": "node github-app/server.mjs",

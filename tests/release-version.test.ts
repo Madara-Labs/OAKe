@@ -5,7 +5,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const FILES = ['package.json', 'Cargo.toml', 'desktop/src-tauri/tauri.conf.json', 'Cargo.lock'];
+const FILES = [
+	'package.json',
+	'Cargo.toml',
+	'crates/oake-cli/Cargo.toml',
+	'desktop/src-tauri/tauri.conf.json',
+	'Cargo.lock',
+	'integrations/jupyter/pyproject.toml',
+	'integrations/vscode/package.json',
+	'integrations/obsidian/manifest.json',
+	'packaging/homebrew/oake.rb'
+];
 const script = path.resolve('scripts/set-version.mjs');
 
 function copy() {

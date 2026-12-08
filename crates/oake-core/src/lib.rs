@@ -1,3 +1,4 @@
+pub mod ignore;
 pub mod oake_core;
 pub mod snapshot;
 #[cfg(windows)]

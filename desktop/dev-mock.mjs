@@ -401,6 +401,24 @@ export const mockHandlers = {
 		return { publish: f.publish };
 	},
 
+	async inspect_folder_proofs({ path }) {
+		const f = folders.get(path);
+		return {
+			found: false,
+			verified_count: 0,
+			earlier_count: 0,
+			snapshot_proof_count: 0,
+			file_proof_count: 0,
+			owned_by_this_device: false,
+			other_key_count: 0,
+			unverified_count: 0,
+			earliest_at: null,
+			latest_at: null,
+			has_local_store: Boolean(f && f.snaps.length > 0),
+			proofs: []
+		};
+	},
+
 	async sync_proofs({ path, offline }) {
 		const f = getFolder(path);
 		const now = Date.now();

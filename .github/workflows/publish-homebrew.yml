@@ -1,0 +1,97 @@
+name: Publish Homebrew Formula
+
+on:
+  release:
+    types:
+      - published
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.2)"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to checkout"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.2). Defaults to package.json version."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  homebrew:
+    name: Update Homebrew Formula
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve release tag and compute tarball SHA-256
+        id: formula
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GITHUB_EVENT_NAME}" ] && [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            ver=$(node scripts/set-version.mjs --check)
+            tag="v${ver}"
+          fi
+          tarball_url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${tag}.tar.gz"
+          curl -fsSL "$tarball_url" -o release.tar.gz
+          sha=$(sha256sum release.tar.gz | awk '{print $1}')
+
+          mkdir -p dist-homebrew
+          sed \
+            -e "s|refs/tags/v[0-9]\+\.[0-9]\+\.[0-9]\+\.tar\.gz|refs/tags/${tag}.tar.gz|g" \
+            -e "s|sha256 \"[^\"]*\"|sha256 \"${sha}\"|g" \
+            packaging/homebrew/oake.rb > dist-homebrew/oake.rb
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          cat dist-homebrew/oake.rb
+
+      - name: Upload rendered Homebrew formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist-homebrew/oake.rb
+
+      - name: Push Formula/oake.rb to Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'Madara-Labs/homebrew-tap' }}
+          RELEASE_TAG: ${{ steps.formula.outputs.tag }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "Skipped pushing to ${TAP_REPO}: configure HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO})." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp dist-homebrew/oake.rb tap/Formula/oake.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Formula/oake.rb && git ls-files --error-unmatch Formula/oake.rb >/dev/null 2>&1; then
+            echo "Homebrew tap formula is already up to date for ${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git add Formula/oake.rb
+          git commit -m "oake ${RELEASE_TAG}"
+          git push origin HEAD
+          echo "Updated ${TAP_REPO} Formula/oake.rb to ${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"

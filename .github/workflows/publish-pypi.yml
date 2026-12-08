@@ -1,0 +1,101 @@
+name: Publish PyPI Package (oake-jupyter)
+
+on:
+  release:
+    types:
+      - published
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to checkout"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and validate distributions without publishing to PyPI"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish oake-jupyter to PyPI
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & check tools
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdist and wheel
+        working-directory: integrations/jupyter
+        run: python -m build
+
+      - name: Validate distributions
+        working-directory: integrations/jupyter
+        run: twine check dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: oake-jupyter-dist
+          path: integrations/jupyter/dist/*
+
+      - name: Check PyPI publishing configuration
+        id: creds
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          TRUSTED: ${{ vars.PYPI_TRUSTED_PUBLISHER }}
+        run: |
+          if [ -n "$PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "$TRUSTED" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to PyPI (API token)
+        if: >-
+          (github.event_name != 'workflow_dispatch' || !inputs.dry_run) &&
+          steps.creds.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: integrations/jupyter/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: >-
+          (github.event_name != 'workflow_dispatch' || !inputs.dry_run) &&
+          steps.creds.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: integrations/jupyter/dist
+          skip-existing: true
+
+      - name: Note missing PyPI credentials
+        if: >-
+          (github.event_name != 'workflow_dispatch' || !inputs.dry_run) &&
+          steps.creds.outputs.mode == 'none'
+        run: |
+          echo "Skipped PyPI publish: set secret PYPI_API_TOKEN or repo variable PYPI_TRUSTED_PUBLISHER=true (after registering Trusted Publisher on PyPI)." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,93 @@
+name: Publish VS Code & Open VSX Extension
+
+on:
+  release:
+    types:
+      - published
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to attach .vsix to"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to checkout"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Package .vsix without publishing to VS Code Marketplace or Open VSX"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Package & Publish VS Code Extension
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Copy LICENSE into extension directory
+        run: cp LICENSE integrations/vscode/LICENSE
+
+      - name: Package .vsix
+        id: pkg
+        working-directory: integrations/vscode
+        run: |
+          npx --yes @vscode/vsce package --no-dependencies
+          vsix=$(ls -1 *.vsix | head -n 1)
+          echo "vsix=${vsix}" >> "$GITHUB_OUTPUT"
+          ls -la "$vsix"
+
+      - name: Upload .vsix workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oake-vscode-vsix
+          path: integrations/vscode/*.vsix
+
+      - name: Attach .vsix to GitHub Release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "${RELEASE_TAG}" "integrations/vscode/${{ steps.pkg.outputs.vsix }}" --clobber
+
+      - name: Publish to VS Code Marketplace
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        working-directory: integrations/vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "Skipped VS Code Marketplace publish: VSCE_PAT secret is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npx --yes @vscode/vsce publish --packagePath "${{ steps.pkg.outputs.vsix }}" -p "$VSCE_PAT"
+
+      - name: Publish to Open VSX (Cursor, Windsurf, Positron, VSCodium)
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        working-directory: integrations/vscode
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "Skipped Open VSX publish: OVSX_PAT secret is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npx --yes ovsx publish "${{ steps.pkg.outputs.vsix }}" -p "$OVSX_PAT"

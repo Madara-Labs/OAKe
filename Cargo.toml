@@ -11,3 +11,7 @@ version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Madara Labs <founders@madaralabs.cc>"]
+repository = "https://github.com/Madara-Labs/OAKe"
+homepage = "https://github.com/Madara-Labs/OAKe"
+keywords = ["provenance", "attestation", "timestamp", "rfc3161", "opentimestamps"]
+categories = ["cryptography", "command-line-utilities"]

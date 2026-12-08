@@ -152,28 +152,150 @@ describe('Editor plugins & pre-commit hook', () => {
 });
 
 describe('Packaging, distribution & deployment workflows', () => {
-	it('package.json limits npm tarball to launcher, README, and LICENSE (verified via npm pack --dry-run)', () => {
+	it('package.json limits npm tarball to launcher, installer, README, and LICENSE (verified via npm pack --dry-run)', () => {
 		const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-		assert.deepEqual(pkg.files, ['scripts/oake-bin.mjs', 'README.md', 'LICENSE']);
+		assert.deepEqual(pkg.files, ['scripts/oake-bin.mjs', 'scripts/install-bin.mjs', 'README.md', 'LICENSE']);
 		assert.equal(pkg.publishConfig?.access, 'public');
+		assert.equal(pkg.scripts?.postinstall, 'node scripts/install-bin.mjs --postinstall');
 
-		const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' });
-		assert.equal(pack.status, 0, pack.stderr);
+		const pack = process.env.npm_execpath
+			? spawnSync(process.execPath, [process.env.npm_execpath, 'pack', '--dry-run', '--json'], { encoding: 'utf8' })
+			: spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['pack', '--dry-run', '--json'], {
+					encoding: 'utf8',
+					shell: process.platform === 'win32'
+				});
+		assert.equal(pack.status, 0, pack.error?.message || pack.stderr);
 		const info = JSON.parse(pack.stdout);
 		const paths = info[0].files.map((f: { path: string }) => f.path).sort();
-		assert.deepEqual(paths, ['LICENSE', 'README.md', 'package.json', 'scripts/oake-bin.mjs']);
+		assert.deepEqual(paths, [
+			'LICENSE',
+			'README.md',
+			'package.json',
+			'scripts/install-bin.mjs',
+			'scripts/oake-bin.mjs'
+		]);
 	});
 
-	it('GitHub Pages verifier, npm publish, Overleaf, Docker, Fly, Render, PyPI, and Homebrew configs are present and valid', () => {
+	it('scripts/install-bin.mjs verifies SHA-256 checksums, extracts binaries, and rejects tampered archives', async () => {
+		const crypto = await import('node:crypto');
+		const installer = await import('../scripts/install-bin.mjs');
+
+		assert.equal(installer.resolveTargetTriple('darwin', 'arm64')?.triple, 'aarch64-apple-darwin');
+		assert.equal(installer.resolveTargetTriple('darwin', 'x64')?.triple, 'x86_64-apple-darwin');
+		assert.equal(installer.resolveTargetTriple('linux', 'x64')?.triple, 'x86_64-unknown-linux-gnu');
+		assert.equal(installer.resolveTargetTriple('win32', 'x64')?.triple, 'x86_64-pc-windows-msvc');
+		assert.equal(installer.resolveTargetTriple('freebsd', 'riscv64'), null);
+
+		const workDir = makeTempDir('oake-bin-dl-');
+		const payloadBin = path.join(workDir, 'oake');
+		fs.writeFileSync(payloadBin, '#!/bin/sh\necho fake-oake\n', { mode: 0o755 });
+		const archiveName = 'oake-cli-aarch64-apple-darwin.tar.gz';
+		const archivePath = path.join(workDir, archiveName);
+		execFileSync('tar', ['-czf', archiveName, 'oake'], { cwd: workDir });
+		const archiveBuf = fs.readFileSync(archivePath);
+		const goodSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+		const sumsText = `${goodSha}  oake-cli-aarch64-apple-darwin.tar.gz\n`;
+
+		const mockFetch = async (url: string) => {
+			if (url.endsWith('/SHA256SUMS.txt')) return new Response(sumsText, { status: 200 });
+			if (url.endsWith('/oake-cli-aarch64-apple-darwin.tar.gz')) return new Response(archiveBuf, { status: 200 });
+			return new Response('not found', { status: 404 });
+		};
+
+		const destPath = path.join(workDir, 'installed', 'oake');
+		await installer.downloadAndVerifyBinary({
+			version: '0.1.2',
+			platform: 'darwin',
+			arch: 'arm64',
+			destPath,
+			baseUrl: 'https://releases.example.test/v0.1.2',
+			fetchImpl: mockFetch
+		});
+		assert.ok(fs.existsSync(destPath));
+		assert.match(fs.readFileSync(destPath, 'utf8'), /fake-oake/);
+
+		const tamperedFetch = async (url: string) => {
+			if (url.endsWith('/SHA256SUMS.txt')) return new Response(`${'0'.repeat(64)}  oake-cli-aarch64-apple-darwin.tar.gz\n`, { status: 200 });
+			if (url.endsWith('/oake-cli-aarch64-apple-darwin.tar.gz')) return new Response(archiveBuf, { status: 200 });
+			return new Response('not found', { status: 404 });
+		};
+		await assert.rejects(
+			() =>
+				installer.downloadAndVerifyBinary({
+					version: '0.1.2',
+					platform: 'darwin',
+					arch: 'arm64',
+					destPath: path.join(workDir, 'bad', 'oake'),
+					baseUrl: 'https://releases.example.test/v0.1.2',
+					fetchImpl: tamperedFetch
+				}),
+			/SHA-256 mismatch/
+		);
+	});
+
+	it('all publishing, packaging, and deployment workflows are present and valid', () => {
+		const workflows = [
+			'.github/workflows/pages-verifier.yml',
+			'.github/workflows/publish-npm.yml',
+			'.github/workflows/publish-pypi.yml',
+			'.github/workflows/publish-crates.yml',
+			'.github/workflows/publish-homebrew.yml',
+			'.github/workflows/publish-vscode.yml',
+			'.github/workflows/publish-obsidian.yml',
+			'.github/workflows/publish-github-app.yml',
+			'.github/workflows/release-desktop.yml',
+			'.github/workflows/ci.yml'
+		];
+		for (const wf of workflows) {
+			const text = fs.readFileSync(path.resolve(wf), 'utf8');
+			assert.ok(!text.includes('\t'), `${wf} must not contain tabs`);
+		}
+
 		const pagesYml = fs.readFileSync(path.resolve('.github/workflows/pages-verifier.yml'), 'utf8');
 		assert.match(pagesYml, /integrations\/web-verifier\/index\.html/);
 		assert.match(pagesYml, /actions\/deploy-pages@v4/);
-		assert.ok(!pagesYml.includes('\t'));
 
 		const npmYml = fs.readFileSync(path.resolve('.github/workflows/publish-npm.yml'), 'utf8');
 		assert.match(npmYml, /npm publish --provenance --access public/);
 		assert.match(npmYml, /npm pack --dry-run/);
-		assert.ok(!npmYml.includes('\t'));
+
+		const pypiYml = fs.readFileSync(path.resolve('.github/workflows/publish-pypi.yml'), 'utf8');
+		assert.match(pypiYml, /pypa\/gh-action-pypi-publish/);
+		assert.match(pypiYml, /integrations\/jupyter/);
+
+		const cratesYml = fs.readFileSync(path.resolve('.github/workflows/publish-crates.yml'), 'utf8');
+		assert.match(cratesYml, /cargo publish -p oake-core/);
+		assert.match(cratesYml, /cargo publish -p oake-cli/);
+
+		const brewYml = fs.readFileSync(path.resolve('.github/workflows/publish-homebrew.yml'), 'utf8');
+		assert.match(brewYml, /Formula\/oake\.rb/);
+
+		const vscYml = fs.readFileSync(path.resolve('.github/workflows/publish-vscode.yml'), 'utf8');
+		assert.match(vscYml, /@vscode\/vsce/);
+		assert.match(vscYml, /ovsx publish/);
+
+		const obsYml = fs.readFileSync(path.resolve('.github/workflows/publish-obsidian.yml'), 'utf8');
+		assert.match(obsYml, /oake-obsidian-plugin\.zip/);
+
+		const ghAppYml = fs.readFileSync(path.resolve('.github/workflows/publish-github-app.yml'), 'utf8');
+		assert.match(ghAppYml, /ghcr\.io/);
+
+		const releaseYml = fs.readFileSync(path.resolve('.github/workflows/release-desktop.yml'), 'utf8');
+		assert.match(releaseYml, /oake-cli-\$t/);
+		assert.match(releaseYml, /publish-npm\.yml/);
+		assert.match(releaseYml, /publish-pypi\.yml/);
+		assert.match(releaseYml, /publish-crates\.yml/);
+		assert.match(releaseYml, /publish-homebrew\.yml/);
+		assert.match(releaseYml, /publish-vscode\.yml/);
+		assert.match(releaseYml, /publish-obsidian\.yml/);
+		assert.match(releaseYml, /publish-github-app\.yml/);
+
+		const installSh = fs.readFileSync(path.resolve('scripts/install.sh'), 'utf8');
+		assert.match(installSh, /SHA256SUMS\.txt/);
+		assert.match(installSh, /oake-cli-/);
+		if (process.platform !== 'win32') {
+			assert.ok((fs.statSync(path.resolve('scripts/install.sh')).mode & 0o111) !== 0, 'install.sh must be executable');
+		}
 
 		const overleafYml = fs.readFileSync(path.resolve('integrations/overleaf/oake-overleaf.yml'), 'utf8');
 		assert.match(overleafYml, /Madara-Labs\/OAKe@main/);

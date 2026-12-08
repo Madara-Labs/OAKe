@@ -842,6 +842,14 @@ fn write_new_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut options.open(path)?, contents)
 }
 
+/// Reads this computer's existing public key without creating an identity file if absent.
+pub(crate) fn read_existing_pubkey() -> Option<String> {
+    let key_path = get_oake_home().ok()?.join("id_ed25519.json");
+    let raw = fs::read_to_string(&key_path).ok()?;
+    let stored = serde_json::from_str::<StoredIdentityFile>(&raw).ok()?;
+    Some(stored.pubkey)
+}
+
 pub(crate) fn load_or_create_identity_internal() -> Result<(StoredIdentityFile, SigningKey, PathBuf), String> {
     let oake_home = get_oake_home()?;
     fs::create_dir_all(&oake_home)
@@ -1115,10 +1123,6 @@ fn canonicalize_and_hash(file_path: &Path, canon_method: &str) -> Result<(String
     }
 }
 
-fn should_skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | "node_modules" | ".oake" | "target")
-}
-
 fn should_skip_file(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -1132,8 +1136,15 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     if !root.is_dir() {
         return Err(format!("Workspace path is not a directory: {}", root.display()));
     }
+    let mut matcher = crate::ignore::IgnoreMatcher::new(root, true);
     let mut collected = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        ancestor_ignored: bool,
+        matcher: &mut crate::ignore::IgnoreMatcher,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
         let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
             .map_err(|e| format!("Failed to read directory {}: {}", dir.display(), e))?
             .filter_map(|res| res.ok())
@@ -1147,13 +1158,17 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
             };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
+            let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
             if file_type.is_dir() {
-                if should_skip_dir(&name) {
+                let dir_ignored = matcher.is_ignored(&rel, &name, true, ancestor_ignored);
+                if dir_ignored && matcher.can_prune_dir(&rel, &name) {
                     continue;
                 }
-                walk(&path, out)?;
+                matcher.load_dir(&path, &rel);
+                walk(root, &path, dir_ignored, matcher, out)?;
             } else if file_type.is_file() {
-                if should_skip_file(&path) {
+                if matcher.is_ignored(&rel, &name, false, ancestor_ignored) || should_skip_file(&path)
+                {
                     continue;
                 }
                 out.push(path);
@@ -1161,7 +1176,7 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<PathBuf>, String> {
         }
         Ok(())
     }
-    walk(root, &mut collected)?;
+    walk(root, root, false, &mut matcher, &mut collected)?;
     Ok(collected)
 }
 
@@ -2739,33 +2754,37 @@ fn build_workspace_summary(rec: &StoredWorkspaceRecord) -> WorkspaceSummary {
         };
     }
 
-    match scan_workspace_ref(&rec.path) {
-        Ok(scan) => WorkspaceSummary {
-            path: scan.workspace_path,
-            name: scan.workspace_name,
-            exists: true,
-            added_at: rec.added_at.clone(),
-            total_files: scan.counts.total,
-            anchored_count: scan.counts.anchored,
-            modified_count: scan.counts.modified,
-            untracked_count: scan.counts.untracked,
-            commit_count: scan.counts.commits,
-            chain_valid: scan.chain_valid,
-            last_anchored_ts: scan.commits.first().map(|c| c.captured_ts.clone()),
-        },
-        Err(_) => WorkspaceSummary {
-            path: rec.path.clone(),
-            name,
-            exists: true,
-            added_at: rec.added_at.clone(),
-            total_files: 0,
-            anchored_count: 0,
-            modified_count: 0,
-            untracked_count: 0,
-            commit_count: 0,
-            chain_valid: true,
-            last_anchored_ts: None,
-        },
+    // Metadata-only summary: avoid walking/hashing the entire workspace during `add_workspace`
+    // and `list_workspaces` (snapshots maintain their own stat-cached tree and the Desktop UI
+    // only reads `path`, `name`, and `exists` here).
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let workspace_path = clean_path_string(&root_canon);
+    let workspace_name = root_canon
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(name);
+    let index_path = root_canon.join(".oake").join("index.jsonl");
+    let (commit_count, chain_valid, last_anchored_ts) = match read_local_index(&index_path) {
+        Ok(rows) => {
+            let valid = verify_index_chain(&rows);
+            let last_ts = rows.last().map(|r| r.captured_ts.clone());
+            (rows.len(), valid, last_ts)
+        }
+        Err(_) => (0, true, None),
+    };
+
+    WorkspaceSummary {
+        path: workspace_path,
+        name: workspace_name,
+        exists: true,
+        added_at: rec.added_at.clone(),
+        total_files: 0,
+        anchored_count: 0,
+        modified_count: 0,
+        untracked_count: 0,
+        commit_count,
+        chain_valid,
+        last_anchored_ts,
     }
 }
 

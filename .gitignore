@@ -7,3 +7,4 @@ dist/
 .DS_Store
 desktop/src-tauri/gen/
 __pycache__/
+vendor/

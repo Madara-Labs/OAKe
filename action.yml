@@ -60,9 +60,17 @@ runs:
     - name: Ensure native OAKe CLI binary is available
       shell: bash
       run: |
-        if ! command -v oake >/dev/null 2>&1 && [ ! -x "${{ github.action_path }}/target/release/oake" ]; then
-          cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml" -p oake-cli
+        if command -v oake >/dev/null 2>&1 || [ -x "${{ github.action_path }}/target/release/oake" ]; then
+          exit 0
         fi
+        if bin_path=$(node -e 'import("./scripts/install-bin.mjs").then(async m => { const p = m.getCacheBinPath(); await m.downloadAndVerifyBinary({ destPath: p }); console.log(p); })' --input-type=module 2>/dev/null); then
+          if [ -n "$bin_path" ] && [ -x "$bin_path" ]; then
+            echo "OAKE_BIN=$bin_path" >> "$GITHUB_ENV"
+            exit 0
+          fi
+        fi
+        cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml" -p oake-cli
+      working-directory: ${{ github.action_path }}
 
     - name: Run OAKe Action
       id: oake

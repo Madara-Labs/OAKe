@@ -1,8 +1,9 @@
 mod updates;
 
 use oake_core::snapshot::{
-    self, FolderSettings, ReplayExportResult, ReplayVerifyResult, RestoreResult,
-    SnapshotAnchorResult, SnapshotChanges, SnapshotResult, SnapshotSummary, SyncResult,
+    self, FolderPriorProofs, FolderSettings, ReplayExportResult, ReplayVerifyResult,
+    RestoreResult, SnapshotAnchorResult, SnapshotChanges, SnapshotResult, SnapshotSummary,
+    SyncResult,
 };
 use oake_core::{
     AnchorBatchResult, BundleVerifyResult, IdentityInfo, PushSummary, WorkspaceScanResult,
@@ -181,6 +182,11 @@ async fn set_folder_publish(path: String, publish: bool) -> Result<FolderSetting
 }
 
 #[tauri::command]
+async fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String> {
+    run_on_worker_thread(move || snapshot::inspect_folder_proofs(path)).await
+}
+
+#[tauri::command]
 async fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
     run_on_worker_thread(move || snapshot::sync_proofs(path, offline)).await
 }
@@ -241,6 +247,7 @@ pub fn run() {
             replay_restore,
             folder_settings,
             set_folder_publish,
+            inspect_folder_proofs,
             sync_proofs,
             open_public_record,
         ])

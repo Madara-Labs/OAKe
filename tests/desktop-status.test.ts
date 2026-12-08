@@ -237,16 +237,48 @@ describe('Prove now availability', () => {
 		assert.equal(during.disabled, true);
 		assert.equal(during.reason, 'cooldown');
 		assert.equal(during.cooldownUntil, NOW + 40_000);
+		assert.equal(during.cooldownDurationMs, S.MANUAL_COOLDOWN_MS);
 		assert.match(during.note, /^Wait a minute before proving again \(ready at .+\)\.$/);
 
 		const after = S.proveNowState({ ...readyBase, manualProofAt: NOW - 60_000, now: NOW });
 		assert.equal(after.disabled, false);
 		assert.equal(after.reason, null);
 		assert.equal(after.cooldownUntil, null);
+		assert.equal(after.cooldownDurationMs, null);
 
 		// Clock skew backwards does not trap the button forever.
 		const skewed = S.proveNowState({ ...readyBase, manualProofAt: NOW + 5 * 60_000, now: NOW });
 		assert.equal(skewed.disabled, false);
+	});
+
+	it('computes live cooldown progress and formatted countdown labels for the visual cue', () => {
+		assert.equal(S.formatCooldown(0), '0s');
+		assert.equal(S.formatCooldown(9), '9s');
+		assert.equal(S.formatCooldown(60), '1m');
+		assert.equal(S.formatCooldown(65), '1m 05s');
+		assert.equal(S.formatCooldown(300), '5m');
+		assert.equal(S.formatCooldown(3900), '1h 5m');
+
+		assert.equal(S.cooldownMetrics(0, 60_000, NOW), null);
+		assert.equal(S.cooldownMetrics(NOW, 60_000, NOW), null);
+		assert.equal(S.cooldownMetrics(NOW - 1000, 60_000, NOW), null);
+
+		const mid = S.cooldownMetrics(NOW + 30_000, 60_000, NOW);
+		assert.equal(mid.remainingSecs, 30);
+		assert.equal(mid.progress, 0.5);
+		assert.equal(mid.pct, 50);
+		assert.equal(mid.label, '30s');
+
+		const nearEnd = S.cooldownMetrics(NOW + 1200, 60_000, NOW);
+		assert.equal(nearEnd.remainingSecs, 2);
+		assert.equal(nearEnd.pct, 98);
+		assert.equal(nearEnd.label, '2s');
+
+		// Longer backoff windows expand totalMs so progress never goes negative.
+		const backoff = S.cooldownMetrics(NOW + 300_000, 60_000, NOW);
+		assert.equal(backoff.totalMs, 300_000);
+		assert.equal(backoff.progress, 0);
+		assert.equal(backoff.label, '5m');
 	});
 });
 
@@ -328,5 +360,18 @@ describe('Desktop preview mock', () => {
 		assert.match(app, /data-action="send-bitcoin"[^>]*>Send to Bitcoin now<\/button>/);
 		assert.match(app, /otsProvisionalText/);
 		assert.match(app, /hasEligibleProvisional/);
+	});
+
+	it('renders a live visual cooldown cue (ring, progress bar, and button fill) for active cooldowns', () => {
+		const app = fs.readFileSync('desktop/ui/app.js', 'utf8');
+		const css = fs.readFileSync('desktop/ui/styles.css', 'utf8');
+		assert.match(app, /class="cooldown-cue/);
+		assert.match(app, /class="cooldown-ring"/);
+		assert.match(app, /role="progressbar"/);
+		assert.match(app, /is-cooldown/);
+		assert.match(app, /syncCooldownCues/);
+		assert.match(css, /\.btn\.is-cooldown::before/);
+		assert.match(css, /\.cooldown-ring-fg/);
+		assert.match(css, /\.cooldown-bar-fill/);
 	});
 });

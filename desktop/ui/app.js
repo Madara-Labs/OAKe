@@ -47,8 +47,10 @@
 		anchorLast: readJson(KEY_LAST, {}),
 		manualLast: Number(localStorage.getItem(KEY_MANUAL_LAST)) || 0,
 		busy: new Set(), // folders with a proof or publish running
+		saving: new Set(), // folders with a snapshot scan currently in flight
 		busyModal: false,
-		flow: null // the dialog currently open: { kind, ... }
+		flow: null, // the dialog currently open: { kind, ... }
+		proofDrawerSnapId: null
 	};
 
 	function readJson(key, fallback) {
@@ -96,6 +98,7 @@
 		sync_proofs: 'publish the proof',
 		folder_settings: 'read this folder’s settings',
 		set_folder_publish: 'change publishing for this folder',
+		inspect_folder_proofs: 'check for earlier proofs in this folder',
 		open_public_record: 'open the public record',
 		restore_snapshot: 'restore this version',
 		export_replay: 'save the replay file',
@@ -346,8 +349,156 @@
 		const delay = Math.max(250, untilMs - Date.now() + 100);
 		cooldownTimer = setTimeout(() => {
 			cooldownTimer = null;
-			if (state.view === 'folder') refreshHead();
+			if (state.view === 'folder') {
+				refreshHead();
+				flashReadyButton('prove-now');
+			}
 		}, delay);
+	}
+
+	const cooldownDurations = new Map();
+	function cooldownDurationFor(untilMs, nominalMs) {
+		const until = Number(untilMs) || 0;
+		if (!until) return Status.MANUAL_COOLDOWN_MS;
+		const existing = cooldownDurations.get(until);
+		if (existing) return existing;
+		const dur = Math.max(Number(nominalMs) || Status.MANUAL_COOLDOWN_MS, until - Date.now());
+		cooldownDurations.set(until, dur);
+		if (cooldownDurations.size > 32) {
+			const oldest = cooldownDurations.keys().next().value;
+			cooldownDurations.delete(oldest);
+		}
+		return dur;
+	}
+
+	function cooldownBtnAttrs(untilMs, durationMs, kind, path = '') {
+		const dur = cooldownDurationFor(untilMs, durationMs);
+		const m = Status.cooldownMetrics(untilMs, dur, Date.now());
+		if (!m) return { cls: '', attrs: '' };
+		return {
+			cls: ' is-cooldown',
+			attrs: ` data-cooldown-btn="${esc(kind)}" data-cooldown-until="${m.untilMs}" data-cooldown-duration="${m.totalMs}"${path ? ` data-cooldown-path="${esc(path)}"` : ''} style="--cooldown-pct:${m.pct}%"`
+		};
+	}
+
+	function cooldownCueHtml({ untilMs, durationMs, label = 'Cooldown', compact = false, kind = 'prove', path = '' }) {
+		const dur = cooldownDurationFor(untilMs, durationMs);
+		const m = Status.cooldownMetrics(untilMs, dur, Date.now());
+		if (!m) return '';
+		const dashOffset = (100 - m.pct).toFixed(1);
+		return `<span class="cooldown-cue${compact ? ' compact' : ''}" data-cooldown-until="${m.untilMs}" data-cooldown-duration="${m.totalMs}" data-cooldown-kind="${esc(kind)}"${path ? ` data-cooldown-path="${esc(path)}"` : ''}>
+			<span class="cooldown-pill">
+				<svg class="cooldown-ring" viewBox="0 0 20 20" aria-hidden="true">
+					<circle class="cooldown-ring-bg" cx="10" cy="10" r="7.5" />
+					<circle class="cooldown-ring-fg" cx="10" cy="10" r="7.5" pathLength="100" style="stroke-dashoffset:${dashOffset}" />
+				</svg>
+				<span class="cooldown-label">${esc(label)}</span>
+				<span class="cooldown-time" aria-hidden="true">${esc(m.label)}</span>
+			</span>
+			<span class="cooldown-track" role="progressbar" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(m.pct)}" aria-valuetext="${esc(`${m.label} remaining`)}">
+				<span class="cooldown-bar-fill" style="width:${m.pct}%"></span>
+			</span>
+		</span>`;
+	}
+
+	function flashReadyButton(action) {
+		const btn = document.querySelector(`#fv-status [data-action="${action}"]:not([disabled])`);
+		if (!btn) return;
+		btn.classList.remove('cooldown-ready');
+		void btn.offsetWidth;
+		btn.classList.add('cooldown-ready');
+		setTimeout(() => btn.classList.remove('cooldown-ready'), 950);
+	}
+
+	let cooldownTickTimer = null;
+	function stopCooldownTicker() {
+		if (cooldownTickTimer !== null) {
+			clearInterval(cooldownTickTimer);
+			cooldownTickTimer = null;
+		}
+	}
+
+	function syncCooldownCues() {
+		const nodes = document.querySelectorAll('[data-cooldown-until]');
+		if (!nodes.length) {
+			stopCooldownTicker();
+			return;
+		}
+		const now = Date.now();
+		const expiredKinds = new Set();
+		const expiredPaths = new Set();
+		for (const el of nodes) {
+			const untilMs = Number(el.dataset.cooldownUntil) || 0;
+			const durationMs = Number(el.dataset.cooldownDuration) || Status.MANUAL_COOLDOWN_MS;
+			const kind = el.dataset.cooldownBtn || el.dataset.cooldownKind || 'prove';
+			const path = el.dataset.cooldownPath || '';
+			const m = Status.cooldownMetrics(untilMs, durationMs, now);
+			if (!m) {
+				expiredKinds.add(kind);
+				if (path) expiredPaths.add(path);
+				continue;
+			}
+			if (el.hasAttribute('data-cooldown-btn')) {
+				el.style.setProperty('--cooldown-pct', `${m.pct}%`);
+			} else {
+				const ring = el.querySelector('.cooldown-ring-fg');
+				if (ring) ring.style.strokeDashoffset = (100 - m.pct).toFixed(1);
+				const fill = el.querySelector('.cooldown-bar-fill');
+				if (fill) fill.style.width = `${m.pct}%`;
+				const time = el.querySelector('.cooldown-time');
+				if (time && time.textContent !== m.label) time.textContent = m.label;
+				const track = el.querySelector('.cooldown-track');
+				if (track) {
+					const val = String(Math.round(m.pct));
+					if (track.getAttribute('aria-valuenow') !== val) track.setAttribute('aria-valuenow', val);
+					const vt = `${m.label} remaining`;
+					if (track.getAttribute('aria-valuetext') !== vt) track.setAttribute('aria-valuetext', vt);
+				}
+			}
+		}
+		// Keep provisional status sub-lines ticking down in sync with the visual cue.
+		for (const subEl of document.querySelectorAll('[data-ots-sub]')) {
+			const p = subEl.dataset.otsSub;
+			if (!p) continue;
+			const text = statusOf(p).sub;
+			if (subEl.textContent !== text) subEl.textContent = text;
+		}
+		if ($('drawer').open && state.proofDrawerSnapId && state.folder) {
+			const s = state.folder.snaps?.find((x) => x.id === state.proofDrawerSnapId);
+			const drawerTextEl = document.querySelector('[data-ots-proof-text]');
+			if (s && drawerTextEl) {
+				const nextText = Status.otsProvisionalText(s.proof, now);
+				if (drawerTextEl.textContent !== nextText) drawerTextEl.textContent = nextText;
+			}
+		}
+		if (expiredKinds.size > 0) {
+			if (state.view === 'folder') {
+				refreshHead();
+				if (expiredKinds.has('prove')) flashReadyButton('prove-now');
+				if (expiredKinds.has('bitcoin')) flashReadyButton('send-bitcoin');
+			} else if (state.view === 'home') {
+				for (const path of expiredPaths) {
+					const el = document.querySelector(`.card[data-path="${CSS.escape(path)}"] .card-status`);
+					if (el) el.innerHTML = statusBlock(path, { compact: true });
+				}
+			}
+			if ($('drawer').open && state.proofDrawerSnapId) {
+				openProof(state.proofDrawerSnapId);
+			}
+		}
+		if (!document.querySelector('[data-cooldown-until]')) {
+			stopCooldownTicker();
+		}
+	}
+
+	function ensureCooldownTicker() {
+		if (!document.querySelector('[data-cooldown-until]')) {
+			stopCooldownTicker();
+			return;
+		}
+		if (cooldownTickTimer === null) {
+			cooldownTickTimer = setInterval(syncCooldownCues, 250);
+		}
 	}
 
 	const otsRetryTimers = new Map();
@@ -389,11 +540,19 @@
 		const retry = !compact && info.problem && !info.phase && !offlineNow()
 			? ` <button class="btn" type="button" data-action="retry-folder" data-path="${esc(path)}">Try now</button>`
 			: '';
+		const btcCd = sb.retryUntil && !info.phase ? cooldownBtnAttrs(sb.retryUntil, sb.cooldownDurationMs, 'bitcoin', path) : { cls: '', attrs: '' };
 		const sendBtc = !compact && sb.show && !info.phase
-			? ` <button class="btn" type="button" data-action="send-bitcoin" data-path="${esc(path)}" ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>`
+			? ` <button class="btn${btcCd.cls}" type="button" data-action="send-bitcoin" data-path="${esc(path)}"${btcCd.attrs} ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>`
+			: '';
+		const btcCueLabel = sb.reason === 'calendar_backoff' ? 'Backoff' : sb.reason === 'calendar_unreachable' ? 'Retry in' : 'Cooldown';
+		const btcCue = sb.show && sb.retryUntil && !info.phase
+			? cooldownCueHtml({ untilMs: sb.retryUntil, durationMs: sb.cooldownDurationMs, label: btcCueLabel, compact, kind: 'bitcoin', path })
+			: '';
+		const subText = st.sub
+			? (sb.retryUntil ? `<span data-ots-sub="${esc(path)}">${esc(st.sub)}</span>` : esc(st.sub))
 			: '';
 		return `<p class="status tone-${esc(st.tone)}"><span class="dot" aria-hidden="true"></span><span>${esc(st.text)}</span></p>
-			${st.sub || retry || sendBtc ? `<p class="status-sub">${esc(st.sub)}${retry}${sendBtc}</p>` : ''}
+			${subText || retry || sendBtc || btcCue ? `<p class="status-sub">${subText}${retry}${sendBtc}${btcCue}</p>` : ''}
 			${link ? `<p class="status-sub">${link}</p>` : ''}`;
 	}
 
@@ -431,7 +590,7 @@
 			if (!modal().open && !$('main').contains(document.activeElement)) renderHome();
 			else {
 				const el = document.querySelector(`.card[data-path="${CSS.escape(path)}"] .card-status`);
-				if (el) el.innerHTML = statusBlock(path, { compact: true });
+				if (el) { el.innerHTML = statusBlock(path, { compact: true }); ensureCooldownTicker(); }
 			}
 		} else if (state.folder?.path === path) {
 			refreshHead();
@@ -441,6 +600,7 @@
 
 	function setMain(html, focusHeading = false) {
 		$('main').innerHTML = html;
+		ensureCooldownTicker();
 		if (focusHeading) {
 			const h = $('main').querySelector('h1');
 			if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
@@ -533,8 +693,10 @@
 			<h2 class="section">Versions</h2>
 			<p class="small muted intro">OAKe saves a version whenever files change, while the app is open. Open one to see what changed or to get it back.</p>
 			<div id="timeline"></div>
+			<div id="prior-proofs"></div>
 		</div>`, focus);
 		renderTimeline(true);
+		renderPriorProofs();
 	}
 
 	function headHtml(fv) {
@@ -542,10 +704,15 @@
 		if (info.firstRun) return firstRunSteps(fv.path);
 		const pn = proveNowOf(fv.path);
 		scheduleCooldownRefresh(pn.cooldownUntil);
+		const cd = pn.cooldownUntil ? cooldownBtnAttrs(pn.cooldownUntil, pn.cooldownDurationMs, 'prove', fv.path) : { cls: '', attrs: '' };
+		const cue = pn.cooldownUntil
+			? cooldownCueHtml({ untilMs: pn.cooldownUntil, durationMs: pn.cooldownDurationMs, label: 'Ready in', kind: 'prove', path: fv.path })
+			: '';
 		return `<div class="fv-status-row">
 			<div class="fv-status-main">${statusBlock(fv.path)}</div>
 			<div class="fv-prove">
-				<button class="btn" type="button" data-action="prove-now" data-path="${esc(fv.path)}" ${pn.disabled ? 'disabled' : ''}>Prove now</button>
+				<button class="btn${cd.cls}" type="button" data-action="prove-now" data-path="${esc(fv.path)}"${cd.attrs} ${pn.disabled ? 'disabled' : ''}>Prove now</button>
+				${cue}
 				<p class="prove-note">${esc(pn.note)}</p>
 			</div>
 		</div>`;
@@ -562,6 +729,7 @@
 		if (n) n.innerHTML = noticesHtml(fv);
 		const hasSnaps = Boolean(fv.snaps?.length);
 		document.querySelectorAll('[data-action="replay-folder"]').forEach((btn) => { btn.disabled = !hasSnaps; });
+		ensureCooldownTicker();
 	}
 
 	function menuHtml() {
@@ -572,7 +740,7 @@
 			? '<button role="menuitem" type="button" data-action="publish-off">Stop publishing proofs</button>'
 			: '<button role="menuitem" type="button" data-action="publish-on">Publish proofs publicly…</button>';
 		return `<div class="menu" role="menu" aria-label="Folder actions">
-			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}" ${pn.disabled ? 'disabled' : ''}>Prove now</button>
+			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}"${pn.cooldownUntil ? ` title="${esc(pn.note)}"` : ''} ${pn.disabled ? 'disabled' : ''}>Prove now</button>
 			<button role="menuitem" type="button" data-action="replay-folder" ${state.folder?.snaps?.length ? '' : 'disabled'}>Replay &amp; verify versions</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
 			${publishItem}
@@ -646,6 +814,42 @@
 			: ''}`;
 		if (fv.expanded) refreshPanel(fv.expanded);
 		if (activeId) host.querySelector(`.snap[data-id="${CSS.escape(activeId)}"] .snap-head`)?.focus({ preventScroll: true });
+		renderPriorProofs();
+	}
+
+	function earlierProofsOf(fv) {
+		const list = fv?.priorProofs?.proofs || [];
+		if (!list.length) return [];
+		const activeIds = new Set((fv.snaps || []).map((s) => s.proof?.anchor_entry_id).filter(Boolean));
+		return list.filter((p) => !p.in_current_store && !activeIds.has(p.entry_id));
+	}
+
+	function renderPriorProofs() {
+		const fv = state.folder;
+		const host = $('prior-proofs');
+		if (!fv || !host) return;
+		const earlier = earlierProofsOf(fv);
+		if (!earlier.length) {
+			host.innerHTML = '';
+			return;
+		}
+		const earliest = earlier[earlier.length - 1]?.captured_at;
+		const since = earliest ? ` (since ${fmtShort(earliest)})` : '';
+		host.innerHTML = `<section class="prior-section" aria-label="Earlier proofs in this folder">
+			<h2 class="section">Earlier proofs in this folder (${esc(earlier.length)})</h2>
+			<p class="small muted intro">Verified from proof files saved inside this folder${esc(since)}. Earlier version files aren’t on this computer, so they can’t be restored here, but their proofs remain valid.</p>
+			<ul class="prior-list">${earlier.map((p) => {
+				const kindLabel = p.kind === 'snapshot' ? 'Folder proof' : 'File proof';
+				const signerLabel = p.signed_by_this_device ? 'Your key' : 'Another key';
+				const st = p.proof_state === 'timestamped' ? 'timestamped' : 'saved';
+				return `<li class="prior-row">
+					<span class="prior-time">${esc(fmtShort(p.captured_at))}</span>
+					<span class="prior-meta">${esc(kindLabel)} · ${esc(signerLabel)}</span>
+					${chip(st)}
+					<button class="btn ghost small" type="button" data-action="check-prior-proof" data-bundle="${esc(p.bundle_path)}">Check proof</button>
+				</li>`;
+			}).join('')}</ul>
+		</section>`;
 	}
 
 	function snapRow(s, idx = 0, anim = false) {
@@ -755,25 +959,38 @@
 		if (state.view === 'home') render();
 	}
 
-	async function openFolder(path) {
+	async function openFolder(path, { skipSave = false } = {}) {
 		const known = state.folders?.find((f) => f.path === path);
 		state.view = 'folder';
 		state.menuOpen = false;
 		state.folder = {
 			path, name: known?.name || baseName(path), snaps: state.cards[path]?.snaps || null,
+			priorProofs: state.cards[path]?.priorProofs || null,
 			status: state.cards[path]?.snaps ? 'ready' : 'loading', error: null,
 			shownDays: DAYS_PER_PAGE, expanded: null, changes: {}, notice: null, renderedSig: null
 		};
 		render(true);
+		refreshPriorProofs(path);
 		await refreshSnaps(path);
-		saveQuiet(path);
+		if (!skipSave) saveQuiet(path);
+	}
+
+	async function refreshPriorProofs(path) {
+		try {
+			const prior = await call('inspect_folder_proofs', { path });
+			state.cards[path] = { ...(state.cards[path] || {}), priorProofs: prior };
+			if (state.folder?.path === path) {
+				state.folder.priorProofs = prior;
+				renderPriorProofs();
+			}
+		} catch { /* non-blocking: folder view still works without prior-proof scan */ }
 	}
 
 	/** Reloads a folder's versions, wherever they are shown. */
 	async function refreshSnaps(path) {
 		try {
 			const snaps = await call('list_snapshots', { path });
-			state.cards[path] = { snaps };
+			state.cards[path] = { ...(state.cards[path] || {}), snaps };
 			const fv = state.folder;
 			if (fv?.path === path) { fv.snaps = snaps; fv.status = 'ready'; fv.error = null; }
 		} catch (err) {
@@ -792,7 +1009,8 @@
 
 	/** Saves a version if anything changed. Quiet: problems show as a notice in the folder view. */
 	async function saveQuiet(path, { showPhase = false } = {}) {
-		if (state.busy.has(path)) return;
+		if (state.busy.has(path) || state.saving.has(path)) return;
+		state.saving.add(path);
 		if (showPhase) setPhase(path, 'saving');
 		try {
 			const res = await call('snapshot_workspace', { path });
@@ -801,6 +1019,7 @@
 		} catch (err) {
 			if (state.folder?.path === path && !state.folder.notice) { state.folder.notice = err.message; refreshHead(); }
 		} finally {
+			state.saving.delete(path);
 			if (showPhase) setPhase(path, null);
 		}
 	}
@@ -1050,7 +1269,7 @@
 		info.publish = publish;
 		info.firstRun = true;
 		await loadFolders();
-		await openFolder(path);
+		await openFolder(path, { skipSave: true });
 		Whimsy.burstLeaves($('fv-oak'), { count: 9, acorns: 2 });
 		// The first version, its proof, and its public record, one after another.
 		await saveQuiet(path, { showPhase: true });
@@ -1063,17 +1282,37 @@
 		if (p) offerProtect(p);
 	}
 
+	function priorProofNoticeHtml(prior) {
+		if (!prior || !prior.found) return '';
+		const countLabel = plural(prior.verified_count, 'verified proof');
+		const since = prior.earliest_at ? fmtShort(prior.earliest_at) : '';
+		const latest = prior.latest_at ? fmtShort(prior.latest_at) : '';
+		const range = since
+			? (latest && latest !== since ? ` (since ${since}, latest ${latest})` : ` (since ${since})`)
+			: '';
+		if (prior.owned_by_this_device) {
+			return `<div class="notice prior-notice"><div class="grow"><strong>Protected before.</strong> Found ${esc(countLabel)} inside this folder${esc(range)}, signed by your key. Earlier version files aren’t on this computer, so OAKe will keep protecting it from here while preserving those proofs.</div></div>`;
+		}
+		return `<div class="notice prior-notice"><div class="grow"><strong>Earlier proofs found.</strong> Found ${esc(countLabel)} inside this folder${esc(range)}, signed by another key. OAKe will protect your versions from here with your key.</div></div>`;
+	}
+
 	function offerProtect(path) {
 		const name = baseName(path);
 		if (state.folders?.some((f) => f.path === path)) return openFolder(path);
 		state.flow = { kind: 'protect', path };
 		showModal(dlg(`Protect “${name}”?`,
 			`<div class="pathbox">${esc(path)}</div>
+			<div id="protect-prior"></div>
 			<p>OAKe will keep every version of this folder and prove when each one existed. Your files stay on this computer.</p>
 			<p>${esc(PUBLIC_SENTENCE)}</p>
 			<label class="opt"><input type="checkbox" id="protect-publish" ${state.publishDefault ? 'checked' : ''}> Publish proofs publicly for this folder</label>
 			${offlineNow() ? '<p class="small muted">You are offline, so OAKe will only save versions for now. Proofs follow when you are back online.</p>' : ''}`,
 			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="protect-confirm" data-autofocus>Protect folder</button>`));
+		call('inspect_folder_proofs', { path }).then((prior) => {
+			if (state.flow?.kind !== 'protect' || state.flow.path !== path) return;
+			const host = $('protect-prior');
+			if (host) host.innerHTML = priorProofNoticeHtml(prior);
+		}).catch(() => { /* ignore inspection errors on add modal */ });
 	}
 
 	// ========================================================================
@@ -1153,7 +1392,12 @@
 			const isProvisional = p.state !== 'confirmed' && p.ots_status === 'provisional';
 			const sb = sendBitcoinOf(state.folder.path);
 			if (isProvisional) {
-				explain += `<p>${esc(Status.otsProvisionalText(p, Date.now()))} OAKe will send it automatically once eligible.${!offlineNow() ? ` <button class="btn" type="button" data-action="send-bitcoin" data-path="${esc(state.folder.path)}" ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>` : ''}</p>`;
+				const btcCd = sb.retryUntil ? cooldownBtnAttrs(sb.retryUntil, sb.cooldownDurationMs, 'bitcoin', state.folder.path) : { cls: '', attrs: '' };
+				const btcCueLabel = sb.reason === 'calendar_backoff' ? 'Backoff' : sb.reason === 'calendar_unreachable' ? 'Retry in' : 'Cooldown';
+				const btcCue = sb.retryUntil
+					? cooldownCueHtml({ untilMs: sb.retryUntil, durationMs: sb.cooldownDurationMs, label: btcCueLabel, kind: 'bitcoin', path: state.folder.path })
+					: '';
+				explain += `<p><span data-ots-proof-text>${esc(Status.otsProvisionalText(p, Date.now()))}</span> OAKe will send it automatically once eligible.${!offlineNow() ? ` <button class="btn${btcCd.cls}" type="button" data-action="send-bitcoin" data-path="${esc(state.folder.path)}"${btcCd.attrs} ${sb.disabled ? 'disabled' : ''}>Send to Bitcoin now</button>` : ''}</p>${btcCue ? `<p>${btcCue}</p>` : ''}`;
 			}
 			if (p.public_url) {
 				explain += `<p>${p.state === 'confirmed'
@@ -1201,7 +1445,9 @@
 				<dl class="facts">${rows.map(([k, v, copy]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${copy ? `<button class="link" type="button" data-action="copy" data-text="${esc(copy)}">Copy</button>` : ''}</dd>`).join('')}</dl>
 			</details>
 		</div>`;
-		$('drawer').showModal();
+		state.proofDrawerSnapId = id;
+		if (!$('drawer').open) $('drawer').showModal();
+		ensureCooldownTicker();
 	}
 
 	async function openRecord(el) {
@@ -2161,6 +2407,7 @@
 		'export-run': runExport,
 		'export-back': () => { state.flow.step = 'setup'; showExport(); },
 		'protect-confirm': () => protectFolder(state.flow.path, Boolean($('protect-publish')?.checked)),
+		'check-prior-proof': (el) => { if (el.dataset.bundle) verifyPath(el.dataset.bundle); },
 		'check-pick': async () => { const p = await pickCheckFile(); if (p) verifyPath(p); },
 		'close-modal': closeModal
 	};
@@ -2219,7 +2466,10 @@
 		const d = $(id);
 		d.addEventListener('cancel', (ev) => { if (id === 'modal' && state.busyModal) ev.preventDefault(); });
 		d.addEventListener('click', (ev) => { if (ev.target === d && !(id === 'modal' && state.busyModal)) d.close(); });
-		d.addEventListener('close', () => { if (id === 'modal') state.flow = null; });
+		d.addEventListener('close', () => {
+			if (id === 'modal') state.flow = null;
+			if (id === 'drawer') { state.proofDrawerSnapId = null; ensureCooldownTicker(); }
+		});
 	}
 
 	// ----- Drag and drop ------------------------------------------------------

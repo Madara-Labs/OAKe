@@ -13,11 +13,29 @@ OAKe's core design — local-first Ed25519 keys, deterministic SHA-256 canonical
 | **Authors, Editors, Professors, Graders, Reviewers, Lawyers** | **Any Browser (Zero Install, Offline + GitHub Pages)** | [`integrations/web-verifier/index.html`](../integrations/web-verifier/index.html) & [`.github/workflows/pages-verifier.yml`](../.github/workflows/pages-verifier.yml) | Open locally or auto-deploy via GitHub Pages; drag-and-drop `.oake.zip` + original `.docx`/`.pdf`/`.tex`/`.md`/`.ipynb` without uploading files |
 | **LaTeX Scientists & Academics** | **Overleaf → GitHub Sync** | [`integrations/overleaf/`](../integrations/overleaf/README.md) | Copy `oake-overleaf.yml` into your Overleaf-linked GitHub repo to auto-timestamp every `.tex`/`.bib` push |
 | **Scientists, Data Scientists, Students** | **JupyterLab, Jupyter Notebook, Google Colab** | [`integrations/jupyter/`](../integrations/jupyter/README.md) (`pyproject.toml` PyPI-ready) | `pip install ./integrations/jupyter` → `%load_ext oake_magic` → `%oake hash`, `%oake capture`, `%oake verify` |
-| **Coders, Academics, CLI Users** | **npm & Homebrew Distribution** | [`.github/workflows/publish-npm.yml`](../.github/workflows/publish-npm.yml) & [`packaging/homebrew/oake.rb`](../packaging/homebrew/oake.rb) | Automated 43 kB npm release workflow (`npx @madara-labs/oake`) + Homebrew formula wiring Node + OpenSSL 3 |
-| **Writers, Academics, PhD Students** | **Obsidian** | [`integrations/obsidian/`](../integrations/obsidian/README.md) | Drop into `.obsidian/plugins/oake-provenance/` → prove current note or vault from Command Palette |
-| **Coders, LaTeX Workshop & Markdown Authors, R/Python Scientists** | **VS Code, Cursor, Positron, Codespaces** | [`integrations/vscode/`](../integrations/vscode/README.md) | Capture active file/workspace or right-click `.oake.zip` to verify directly in Explorer |
+| **Coders, Academics, CLI Users** | **npm, crates.io, Homebrew & curl Installer** | [`.github/workflows/publish-npm.yml`](../.github/workflows/publish-npm.yml), [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml), [`.github/workflows/publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml), [`scripts/install.sh`](../scripts/install.sh) | `npx @madara-labs/oake` (auto-downloads SHA-256-verified release binary), `cargo install oake-cli`, `brew install madara-labs/tap/oake`, or `curl -fsSL .../scripts/install.sh \| sh` |
+| **Writers, Academics, PhD Students** | **Obsidian** | [`integrations/obsidian/`](../integrations/obsidian/README.md) & [`.github/workflows/publish-obsidian.yml`](../.github/workflows/publish-obsidian.yml) | Auto-packaged `oake-obsidian-plugin.zip` attached to every GitHub Release; drop into `.obsidian/plugins/oake-provenance/` |
+| **Coders, LaTeX Workshop & Markdown Authors, R/Python Scientists** | **VS Code, Cursor, Positron, Codespaces** | [`integrations/vscode/`](../integrations/vscode/README.md) & [`.github/workflows/publish-vscode.yml`](../.github/workflows/publish-vscode.yml) | Auto-packaged `.vsix` attached to every GitHub Release + automated publish to VS Code Marketplace (`VSCE_PAT`) & Open VSX (`OVSX_PAT`) |
 | **Coders, Research Software Engineers** | **`pre-commit` Framework** | [`.pre-commit-hooks.yaml`](../.pre-commit-hooks.yaml) | Add `repo: https://github.com/Madara-Labs/OAKe` + `id: oake-verify` to `.pre-commit-config.yaml` |
 | **University Staff, Writers, Office Users** | **Google Drive, OneDrive/Word, Dropbox, iCloud, Zotero, Overleaf Git Sync** | **OAKe Desktop App** (`desktop/`) | Point OAKe Desktop at the local synced folder (e.g. `~/OneDrive/Manuscript`, `~/Google Drive/My Drive/Papers`, or an Overleaf Git clone) for automatic scheduled proofs |
+
+---
+
+## Automated Release Fan-Out (On Every Published GitHub Release)
+
+Every merge to `main` bumps versions across all manifests via [`scripts/set-version.mjs`](../scripts/set-version.mjs) and publishes a GitHub Release containing 3-OS Desktop installers, cross-platform `oake-cli` binary archives, `SHA256SUMS.txt`, and an `.oake.zip` provenance bundle. Publishing a release automatically fans out across every channel:
+
+| Channel | Workflow | Required Repository Secret / Variable |
+| --- | --- | --- |
+| **Desktop Installers + Native CLI Binaries** | [`release-desktop.yml`](../.github/workflows/release-desktop.yml) | Built-in `GITHUB_TOKEN` (optional `TAURI_SIGNING_*`, `APPLE_*`) |
+| **GitHub App Container (`ghcr.io`)** | [`publish-github-app.yml`](../.github/workflows/publish-github-app.yml) | Built-in `GITHUB_TOKEN` |
+| **Offline Web Verifier (GitHub Pages)** | [`pages-verifier.yml`](../.github/workflows/pages-verifier.yml) | Enable GitHub Pages → Source: **GitHub Actions** |
+| **npm (`@madara-labs/oake`)** | [`publish-npm.yml`](../.github/workflows/publish-npm.yml) | `NPM_TOKEN` |
+| **PyPI (`oake-jupyter`)** | [`publish-pypi.yml`](../.github/workflows/publish-pypi.yml) | `PYPI_API_TOKEN` (or Trusted Publisher + var `PYPI_TRUSTED_PUBLISHER=true`) |
+| **crates.io (`oake-core`, `oake-cli`)** | [`publish-crates.yml`](../.github/workflows/publish-crates.yml) | `CARGO_REGISTRY_TOKEN` |
+| **Homebrew Tap (`Madara-Labs/homebrew-tap`)** | [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml) | `HOMEBREW_TAP_TOKEN` (PAT with `contents:write` on `Madara-Labs/homebrew-tap`) |
+| **VS Code Marketplace & Open VSX** | [`publish-vscode.yml`](../.github/workflows/publish-vscode.yml) | `.vsix` always attached to Release; `VSCE_PAT` (Marketplace) and `OVSX_PAT` (Cursor/Open VSX) |
+| **Obsidian Plugin Bundle** | [`publish-obsidian.yml`](../.github/workflows/publish-obsidian.yml) | Built-in `GITHUB_TOKEN` (attaches `oake-obsidian-plugin.zip` to Release) |
 
 ---
 

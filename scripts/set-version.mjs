@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// The release version lives in four workspace files. Set all of them, check that they agree,
-// or compute the next version given existing tags/releases on stdin.
+// The release version lives across the workspace and integration manifests. Set all of them,
+// check that they agree, or compute the next version given existing tags/releases on stdin.
 //   node scripts/set-version.mjs 0.2.0
 //   node scripts/set-version.mjs --check [expected]
 //   printf 'v0.1.0\nv0.1.2\n' | node scripts/set-version.mjs --next
@@ -12,8 +12,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FILES = {
 	'package.json': /^(\s*"version":\s*")([^"]+)(")/m,
 	'Cargo.toml': /^(\s*version\s*=\s*")([^"]+)(")/m,
+	'crates/oake-cli/Cargo.toml': /^(oake-core\s*=\s*\{\s*version\s*=\s*")([^"]+)(")/m,
 	'desktop/src-tauri/tauri.conf.json': /^(\s*"version":\s*")([^"]+)(")/m,
-	'Cargo.lock': /(name = "oake-(?:core|cli|desktop)"\r?\nversion = ")([^"]+)(")/g
+	'Cargo.lock': /(name = "oake-(?:core|cli|desktop)"\r?\nversion = ")([^"]+)(")/g,
+	'integrations/jupyter/pyproject.toml': /^(\s*version\s*=\s*")([^"]+)(")/m,
+	'integrations/vscode/package.json': /^(\s*"version":\s*")([^"]+)(")/m,
+	'integrations/obsidian/manifest.json': /^(\s*"version":\s*")([^"]+)(")/m,
+	'packaging/homebrew/oake.rb': /(refs\/tags\/v)(\d+\.\d+\.\d+)(\.tar\.gz)/m
 };
 const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 
