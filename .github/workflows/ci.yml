@@ -86,6 +86,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      pull-requests: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.version.outputs.sha }}
@@ -130,10 +131,41 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add package.json Cargo.toml crates/oake-cli/Cargo.toml desktop/src-tauri/tauri.conf.json Cargo.lock integrations/jupyter/pyproject.toml integrations/vscode/package.json integrations/obsidian/manifest.json packaging/homebrew/oake.rb
             git commit -m "chore(release): $tag [skip ci]"
-            git push origin HEAD:main
+
+            branch="release/$tag"
+            git push origin "HEAD:refs/heads/$branch"
+
+            pr_url=$(gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(release): $tag" \
+              --body "Automated version bump for $tag.")
+            gh pr merge "$pr_url" --squash --auto --delete-branch
+
+            echo "Opened $pr_url and enabled auto-merge; waiting for it to merge..." >> "$GITHUB_STEP_SUMMARY"
+
+            for _ in $(seq 1 120); do
+              state=$(gh pr view "$pr_url" --json state,mergeCommit --jq '.state')
+              if [ "$state" = "MERGED" ]; then
+                break
+              fi
+              if [ "$state" = "CLOSED" ]; then
+                echo "::error::$pr_url was closed without merging"
+                exit 1
+              fi
+              sleep 15
+            done
+
+            if [ "$state" != "MERGED" ]; then
+              echo "::error::Timed out waiting for $pr_url to merge"
+              exit 1
+            fi
+
+            release_sha=$(gh pr view "$pr_url" --json mergeCommit --jq '.mergeCommit.oid')
+          else
+            release_sha=$(git rev-parse HEAD)
           fi
 
-          release_sha=$(git rev-parse HEAD)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
           echo "Initiating release $tag at $release_sha" >> "$GITHUB_STEP_SUMMARY"
