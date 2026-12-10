@@ -463,4 +463,49 @@ runCli(
 			);
 		});
 	});
+
+	it('capture across multiple folders shares one monotonic per-key chain without forking', () => {
+		const oakeHome = path.join(makeTempDir('oake-multi-home-'), 'oake');
+		const folderA = makeTempDir('oake-multi-a-');
+		const folderB = makeTempDir('oake-multi-b-');
+		runCli(['init'], { OAKE_HOME: oakeHome }, folderA);
+
+		const fileA1 = path.join(folderA, 'a1.txt');
+		const fileB1 = path.join(folderB, 'b1.txt');
+		const fileA2 = path.join(folderA, 'a2.txt');
+		fs.writeFileSync(fileA1, 'alpha-1\n', 'utf8');
+		fs.writeFileSync(fileB1, 'beta-1\n', 'utf8');
+		fs.writeFileSync(fileA2, 'alpha-2\n', 'utf8');
+
+		runCli(['capture', fileA1, '--offline', '--dir', folderA], { OAKE_HOME: oakeHome }, folderA);
+		runCli(['capture', fileB1, '--offline', '--dir', folderB], { OAKE_HOME: oakeHome }, folderB);
+		runCli(['capture', fileA2, '--offline', '--dir', folderA], { OAKE_HOME: oakeHome }, folderA);
+
+		const rowsA = fs
+			.readFileSync(path.join(folderA, '.oake', 'index.jsonl'), 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line));
+		const rowsB = fs
+			.readFileSync(path.join(folderB, '.oake', 'index.jsonl'), 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line));
+
+		assert.deepEqual(
+			rowsA.map((r) => r.sequence),
+			[1, 3]
+		);
+		assert.deepEqual(
+			rowsB.map((r) => r.sequence),
+			[2]
+		);
+		assert.equal(rowsB[0].prev_entry_hash, rowsA[0].entry_hash);
+		assert.equal(rowsA[1].prev_entry_hash, rowsB[0].entry_hash);
+
+		const logA = runCli(['log', '--dir', folderA], { OAKE_HOME: oakeHome }, folderA);
+		const logB = runCli(['log', '--dir', folderB], { OAKE_HOME: oakeHome }, folderB);
+		assert.ok(logA.includes('Chain integrity: VALID'));
+		assert.ok(logB.includes('Chain integrity: VALID'));
+	});
 });

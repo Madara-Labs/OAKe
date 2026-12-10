@@ -378,13 +378,10 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
     let proofs_dir = oake_dir.join("proofs");
     let index_path = oake_dir.join("index.jsonl");
     ensure_local_repo_dirs(&project_root)?;
+    // Validate `.oake/index.jsonl` (refusing symlinks or corrupt JSON) before advancing the key chain.
+    let _ = read_local_index(&index_path)?;
 
-    let existing_rows = read_local_index(&index_path)?;
-    let (mut head_seq, mut head_hash) = match existing_rows.last() {
-        Some(last) => (last.sequence, last.entry_hash.clone()),
-        None => (0, GENESIS_PREV_HASH.to_string()),
-    };
-
+    let oake_home = get_oake_home()?;
     let clean_note = opts
         .note
         .map(|n| n.trim().to_string())
@@ -401,67 +398,79 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         stamp_digest: String,
     }
 
-    let mut plans: Vec<Plan> = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        let ts_ms = now_ms();
-        let received_ts = Utc
-            .timestamp_millis_opt(ts_ms as i64)
-            .single()
-            .map(format_iso_millis)
-            .unwrap_or_else(now_iso);
-        let entry_id = generate_ulid_at(ts_ms);
-        let sequence = head_seq + 1;
-        let prev_entry_hash = head_hash.clone();
-        let metadata = EntryMetadata {
-            repo: payload.metadata.repo.clone(),
-            path_hint: Some(payload.metadata.path_hint.clone()),
-            artifact_kind: Some(payload.metadata.artifact_kind.clone()),
-            byte_size: Some(payload.metadata.byte_size),
-            origin: Some("standalone-cli".to_string()),
-            note: clean_note.clone(),
-        };
+    let plans = with_key_chain_reservation(
+        &oake_home,
+        &identity.pubkey,
+        &project_root,
+        |mut head_seq, head_hash_init| {
+            let mut head_hash = head_hash_init.to_string();
+            let mut last_entry_id: Option<String> = None;
+            let mut plans: Vec<Plan> = Vec::with_capacity(payloads.len());
+            for payload in payloads {
+                let ts_ms = now_ms();
+                let received_ts = Utc
+                    .timestamp_millis_opt(ts_ms as i64)
+                    .single()
+                    .map(format_iso_millis)
+                    .unwrap_or_else(now_iso);
+                let entry_id = generate_ulid_at(ts_ms);
+                let sequence = head_seq + 1;
+                let prev_entry_hash = head_hash.clone();
+                let metadata = EntryMetadata {
+                    repo: payload.metadata.repo.clone(),
+                    path_hint: Some(payload.metadata.path_hint.clone()),
+                    artifact_kind: Some(payload.metadata.artifact_kind.clone()),
+                    byte_size: Some(payload.metadata.byte_size),
+                    origin: Some("standalone-cli".to_string()),
+                    note: clean_note.clone(),
+                };
 
-        let mut core_map = Map::new();
-        core_map.insert("entry_id".to_string(), json!(entry_id));
-        core_map.insert("sequence".to_string(), json!(sequence));
-        core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
-        core_map.insert("user_pubkey".to_string(), json!(payload.user_pubkey));
-        core_map.insert("artifact_hash".to_string(), json!(payload.artifact_hash));
-        core_map.insert("canonicalization".to_string(), json!(payload.canonicalization));
-        core_map.insert("signature".to_string(), json!(payload.signature));
-        core_map.insert("client_ts".to_string(), json!(payload.client_ts));
-        core_map.insert("received_ts".to_string(), json!(received_ts));
-        core_map.insert("capture_source".to_string(), json!(payload.capture_source));
-        core_map.insert(
-            "metadata".to_string(),
-            serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
-        );
-        let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
-        let stamp_digest = sha256_prefixed(
-            stamp_payload(
-                STAMP_VERSION,
-                &payload.artifact_hash,
-                &payload.canonicalization,
-                &payload.client_ts,
-                &payload.user_pubkey,
-                &payload.signature,
-                Some((sequence, prev_entry_hash.as_str())),
-            )
-            .as_bytes(),
-        );
-        head_seq = sequence;
-        head_hash = entry_hash.clone();
-        plans.push(Plan {
-            payload,
-            entry_id,
-            received_ts,
-            sequence,
-            prev_entry_hash,
-            entry_hash,
-            metadata,
-            stamp_digest,
-        });
-    }
+                let mut core_map = Map::new();
+                core_map.insert("entry_id".to_string(), json!(entry_id));
+                core_map.insert("sequence".to_string(), json!(sequence));
+                core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
+                core_map.insert("user_pubkey".to_string(), json!(payload.user_pubkey));
+                core_map.insert("artifact_hash".to_string(), json!(payload.artifact_hash));
+                core_map.insert("canonicalization".to_string(), json!(payload.canonicalization));
+                core_map.insert("signature".to_string(), json!(payload.signature));
+                core_map.insert("client_ts".to_string(), json!(payload.client_ts));
+                core_map.insert("received_ts".to_string(), json!(received_ts));
+                core_map.insert("capture_source".to_string(), json!(payload.capture_source));
+                core_map.insert(
+                    "metadata".to_string(),
+                    serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
+                );
+                let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
+                let stamp_digest = sha256_prefixed(
+                    stamp_payload(
+                        STAMP_VERSION,
+                        &payload.artifact_hash,
+                        &payload.canonicalization,
+                        &payload.client_ts,
+                        &payload.user_pubkey,
+                        &payload.signature,
+                        Some((sequence, prev_entry_hash.as_str())),
+                    )
+                    .as_bytes(),
+                );
+                head_seq = sequence;
+                head_hash = entry_hash.clone();
+                last_entry_id = Some(entry_id.clone());
+                plans.push(Plan {
+                    payload,
+                    entry_id,
+                    received_ts,
+                    sequence,
+                    prev_entry_hash,
+                    entry_hash,
+                    metadata,
+                    stamp_digest,
+                });
+            }
+            let next_head = last_entry_id.map(|id| (head_seq, head_hash, id));
+            Ok((plans, next_head))
+        },
+    )?;
 
     let leaf_hashes: Vec<String> = plans.iter().map(|p| p.stamp_digest.clone()).collect();
     let (merkle_root, merkle_paths) = build_merkle_batch(&leaf_hashes)?;
@@ -475,7 +484,6 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
     cal_input.extend_from_slice(&batch_nonce16);
     let calendar_digest32 = sha256_bytes(&cal_input);
 
-    let oake_home = get_oake_home()?;
     let client = if opts.offline {
         None
     } else {
@@ -627,6 +635,7 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
                 prev_entry_hash: plan.prev_entry_hash,
                 entry_hash: plan.entry_hash,
                 entry_id: plan.entry_id.clone(),
+                user_pubkey: Some(plan.payload.user_pubkey),
                 artifact_hash: plan.payload.artifact_hash.clone(),
                 canonicalization: plan.payload.canonicalization,
                 ots_status: ots_record.status.clone(),
