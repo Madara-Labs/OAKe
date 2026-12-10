@@ -105,6 +105,7 @@ pub mod succession;
 pub mod cli_ops;
 
 static ULID_STATE: Mutex<(u64, [u8; 10])> = Mutex::new((0, [0u8; 10]));
+static KEY_CHAIN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Tests that set OAKE_HOME share one process-wide variable, so every one of them
 /// (here and in `snapshot`) takes this lock for its whole run.
@@ -334,6 +335,8 @@ pub(crate) struct LocalIndexRow {
     pub(crate) prev_entry_hash: String,
     pub(crate) entry_hash: String,
     pub(crate) entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_pubkey: Option<String>,
     pub(crate) artifact_hash: String,
     pub(crate) canonicalization: String,
     pub(crate) ots_status: String,
@@ -982,12 +985,15 @@ fn stamp_payload(
     }
 }
 
+pub(crate) fn is_sha256_prefixed(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// Validates that a v3 chain position has a positive sequence and 64-hex sha256 previous hash.
 fn chain_position_is_valid(sequence: u64, prev_entry_hash: &str) -> bool {
-    sequence >= 1
-        && prev_entry_hash.strip_prefix("sha256:").is_some_and(|hex| {
-            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+    sequence >= 1 && is_sha256_prefixed(prev_entry_hash)
 }
 
 /// The text a record's timestamps cover, for the stamp versions this tool knows.
@@ -1324,13 +1330,282 @@ fn append_local_index_row(index_path: &Path, row: &LocalIndexRow) -> Result<(), 
         .map_err(|e| format!("Failed to append {}: {}", index_path.display(), e))
 }
 
+fn default_key_chain_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeyChainHead {
+    sequence: u64,
+    entry_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeyChainStore {
+    #[serde(default = "default_key_chain_version")]
+    version: u32,
+    #[serde(default)]
+    keys: BTreeMap<String, KeyChainHead>,
+}
+
+impl Default for KeyChainStore {
+    fn default() -> Self {
+        Self {
+            version: default_key_chain_version(),
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+fn open_key_chain_lock(oake_home: &Path) -> Result<fs::File, String> {
+    let lock_path = oake_home.join("key-chains.lock");
+    refuse_link(&lock_path)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open {}: {}", lock_path.display(), e))?;
+    file.lock()
+        .map_err(|e| format!("Failed to lock {}: {}", lock_path.display(), e))?;
+    Ok(file)
+}
+
+fn load_key_chain_store(oake_home: &Path) -> Result<KeyChainStore, String> {
+    let path = oake_home.join("key-chains.json");
+    refuse_link(&path)?;
+    if !path.exists() {
+        return Ok(KeyChainStore::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let store: KeyChainStore = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "Failed to parse {} (refusing to reset key chain sequence): {}",
+            path.display(),
+            e
+        )
+    })?;
+    Ok(store)
+}
+
+fn save_key_chain_store(oake_home: &Path, store: &KeyChainStore) -> Result<(), String> {
+    let path = oake_home.join("key-chains.json");
+    refuse_link(&path)?;
+    let serialized = format!(
+        "{}\n",
+        serde_json::to_string_pretty(store).map_err(|e| e.to_string())?
+    );
+    write_atomic(&path, serialized.as_bytes())
+}
+
+fn read_verified_key_head_in_workspace(
+    workspace: &Path,
+    pubkey: &str,
+    min_seq: u64,
+) -> Option<(u64, String, String)> {
+    let oake_dir = workspace.join(".oake");
+    let proofs_dir = oake_dir.join("proofs");
+    if fs::symlink_metadata(&oake_dir).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    if fs::symlink_metadata(&proofs_dir).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let rows = read_local_index(&oake_dir.join("index.jsonl")).ok()?;
+    let mut best: Option<(u64, String, String)> = None;
+    let mut best_seq = min_seq;
+
+    for row in rows.iter().rev() {
+        if row.sequence <= best_seq || !is_sha256_prefixed(&row.entry_hash) {
+            continue;
+        }
+        if let Some(ref row_pk) = row.user_pubkey {
+            if row_pk != pubkey {
+                continue;
+            }
+        }
+        if row.entry_id.is_empty() || !row.entry_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let bundle_path = proofs_dir.join(format!("{}.oake.zip", row.entry_id));
+        if refuse_link(&bundle_path).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&bundle_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_TOTAL_BYTES {
+            continue;
+        }
+        let Some(entry) = read_entry_from_bundle_file(&bundle_path) else {
+            continue;
+        };
+        if entry.user_pubkey != pubkey {
+            continue;
+        }
+        if entry.entry_id != row.entry_id
+            || entry.chain.sequence != row.sequence
+            || entry.chain.entry_hash != row.entry_hash
+            || !chain_position_is_valid(entry.chain.sequence, &entry.chain.prev_entry_hash)
+            || !is_sha256_prefixed(&entry.chain.entry_hash)
+        {
+            continue;
+        }
+        let (signed, sig_ok) = verify_ed25519_signature(
+            &entry.user_pubkey,
+            &entry.signature,
+            &entry.artifact_hash,
+            &entry.canonicalization,
+            &entry.client_ts,
+        );
+        if !signed || !sig_ok {
+            continue;
+        }
+        best_seq = row.sequence;
+        best = Some((row.sequence, row.entry_hash.clone(), row.entry_id.clone()));
+    }
+    best
+}
+
+/// One-time migration when `key-chains.json` does not yet have an entry for `pubkey`:
+/// scans the current workspace and registered Desktop workspaces for the highest
+/// cryptographically signed proof made by `pubkey` so upgrading never resets to sequence 1.
+fn seed_key_chain_head_from_workspaces(
+    oake_home: &Path,
+    pubkey: &str,
+    current_workspace: &Path,
+) -> Option<(u64, String, String)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_ws = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or(p);
+        if seen.insert(key.clone()) {
+            candidates.push(key);
+        }
+    };
+
+    push_ws(current_workspace.to_path_buf());
+
+    let reg_path = oake_home.join("desktop-workspaces.json");
+    if refuse_link(&reg_path).is_ok() {
+        if let Ok(raw) = fs::read_to_string(&reg_path) {
+            if let Ok(records) = serde_json::from_str::<Vec<StoredWorkspaceRecord>>(&raw) {
+                for rec in records {
+                    push_ws(PathBuf::from(rec.path));
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(u64, String, String)> = None;
+    for ws in candidates {
+        let min_seq = best.as_ref().map(|(s, _, _)| *s).unwrap_or(0);
+        if let Some(found) = read_verified_key_head_in_workspace(&ws, pubkey, min_seq) {
+            best = Some(found);
+        }
+    }
+    best
+}
+
+/// Reserves monotonic `(sequence, prev_entry_hash)` chain positions for `pubkey` in
+/// `OAKE_HOME/key-chains.json` under both an in-process mutex and an advisory file lock.
+///
+/// The chain head is persisted atomically before any network timestamp requests start so
+/// concurrent captures (across folders or processes) and mid-request crashes can never
+/// reuse a sequence number and fork the signing key's public history.
+pub(crate) fn with_key_chain_reservation<T, F>(
+    oake_home: &Path,
+    pubkey: &str,
+    current_workspace: &Path,
+    build: F,
+) -> Result<T, String>
+where
+    F: FnOnce(u64, &str) -> Result<(T, Option<(u64, String, String)>), String>,
+{
+    fs::create_dir_all(oake_home)
+        .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
+    let _mem_guard = KEY_CHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = open_key_chain_lock(oake_home)?;
+
+    let mut store = load_key_chain_store(oake_home)?;
+    let (head_seq, head_hash) = match store.keys.get(pubkey) {
+        Some(head) => {
+            if head.sequence == 0 || !is_sha256_prefixed(&head.entry_hash) {
+                return Err(format!(
+                    "Invalid key chain head for {} in {}",
+                    pubkey,
+                    oake_home.join("key-chains.json").display()
+                ));
+            }
+            (head.sequence, head.entry_hash.clone())
+        }
+        None => match seed_key_chain_head_from_workspaces(oake_home, pubkey, current_workspace) {
+            Some((seq, hash, _)) => (seq, hash),
+            None => (0, GENESIS_PREV_HASH.to_string()),
+        },
+    };
+
+    let (result, next_head) = build(head_seq, &head_hash)?;
+    if let Some((new_seq, new_hash, last_entry_id)) = next_head {
+        store.keys.insert(
+            pubkey.to_string(),
+            KeyChainHead {
+                sequence: new_seq,
+                entry_hash: new_hash,
+                entry_id: Some(last_entry_id),
+                updated_at: Some(now_iso()),
+            },
+        );
+        save_key_chain_store(oake_home, &store)?;
+    }
+
+    Ok(result)
+}
+
+/// Verifies a folder's `.oake/index.jsonl`.
+///
+/// Because one signing key shares a single monotonic chain across all folders on a machine,
+/// a single folder's index is a subsequence of its signing key's chain:
+/// - Every row must have valid sha256 hashes and a positive sequence.
+/// - Sequence 1 must link to `GENESIS_PREV_HASH`; sequences > 1 must not.
+/// - Within each key, sequences must strictly increase, and consecutive entries
+///   (`sequence == prev_sequence + 1`) must link directly (`prev_entry_hash == prev.entry_hash`).
 fn verify_index_chain(rows: &[LocalIndexRow]) -> bool {
-    let mut expected_prev = GENESIS_PREV_HASH;
+    let mut last_by_key: HashMap<&str, (u64, &str)> = HashMap::new();
     for row in rows {
-        if row.prev_entry_hash != expected_prev {
+        if row.sequence == 0
+            || !is_sha256_prefixed(&row.prev_entry_hash)
+            || !is_sha256_prefixed(&row.entry_hash)
+        {
             return false;
         }
-        expected_prev = &row.entry_hash;
+        if row.sequence == 1 {
+            if row.prev_entry_hash != GENESIS_PREV_HASH {
+                return false;
+            }
+        } else if row.prev_entry_hash == GENESIS_PREV_HASH {
+            return false;
+        }
+        let key = row.user_pubkey.as_deref().unwrap_or("");
+        if let Some(&(prev_seq, prev_hash)) = last_by_key.get(key) {
+            if row.sequence <= prev_seq {
+                return false;
+            }
+            if row.sequence == prev_seq + 1 && row.prev_entry_hash != prev_hash {
+                return false;
+            }
+        }
+        last_by_key.insert(key, (row.sequence, row.entry_hash.as_str()));
     }
     true
 }
@@ -3094,87 +3369,95 @@ pub(crate) fn anchor_prepared(
         .map(|p| p.relative_path.clone())
         .collect();
 
-    // Each file's place in the chain is fixed before any timestamp is requested, because
-    // version 3 timestamps cover the sequence and previous entry hash.
+    // Each file's place in the signing key's chain is fixed before any timestamp is requested,
+    // because version 3 timestamps cover the sequence and previous entry hash.
     let oake_dir = root_canon.join(".oake");
     let proofs_dir = oake_dir.join("proofs");
     let index_path = oake_dir.join("index.jsonl");
     ensure_local_repo_dirs(root_canon)?;
-
-    let existing_rows = read_local_index(&index_path)?;
-    let (mut head_seq, mut head_hash) = match existing_rows.last() {
-        Some(last) => (last.sequence, last.entry_hash.clone()),
-        None => (0, GENESIS_PREV_HASH.to_string()),
-    };
+    // Validate `.oake/index.jsonl` (refusing symlinks or corrupt JSON) before advancing the key chain.
+    let _ = read_local_index(&index_path)?;
 
     let clean_note = note
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
 
-    let mut chain_plans: Vec<ChainPlan> = Vec::with_capacity(prepared.len());
-    for item in &prepared {
-        let ts_ms = now_ms();
-        let received_ts = Utc
-            .timestamp_millis_opt(ts_ms as i64)
-            .single()
-            .map(format_iso_millis)
-            .unwrap_or_else(now_iso);
-        let entry_id = generate_ulid_at(ts_ms);
-        let sequence = head_seq + 1;
-        let prev_entry_hash = head_hash.clone();
-        let path_hint = sha256_prefixed(item.relative_path.as_bytes());
-        let metadata = EntryMetadata {
-            repo: repo_name.clone(),
-            path_hint: Some(path_hint),
-            artifact_kind: Some(item.artifact_kind.clone()),
-            byte_size: Some(item.byte_size),
-            origin: Some("standalone-cli".to_string()),
-            note: clean_note.clone(),
-        };
+    let chain_plans = with_key_chain_reservation(
+        &oake_home,
+        &identity.pubkey,
+        root_canon,
+        |mut head_seq, head_hash_init| {
+            let mut head_hash = head_hash_init.to_string();
+            let mut last_entry_id: Option<String> = None;
+            let mut plans: Vec<ChainPlan> = Vec::with_capacity(prepared.len());
+            for item in &prepared {
+                let ts_ms = now_ms();
+                let received_ts = Utc
+                    .timestamp_millis_opt(ts_ms as i64)
+                    .single()
+                    .map(format_iso_millis)
+                    .unwrap_or_else(now_iso);
+                let entry_id = generate_ulid_at(ts_ms);
+                let sequence = head_seq + 1;
+                let prev_entry_hash = head_hash.clone();
+                let path_hint = sha256_prefixed(item.relative_path.as_bytes());
+                let metadata = EntryMetadata {
+                    repo: repo_name.clone(),
+                    path_hint: Some(path_hint),
+                    artifact_kind: Some(item.artifact_kind.clone()),
+                    byte_size: Some(item.byte_size),
+                    origin: Some("standalone-cli".to_string()),
+                    note: clean_note.clone(),
+                };
 
-        let mut core_map = Map::new();
-        core_map.insert("entry_id".to_string(), json!(entry_id));
-        core_map.insert("sequence".to_string(), json!(sequence));
-        core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
-        core_map.insert("user_pubkey".to_string(), json!(identity.pubkey));
-        core_map.insert("artifact_hash".to_string(), json!(item.artifact_hash));
-        core_map.insert(
-            "canonicalization".to_string(),
-            json!(item.canonicalization),
-        );
-        core_map.insert("signature".to_string(), json!(item.signature));
-        core_map.insert("client_ts".to_string(), json!(item.client_ts));
-        core_map.insert("received_ts".to_string(), json!(received_ts));
-        core_map.insert("capture_source".to_string(), json!("manual"));
-        core_map.insert(
-            "metadata".to_string(),
-            serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
-        );
-        let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
-        let stamp_digest = sha256_prefixed(
-            stamp_payload(
-                STAMP_VERSION,
-                &item.artifact_hash,
-                &item.canonicalization,
-                &item.client_ts,
-                &identity.pubkey,
-                &item.signature,
-                Some((sequence, prev_entry_hash.as_str())),
-            )
-            .as_bytes(),
-        );
-        head_seq = sequence;
-        head_hash = entry_hash.clone();
-        chain_plans.push(ChainPlan {
-            entry_id,
-            received_ts,
-            sequence,
-            prev_entry_hash,
-            entry_hash,
-            metadata,
-            stamp_digest,
-        });
-    }
+                let mut core_map = Map::new();
+                core_map.insert("entry_id".to_string(), json!(entry_id));
+                core_map.insert("sequence".to_string(), json!(sequence));
+                core_map.insert("prev_entry_hash".to_string(), json!(prev_entry_hash));
+                core_map.insert("user_pubkey".to_string(), json!(identity.pubkey));
+                core_map.insert("artifact_hash".to_string(), json!(item.artifact_hash));
+                core_map.insert(
+                    "canonicalization".to_string(),
+                    json!(item.canonicalization),
+                );
+                core_map.insert("signature".to_string(), json!(item.signature));
+                core_map.insert("client_ts".to_string(), json!(item.client_ts));
+                core_map.insert("received_ts".to_string(), json!(received_ts));
+                core_map.insert("capture_source".to_string(), json!("manual"));
+                core_map.insert(
+                    "metadata".to_string(),
+                    serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
+                );
+                let entry_hash = compute_entry_chain_hash(&Value::Object(core_map));
+                let stamp_digest = sha256_prefixed(
+                    stamp_payload(
+                        STAMP_VERSION,
+                        &item.artifact_hash,
+                        &item.canonicalization,
+                        &item.client_ts,
+                        &identity.pubkey,
+                        &item.signature,
+                        Some((sequence, prev_entry_hash.as_str())),
+                    )
+                    .as_bytes(),
+                );
+                head_seq = sequence;
+                head_hash = entry_hash.clone();
+                last_entry_id = Some(entry_id.clone());
+                plans.push(ChainPlan {
+                    entry_id,
+                    received_ts,
+                    sequence,
+                    prev_entry_hash,
+                    entry_hash,
+                    metadata,
+                    stamp_digest,
+                });
+            }
+            let next_head = last_entry_id.map(|id| (head_seq, head_hash, id));
+            Ok((plans, next_head))
+        },
+    )?;
 
     let leaf_hashes: Vec<String> = chain_plans.iter().map(|p| p.stamp_digest.clone()).collect();
     let (merkle_root, merkle_paths) = build_merkle_batch(&leaf_hashes)?;
@@ -3375,6 +3658,7 @@ pub(crate) fn anchor_prepared(
             prev_entry_hash,
             entry_hash: entry_hash.clone(),
             entry_id: entry_id.clone(),
+            user_pubkey: Some(identity.pubkey.clone()),
             artifact_hash: item.artifact_hash.clone(),
             canonicalization: item.canonicalization.clone(),
             ots_status: ots_record.status.clone(),
@@ -4585,5 +4869,193 @@ mod stamp_tests {
         let _ = fs::remove_dir_all(&tmp);
         assert!(!moved_res.ots_digest_matches);
         assert!(!relinked_res.ots_digest_matches);
+    }
+}
+
+#[cfg(test)]
+mod key_chain_tests {
+    use super::*;
+
+    fn make_ws(parent: &Path, name: &str, file: &str, content: &str) -> PathBuf {
+        let ws = parent.join(name);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(file), content).unwrap();
+        ws
+    }
+
+    #[test]
+    fn multiple_folders_share_one_monotonic_chain_per_signing_key() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+
+        let ws_a = make_ws(tmp.path(), "folder-a", "a.txt", "alpha");
+        let ws_b = make_ws(tmp.path(), "folder-b", "b.txt", "beta");
+
+        let a1 = anchor_files(ws_a.to_string_lossy().into_owned(), vec!["a.txt".into()], None, None, true).unwrap();
+        let b1 = anchor_files(ws_b.to_string_lossy().into_owned(), vec!["b.txt".into()], None, None, true).unwrap();
+        fs::write(ws_a.join("a.txt"), "alpha-v2").unwrap();
+        let a2 = anchor_files(ws_a.to_string_lossy().into_owned(), vec!["a.txt".into()], None, None, true).unwrap();
+
+        assert_eq!(a1.entries[0].sequence, 1);
+        assert_eq!(b1.entries[0].sequence, 2);
+        assert_eq!(a2.entries[0].sequence, 3);
+
+        let e_a1 = read_entry_from_bundle_file(&ws_a.join(&a1.entries[0].bundle_path)).unwrap();
+        let e_b1 = read_entry_from_bundle_file(&ws_b.join(&b1.entries[0].bundle_path)).unwrap();
+        let e_a2 = read_entry_from_bundle_file(&ws_a.join(&a2.entries[0].bundle_path)).unwrap();
+
+        assert_eq!(e_a1.chain.prev_entry_hash, GENESIS_PREV_HASH);
+        assert_eq!(e_b1.chain.prev_entry_hash, e_a1.chain.entry_hash);
+        assert_eq!(e_a2.chain.prev_entry_hash, e_b1.chain.entry_hash);
+
+        assert!(scan_workspace(ws_a.to_string_lossy().into_owned()).unwrap().chain_valid);
+        assert!(scan_workspace(ws_b.to_string_lossy().into_owned()).unwrap().chain_valid);
+        assert!(cli_ops::read_repo_log(&ws_a).unwrap().chain_valid);
+        assert!(cli_ops::read_repo_log(&ws_b).unwrap().chain_valid);
+    }
+
+    #[test]
+    fn deleting_dot_oake_continues_the_key_chain_without_forking() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+
+        let ws = make_ws(tmp.path(), "ws", "paper.tex", "v1");
+        let first = anchor_files(ws.to_string_lossy().into_owned(), vec!["paper.tex".into()], None, None, true).unwrap();
+        let e1 = read_entry_from_bundle_file(&ws.join(&first.entries[0].bundle_path)).unwrap();
+        assert_eq!(e1.chain.sequence, 1);
+
+        fs::remove_dir_all(ws.join(".oake")).unwrap();
+        fs::write(ws.join("paper.tex"), "v2").unwrap();
+
+        let second = anchor_files(ws.to_string_lossy().into_owned(), vec!["paper.tex".into()], None, None, true).unwrap();
+        let e2 = read_entry_from_bundle_file(&ws.join(&second.entries[0].bundle_path)).unwrap();
+        assert_eq!(e2.chain.sequence, 2);
+        assert_eq!(e2.chain.prev_entry_hash, e1.chain.entry_hash);
+        assert!(cli_ops::read_repo_log(&ws).unwrap().chain_valid);
+    }
+
+    #[test]
+    fn migrates_existing_key_head_from_registered_workspaces_without_forking() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::env::set_var("OAKE_HOME", &home);
+
+        let ws_old = make_ws(tmp.path(), "existing", "draft.md", "v1");
+        add_workspace(ws_old.to_string_lossy().into_owned()).unwrap();
+        anchor_files(ws_old.to_string_lossy().into_owned(), vec!["draft.md".into()], None, None, true).unwrap();
+        fs::write(ws_old.join("draft.md"), "v2").unwrap();
+        let prev = anchor_files(ws_old.to_string_lossy().into_owned(), vec!["draft.md".into()], None, None, true).unwrap();
+        let e_prev = read_entry_from_bundle_file(&ws_old.join(&prev.entries[0].bundle_path)).unwrap();
+        assert_eq!(e_prev.chain.sequence, 2);
+
+        // Simulate upgrading from an older version that did not have key-chains.json yet.
+        fs::remove_file(home.join("key-chains.json")).unwrap();
+
+        let ws_new = make_ws(tmp.path(), "brand-new", "notes.md", "hello");
+        let next = anchor_files(ws_new.to_string_lossy().into_owned(), vec!["notes.md".into()], None, None, true).unwrap();
+        let e_next = read_entry_from_bundle_file(&ws_new.join(&next.entries[0].bundle_path)).unwrap();
+        assert_eq!(e_next.chain.sequence, 3);
+        assert_eq!(e_next.chain.prev_entry_hash, e_prev.chain.entry_hash);
+    }
+
+    #[test]
+    fn foreign_or_forged_dot_oake_index_cannot_hijack_key_chain_seeding() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home_other = tmp.path().join("home-other");
+        let home_me = tmp.path().join("home-me");
+
+        // Another user creates a proof at sequence 1 in a shared folder.
+        std::env::set_var("OAKE_HOME", &home_other);
+        let ws = make_ws(tmp.path(), "shared", "paper.tex", "their-draft");
+        let theirs = anchor_files(ws.to_string_lossy().into_owned(), vec!["paper.tex".into()], None, None, true).unwrap();
+        assert_eq!(theirs.entries[0].sequence, 1);
+
+        // Now switch to a brand-new key in a fresh OAKE_HOME and capture in the same folder.
+        std::env::set_var("OAKE_HOME", &home_me);
+        fs::write(ws.join("paper.tex"), "my-draft").unwrap();
+        let mine = anchor_files(ws.to_string_lossy().into_owned(), vec!["paper.tex".into()], None, None, true).unwrap();
+        let e_mine = read_entry_from_bundle_file(&ws.join(&mine.entries[0].bundle_path)).unwrap();
+
+        assert_eq!(e_mine.chain.sequence, 1);
+        assert_eq!(e_mine.chain.prev_entry_hash, GENESIS_PREV_HASH);
+        assert!(cli_ops::read_repo_log(&ws).unwrap().chain_valid);
+    }
+
+    #[test]
+    fn key_rotation_starts_new_key_at_sequence_1_and_keeps_folder_log_valid() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("OAKE_HOME", tmp.path().join("home"));
+
+        let ws = make_ws(tmp.path(), "ws", "doc.txt", "v1");
+        let r1 = anchor_files(ws.to_string_lossy().into_owned(), vec!["doc.txt".into()], None, None, true).unwrap();
+        assert_eq!(r1.entries[0].sequence, 1);
+        fs::write(ws.join("doc.txt"), "v2").unwrap();
+        let r2 = anchor_files(ws.to_string_lossy().into_owned(), vec!["doc.txt".into()], None, None, true).unwrap();
+        assert_eq!(r2.entries[0].sequence, 2);
+
+        // Rotate identity in place inside the same OAKE_HOME (same key-chains.json).
+        cli_ops::init_identity(true).unwrap();
+
+        fs::write(ws.join("doc.txt"), "v3").unwrap();
+        let r3 = anchor_files(ws.to_string_lossy().into_owned(), vec!["doc.txt".into()], None, None, true).unwrap();
+        let e3 = read_entry_from_bundle_file(&ws.join(&r3.entries[0].bundle_path)).unwrap();
+
+        assert_eq!(e3.chain.sequence, 1);
+        assert_eq!(e3.chain.prev_entry_hash, GENESIS_PREV_HASH);
+        assert!(cli_ops::read_repo_log(&ws).unwrap().chain_valid);
+    }
+
+    #[test]
+    fn corrupt_key_chain_store_refuses_to_silently_reset_to_genesis() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("OAKE_HOME", &home);
+        fs::write(home.join("key-chains.json"), "{not valid json").unwrap();
+
+        let ws = make_ws(tmp.path(), "ws", "doc.txt", "v1");
+        let err = anchor_files(ws.to_string_lossy().into_owned(), vec!["doc.txt".into()], None, None, true)
+            .unwrap_err();
+        assert!(err.contains("key-chains.json"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn verify_index_chain_rejects_broken_links_duplicates_and_bad_genesis() {
+        let h1 = format!("sha256:{}", "11".repeat(32));
+        let h2 = format!("sha256:{}", "22".repeat(32));
+        let h3 = format!("sha256:{}", "33".repeat(32));
+        let row = |seq: u64, prev: &str, hash: &str| LocalIndexRow {
+            sequence: seq,
+            prev_entry_hash: prev.to_string(),
+            entry_hash: hash.to_string(),
+            entry_id: format!("ENTRY{:021}", seq),
+            user_pubkey: Some("ed25519:aa".to_string()),
+            artifact_hash: h1.clone(),
+            canonicalization: "raw-bytes/v1".to_string(),
+            ots_status: "provisional".to_string(),
+            tsa_count: 0,
+            published_to: None,
+            bundle_path: ".oake/proofs/x.oake.zip".to_string(),
+            captured_ts: "2026-12-10T00:00:00.000Z".to_string(),
+        };
+
+        // Valid contiguous chain
+        assert!(verify_index_chain(&[row(1, GENESIS_PREV_HASH, &h1), row(2, &h1, &h2)]));
+        // Valid subsequence with gap from another folder
+        assert!(verify_index_chain(&[row(1, GENESIS_PREV_HASH, &h1), row(3, &h2, &h3)]));
+        // Broken consecutive link
+        assert!(!verify_index_chain(&[row(1, GENESIS_PREV_HASH, &h1), row(2, &h3, &h2)]));
+        // Duplicate sequence
+        assert!(!verify_index_chain(&[row(1, GENESIS_PREV_HASH, &h1), row(1, GENESIS_PREV_HASH, &h2)]));
+        // Non-genesis at sequence 1
+        assert!(!verify_index_chain(&[row(1, &h1, &h2)]));
+        // Genesis at sequence > 1
+        assert!(!verify_index_chain(&[row(2, GENESIS_PREV_HASH, &h2)]));
     }
 }

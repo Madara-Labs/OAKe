@@ -105,6 +105,7 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
         run: |
           git fetch origin main
           remote_sha=$(git rev-parse origin/main)
@@ -125,24 +126,37 @@ jobs:
           tag="v$next"
 
           if [ "$next" != "$current" ]; then
+            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+              echo "::error::Cannot auto-bump $current -> $next via PR without a RELEASE_TOKEN secret: GITHUB_TOKEN cannot open/trigger required pull_request CI checks on protected main. Add a RELEASE_TOKEN secret (Contents + Pull requests: Read and write) and enable repo auto-merge, or bump the version in your PR with 'npm run version:set $next' before merging."
+              exit 1
+            fi
+
             allowed_files="package.json Cargo.toml crates/oake-cli/Cargo.toml desktop/src-tauri/tauri.conf.json Cargo.lock integrations/jupyter/pyproject.toml integrations/vscode/package.json integrations/obsidian/manifest.json packaging/homebrew/oake.rb"
             node scripts/set-version.mjs "$next"
             node scripts/set-version.mjs --check "$next"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add $allowed_files
-            git commit -m "chore(release): $tag [skip ci]"
+            git commit -m "chore(release): $tag"
             bump_sha=$(git rev-parse HEAD)
 
             branch="release/$tag"
-            git push origin "HEAD:refs/heads/$branch"
+            git push --force origin "HEAD:refs/heads/$branch"
 
-            pr_url=$(gh pr create \
-              --base main \
-              --head "$branch" \
-              --title "chore(release): $tag" \
-              --body "Automated version bump for $tag.")
-            gh pr merge "$pr_url" --squash --auto --delete-branch --match-head-commit "$bump_sha"
+            pr_url=$(gh pr list --base main --head "$branch" --state open --json url --jq '.[0].url // empty')
+            if [ -z "$pr_url" ]; then
+              pr_url=$(gh pr create \
+                --base main \
+                --head "$branch" \
+                --title "chore(release): $tag" \
+                --body "Automated version bump for $tag.")
+            fi
+            gh pr merge "$pr_url" \
+              --squash \
+              --auto \
+              --delete-branch \
+              --subject "chore(release): $tag [skip ci]" \
+              --match-head-commit "$bump_sha"
 
             echo "Opened $pr_url and enabled auto-merge; waiting for it to merge..." >> "$GITHUB_STEP_SUMMARY"
 
