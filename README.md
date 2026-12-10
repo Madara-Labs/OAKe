@@ -107,9 +107,9 @@ OAKe includes ready-to-use integrations for coders, authors, writers, scientists
 - **Merge to `main` (Automatic Release)**: when a pull request is merged into `main` and all 3-OS CI checks pass,
   the **CI** workflow automatically initiates a new release:
   - If the version in the repo was not bumped manually (i.e. `v<version>` already exists), CI auto-bumps the patch
-    version (`0.1.2` → `0.1.3`) across `package.json`, `Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, and
-    `Cargo.lock` and pushes a `chore(release): vX.Y.Z [skip ci]` commit to `main`.
-  - To choose a specific minor or major version instead, set it in your PR before merging:
+    version (`0.1.2` → `0.1.3`) across all workspace/integration manifests, opens a `release/vX.Y.Z` pull request,
+    and auto-merges it once the 3-OS checks pass.
+  - To choose a specific version (or release without configuring `RELEASE_TOKEN`), set it in your PR before merging:
     ```bash
     npm run version:set 0.2.0
     ```
@@ -117,8 +117,9 @@ OAKe includes ready-to-use integrations for coders, authors, writers, scientists
     and an `.oake.zip` provenance proof, attach `latest.json` (when update signing is configured), and publish the
     GitHub Release automatically once every build and attestation job succeeds.
   - Include `[skip release]` in the merge commit message to skip creating a release for a specific merge.
-  - If `main` has branch protection rules that block `GITHUB_TOKEN` pushes, configure a `RELEASE_TOKEN` repository
-    secret with push access to `main`.
+  - Auto-bumping via PR on protected `main` requires a `RELEASE_TOKEN` repository secret (fine-grained PAT or GitHub
+    App token with **Contents: Read and write** and **Pull requests: Read and write**) and **Allow auto-merge** enabled
+    in repository settings, because `GITHUB_TOKEN` cannot trigger required `pull_request` CI checks.
   - If a build fails, use **Re-run failed jobs** on that run.
 - **Manual Tag** (creates a draft release; the tag must match the version in the repository):
   ```bash
