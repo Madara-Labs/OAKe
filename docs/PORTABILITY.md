@@ -30,7 +30,7 @@ Every merge to `main` bumps versions across all manifests via [`scripts/set-vers
 | **Desktop Installers + Native CLI Binaries** | [`release-desktop.yml`](../.github/workflows/release-desktop.yml) | Built-in `GITHUB_TOKEN` (optional `TAURI_SIGNING_*`, `APPLE_*`) |
 | **GitHub App Container (`ghcr.io`)** | [`publish-github-app.yml`](../.github/workflows/publish-github-app.yml) | Built-in `GITHUB_TOKEN` |
 | **Offline Web Verifier (GitHub Pages)** | [`pages-verifier.yml`](../.github/workflows/pages-verifier.yml) | Enable GitHub Pages → Source: **GitHub Actions** |
-| **npm (`@madara-labs/oake`)** | [`publish-npm.yml`](../.github/workflows/publish-npm.yml) | `NPM_TOKEN` |
+| **npm (`@madara-labs/oake`)** | [`publish-npm.yml`](../.github/workflows/publish-npm.yml) | None: npm Trusted Publisher for `ci.yml` and `publish-npm.yml` |
 | **PyPI (`oake-jupyter`)** | [`publish-pypi.yml`](../.github/workflows/publish-pypi.yml) | `PYPI_API_TOKEN` (or Trusted Publisher + var `PYPI_TRUSTED_PUBLISHER=true`) |
 | **crates.io (`oake-core`, `oake-cli`)** | [`publish-crates.yml`](../.github/workflows/publish-crates.yml) | `CARGO_REGISTRY_TOKEN` |
 | **Homebrew Tap (`Madara-Labs/homebrew-tap`)** | [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml) | `HOMEBREW_TAP_TOKEN` (PAT with `contents:write` on `Madara-Labs/homebrew-tap`) |
