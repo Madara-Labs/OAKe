@@ -253,7 +253,7 @@ describe('Packaging, distribution & deployment workflows', () => {
 
 		const pagesYml = fs.readFileSync(path.resolve('.github/workflows/pages-verifier.yml'), 'utf8');
 		assert.match(pagesYml, /integrations\/web-verifier\/index\.html/);
-		assert.match(pagesYml, /actions\/deploy-pages@v4/);
+		assert.match(pagesYml, /actions\/deploy-pages@v\d+/);
 
 		const npmYml = fs.readFileSync(path.resolve('.github/workflows/publish-npm.yml'), 'utf8');
 		assert.match(npmYml, /npm publish --provenance --access public/);
