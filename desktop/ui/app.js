@@ -18,6 +18,9 @@
 	const Autosave = globalThis.OakeAutosave;
 	const Status = globalThis.OakeStatus;
 	const Whimsy = globalThis.OakeWhimsy;
+	const Themes = globalThis.OakeThemes;
+	const Search = globalThis.OakeSearch;
+	const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 
 	const KEY_HOURS = 'oake-desktop-autosave-hours';
 	const KEY_LAST = 'oake-desktop-anchor-last';
@@ -41,6 +44,8 @@
 		folder: null, // see openFolder()
 		replay: null, // see openReplay()
 		menuOpen: false,
+		themeMenuOpen: false,
+		spotlight: { query: '', activeIndex: 0, results: [] },
 		hours: storedHours === null ? DEFAULT_HOURS : Autosave.normalizeHours(storedHours),
 		offline: localStorage.getItem(KEY_OFFLINE) === 'true',
 		publishDefault: localStorage.getItem(KEY_PUBLISH_DEFAULT) !== 'false',
@@ -270,7 +275,8 @@
 		next: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
 		first: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6v12M18 6l-6 6 6 6"/></svg>',
 		last: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6v12M6 6l6 6-6 6"/></svg>',
-		rehash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>'
+		rehash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+		search: '<svg class="spotlight-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>'
 	};
 
 	// ----- Proof chip ---------------------------------------------------------
@@ -957,6 +963,7 @@
 			state.foldersError = err.message;
 		}
 		if (state.view === 'home') render();
+		if ($('spotlight')?.open) renderSpotlightResults();
 	}
 
 	async function openFolder(path, { skipSave = false } = {}) {
@@ -2195,6 +2202,296 @@
 		}
 	}
 
+	// ----- Themes -------------------------------------------------------------
+
+	function themeDotsHtml(swatches) {
+		const [bg, surface, , accent] = swatches;
+		return `<span class="theme-dots" style="background:${bg}" aria-hidden="true"><span style="background:${surface}"></span><span style="background:${accent}"></span></span>`;
+	}
+
+	function renderThemePopover() {
+		const pop = $('theme-popover');
+		if (!pop) return;
+		const pref = Themes.getPreference();
+		const resolved = Themes.getResolvedTheme();
+		const resolvedMeta = Themes.themeById(resolved);
+		const items = Themes.THEMES.map((t) => {
+			const checked = pref === t.id;
+			return `<button class="theme-pop-item" role="menuitemradio" type="button" data-action="select-theme" data-theme="${esc(t.id)}" aria-checked="${checked}">
+				${themeDotsHtml(t.swatches)}
+				<span class="theme-pop-meta"><span>${esc(t.name)}</span><span class="theme-pop-sub">${esc(t.description)}</span></span>
+				<span class="theme-pop-check" aria-hidden="true">${ICON.check}</span>
+			</button>`;
+		}).join('');
+		const sysChecked = pref === 'system';
+		pop.innerHTML = `<div class="theme-popover-title">Theme</div>
+			${items}
+			<hr />
+			<button class="theme-pop-item" role="menuitemradio" type="button" data-action="select-theme" data-theme="system" aria-checked="${sysChecked}">
+				<span class="theme-pop-meta"><span>Match system</span><span class="theme-pop-sub">Currently ${esc(resolvedMeta.name)}</span></span>
+				<span class="theme-pop-check" aria-hidden="true">${ICON.check}</span>
+			</button>`;
+	}
+
+	function setThemeMenuOpen(open) {
+		state.themeMenuOpen = Boolean(open);
+		const pop = $('theme-popover');
+		const btn = $('btn-theme');
+		if (!pop || !btn) return;
+		if (state.themeMenuOpen) {
+			renderThemePopover();
+			pop.hidden = false;
+			btn.setAttribute('aria-expanded', 'true');
+			(pop.querySelector('[aria-checked="true"]') || pop.querySelector('button'))?.focus();
+		} else {
+			pop.hidden = true;
+			btn.setAttribute('aria-expanded', 'false');
+		}
+	}
+
+	function themeSettingsSectionHtml() {
+		const pref = Themes.getPreference();
+		const resolved = Themes.getResolvedTheme();
+		const resolvedMeta = Themes.themeById(resolved);
+		const cards = Themes.THEMES.map((t) => {
+			const [bg, surface, ink, accent] = t.swatches;
+			const active = pref === t.id;
+			return `<button class="theme-card" type="button" data-action="select-theme" data-theme="${esc(t.id)}" aria-pressed="${active}">
+				<span class="theme-preview" style="background:${bg}" aria-hidden="true">
+					<span class="theme-preview-top">
+						<span class="theme-preview-bar" style="background:${ink}"></span>
+						<span class="theme-preview-pill" style="background:${accent}"></span>
+					</span>
+					<span class="theme-preview-card" style="background:${surface}">
+						<span class="theme-preview-dot" style="background:${accent}"></span>
+						<span class="theme-preview-line" style="background:${ink}"></span>
+					</span>
+				</span>
+				<span class="theme-card-head">
+					<span class="theme-card-name">${esc(t.name)}</span>
+					<span class="theme-card-check" aria-hidden="true">${ICON.check}</span>
+				</span>
+				<span class="theme-card-desc">${esc(t.description)}</span>
+			</button>`;
+		}).join('');
+		return `<fieldset id="settings-appearance"><legend>Appearance</legend>
+			<div class="theme-grid" role="group" aria-label="Color theme">${cards}</div>
+			<div class="theme-system-row">
+				<span>${pref === 'system' ? `Matching your system (${esc(resolvedMeta.name)})` : `Using ${esc(resolvedMeta.name)} theme`}</span>
+				<button class="btn small" type="button" data-action="select-theme" data-theme="system" ${pref === 'system' ? 'disabled' : ''}>Match system</button>
+			</div>
+		</fieldset>`;
+	}
+
+	function refreshThemeUI() {
+		const btn = $('btn-theme');
+		if (btn) {
+			const pref = Themes.getPreference();
+			const meta = Themes.themeById(Themes.getResolvedTheme());
+			const label = pref === 'system' ? `Theme: System (${meta.name})` : `Theme: ${meta.name}`;
+			btn.title = label;
+			btn.setAttribute('aria-label', label);
+		}
+		if (state.themeMenuOpen) renderThemePopover();
+		if (state.flow?.kind === 'settings' && modal().open) {
+			const sec = $('settings-appearance');
+			if (sec) sec.outerHTML = themeSettingsSectionHtml();
+		}
+	}
+
+	function chooseTheme(id, originEl = null) {
+		Themes.setTheme(id);
+		refreshThemeUI();
+		if (state.themeMenuOpen) {
+			setThemeMenuOpen(false);
+			Whimsy.burstLeaves($('btn-theme') || originEl, { count: 4, acorns: 0 });
+		}
+	}
+
+	// ----- Spotlight search for added folders ---------------------------------
+
+	function renderHighlight(text, ranges) {
+		return Search.highlightParts(text, ranges)
+			.map((part) => (part.match ? `<mark>${esc(part.text)}</mark>` : esc(part.text)))
+			.join('');
+	}
+
+	function spotlightChipHtml(folder) {
+		if (folder.exists === false) {
+			return `<span class="chip chip-problem">Missing</span>`;
+		}
+		const snaps = snapsOf(folder.path);
+		if (!snaps) return '';
+		const proven = Status.newestProven(snaps);
+		if (proven?.proof?.state === 'confirmed') return chip('confirmed');
+		if (proven?.proof?.state === 'timestamped') return chip('timestamped');
+		return snaps.length ? chip('saved') : '';
+	}
+
+	function openMissingDialog(folder) {
+		state.flow = { kind: 'missing', path: folder.path };
+		showModal(dlg('Can’t find this folder',
+			`<p><strong>${esc(folder.name || baseName(folder.path))}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its versions again, or stop protecting it.</p><div class="pathbox">${esc(folder.path)}</div>`,
+			`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run" data-autofocus>Stop protecting</button>`));
+	}
+
+	function closeSpotlight() {
+		const sp = $('spotlight');
+		if (sp && sp.open) sp.close();
+	}
+
+	function openSpotlight() {
+		if (state.busyModal) return;
+		if (state.menuOpen) { state.menuOpen = false; if (state.view === 'folder') renderFolder(); }
+		if (state.themeMenuOpen) setThemeMenuOpen(false);
+		if ($('drawer').open) $('drawer').close();
+		if (modal().open) closeModal();
+
+		state.spotlight = { query: '', activeIndex: 0, results: [] };
+		const sp = $('spotlight');
+		sp.innerHTML = `<div class="spotlight-shell">
+			<div class="spotlight-bar">
+				${ICON.search}
+				<input class="spotlight-input" id="spotlight-input" type="text" autocomplete="off" spellcheck="false"
+					placeholder="Search added folders by name, path, or status…"
+					role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="spotlight-list" />
+				<button class="spotlight-clear" id="spotlight-clear" type="button" data-action="spotlight-clear" aria-label="Clear search" hidden>${ICON.close}</button>
+				<kbd class="kbd" aria-hidden="true">Esc</kbd>
+			</div>
+			<div id="spotlight-body"></div>
+			<div class="spotlight-foot">
+				<span class="spotlight-hints">
+					<span class="spotlight-hint"><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Navigate</span>
+					<span class="spotlight-hint"><kbd class="kbd">↵</kbd> Open</span>
+					<span class="spotlight-hint"><kbd class="kbd">Esc</kbd> Close</span>
+				</span>
+				<span id="spotlight-count"></span>
+			</div>
+		</div>`;
+		if (!sp.open) sp.showModal();
+		renderSpotlightResults();
+		$('spotlight-input')?.focus();
+		if (state.folders === null) loadFolders();
+	}
+
+	function renderSpotlightResults() {
+		const sp = $('spotlight');
+		const body = $('spotlight-body');
+		const countEl = $('spotlight-count');
+		const clearBtn = $('spotlight-clear');
+		const input = $('spotlight-input');
+		if (!sp?.open || !body) return;
+
+		const query = state.spotlight.query;
+		if (clearBtn) clearBtn.hidden = !query.length;
+
+		if (state.folders === null) {
+			state.spotlight.results = [];
+			body.innerHTML = `<div class="spotlight-empty" aria-busy="true"><p>Loading your folders…</p></div>`;
+			if (countEl) countEl.textContent = '';
+			if (input) input.removeAttribute('aria-activedescendant');
+			return;
+		}
+
+		const total = state.folders.length;
+		if (total === 0) {
+			state.spotlight.results = [];
+			body.innerHTML = `<div class="spotlight-empty">
+				<strong>No folders added yet</strong>
+				<p>Add a folder to OAKe and it will show up here for instant search.</p>
+				<button class="btn primary" type="button" data-action="spotlight-add">Add a folder</button>
+			</div>`;
+			if (countEl) countEl.textContent = '0 folders';
+			if (input) input.removeAttribute('aria-activedescendant');
+			return;
+		}
+
+		const results = Search.searchFolders(state.folders, query, {
+			getStatusText: (f) => {
+				const st = statusOf(f.path);
+				return [st.text, st.sub].filter(Boolean).join(' ');
+			}
+		});
+		state.spotlight.results = results;
+		if (state.spotlight.activeIndex >= results.length) state.spotlight.activeIndex = 0;
+		if (state.spotlight.activeIndex < 0) state.spotlight.activeIndex = 0;
+
+		const trimmed = query.trim();
+		if (!results.length) {
+			body.innerHTML = `<div class="spotlight-empty">
+				<strong>No folders match “${esc(trimmed)}”</strong>
+				<p>Try part of a folder name, path, or status like “Bitcoin” or “private”.</p>
+				<button class="btn" type="button" data-action="spotlight-clear">Clear search</button>
+			</div>`;
+			if (countEl) countEl.textContent = `0 of ${plural(total, 'folder')}`;
+			if (input) input.removeAttribute('aria-activedescendant');
+			return;
+		}
+
+		const heading = trimmed
+			? `${plural(results.length, 'matching folder')}`
+			: `Added folders (${total})`;
+		const rows = results.map((item, idx) => {
+			const f = item.folder;
+			const missing = f.exists === false;
+			const active = idx === state.spotlight.activeIndex;
+			const stage = Whimsy.stageOf({ exists: f.exists, snaps: snapsOf(f.path) });
+			const busy = state.busy.has(f.path) || Boolean(infoOf(f.path).phase);
+			const st = statusOf(f.path);
+			const nameHtml = renderHighlight(item.name, item.nameRanges);
+			const pathHtml = renderHighlight(f.path, item.pathRanges);
+			return `<li><button class="spotlight-item${missing ? ' missing' : ''}" id="sp-opt-${idx}" role="option" type="button"
+				data-action="spotlight-pick" data-idx="${idx}" aria-selected="${active}">
+				<span class="spotlight-oak">${Whimsy.stageOakSvg(stage, { busy })}</span>
+				<span class="spotlight-text">
+					<span class="spotlight-name">${nameHtml}</span>
+					<span class="spotlight-path">${pathHtml}</span>
+					${st.text ? `<span class="spotlight-sub">${esc(st.text)}</span>` : ''}
+				</span>
+				<span class="spotlight-end">
+					${spotlightChipHtml(f)}
+					<kbd class="kbd spotlight-enter" aria-hidden="true">↵</kbd>
+				</span>
+			</button></li>`;
+		}).join('');
+
+		body.innerHTML = `<div class="spotlight-meta">${esc(heading)}</div>
+			<ul class="spotlight-list" id="spotlight-list" role="listbox" aria-label="Added folders">${rows}</ul>`;
+		if (countEl) {
+			countEl.textContent = trimmed ? `${results.length} of ${plural(total, 'folder')}` : plural(total, 'folder');
+		}
+		if (input) input.setAttribute('aria-activedescendant', `sp-opt-${state.spotlight.activeIndex}`);
+	}
+
+	function setSpotlightActive(nextIdx, { scroll = true } = {}) {
+		const len = state.spotlight.results.length;
+		if (!len) return;
+		const wrapped = ((nextIdx % len) + len) % len;
+		if (wrapped === state.spotlight.activeIndex) return;
+		const prevEl = $(`sp-opt-${state.spotlight.activeIndex}`);
+		if (prevEl) prevEl.setAttribute('aria-selected', 'false');
+		state.spotlight.activeIndex = wrapped;
+		const nextEl = $(`sp-opt-${wrapped}`);
+		if (nextEl) {
+			nextEl.setAttribute('aria-selected', 'true');
+			if (scroll) nextEl.scrollIntoView({ block: 'nearest' });
+		}
+		$('spotlight-input')?.setAttribute('aria-activedescendant', `sp-opt-${wrapped}`);
+	}
+
+	function pickSpotlightItem(idx = state.spotlight.activeIndex) {
+		const item = state.spotlight.results[idx];
+		if (!item) return;
+		const folder = item.folder;
+		closeSpotlight();
+		disposeReplaySession();
+		if (folder.exists === false) {
+			openMissingDialog(folder);
+			return;
+		}
+		openFolder(folder.path);
+	}
+
 	// ----- Settings -----------------------------------------------------------
 
 	function showSettings() {
@@ -2202,7 +2499,8 @@
 		const order = [1, 6, 12, 24, 0];
 		state.flow = { kind: 'settings' };
 		showModal(dlg('Settings',
-			`<fieldset><legend>How often to prove new versions</legend>${order.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
+			`${themeSettingsSectionHtml()}
+			<fieldset><legend>How often to prove new versions</legend>${order.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
 			<p class="small muted">A version is proven to exist by the time of the next proof, so more frequent proofs are more precise. Only a fingerprint of the folder is sent to the timestamp services, never your files.</p>
 			<fieldset><legend>Publishing</legend>
 				<label class="opt"><input type="checkbox" id="set-publish-default" ${state.publishDefault ? 'checked' : ''}> <span>Publish proofs of new folders by default<br><span class="small muted">You can still choose for each folder when you add it.</span></span></label>
@@ -2299,11 +2597,20 @@
 		'open-folder': (el) => openFolder(el.dataset.path),
 		'open-missing': (el) => {
 			const f = state.folders.find((x) => x.path === el.dataset.path);
-			state.flow = { kind: 'missing', path: f.path };
-			showModal(dlg('Can’t find this folder',
-				`<p><strong>${esc(f.name)}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its versions again, or stop protecting it.</p><div class="pathbox">${esc(f.path)}</div>`,
-				`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run" data-autofocus>Stop protecting</button>`));
+			if (f) openMissingDialog(f);
 		},
+		'theme-menu': () => setThemeMenuOpen(!state.themeMenuOpen),
+		'select-theme': (el) => chooseTheme(el.dataset.theme, el),
+		'spotlight-open': openSpotlight,
+		'spotlight-clear': () => {
+			state.spotlight.query = '';
+			state.spotlight.activeIndex = 0;
+			const input = $('spotlight-input');
+			if (input) { input.value = ''; input.focus(); }
+			renderSpotlightResults();
+		},
+		'spotlight-pick': (el) => pickSpotlightItem(Number(el.dataset.idx)),
+		'spotlight-add': () => { closeSpotlight(); chooseFolder(); },
 		menu: () => { state.menuOpen = !state.menuOpen; renderFolder(); if (state.menuOpen) document.querySelector('.menu button:not([disabled])')?.focus(); else $('btn-menu')?.focus(); },
 		'prove-now': (el) => proveNow(el.dataset.path),
 		'replay-folder': () => {
@@ -2375,7 +2682,12 @@
 			try { await call('remove_workspace', { path }); closeModal(); toast('This folder is no longer protected.'); ACTIONS.home(); }
 			catch (err) { closeModal(); toast(err.message, 'error'); }
 		},
-		settings: () => { state.menuOpen = false; if (state.view === 'folder') renderFolder(); showSettings(); },
+		settings: () => {
+			state.menuOpen = false;
+			if (state.themeMenuOpen) setThemeMenuOpen(false);
+			if (state.view === 'folder') renderFolder();
+			showSettings();
+		},
 		'check-update': checkForUpdate,
 		'install-update': installUpdate,
 		'dismiss-notice': () => { state.folder.notice = null; refreshHead(); },
@@ -2414,10 +2726,18 @@
 
 	document.addEventListener('click', (ev) => {
 		if (state.menuOpen && !ev.target.closest('.fv-actions')) { state.menuOpen = false; renderFolder(); }
+		if (state.themeMenuOpen && !ev.target.closest('#theme-wrap')) { setThemeMenuOpen(false); }
 		const el = ev.target.closest('[data-action]');
 		if (!el || el.tagName === 'INPUT') return;
 		const fn = ACTIONS[el.dataset.action];
 		if (fn) fn(el);
+	});
+
+	document.addEventListener('pointermove', (ev) => {
+		if (!$('spotlight')?.open) return;
+		const item = ev.target.closest?.('.spotlight-item');
+		if (!item) return;
+		setSpotlightActive(Number(item.dataset.idx), { scroll: false });
 	});
 
 	document.addEventListener('change', (ev) => {
@@ -2436,10 +2756,51 @@
 		const t = ev.target;
 		if (t.id === 'rp-range' && state.replay) {
 			selectReplayIndex(Number(t.value));
+		} else if (t.id === 'spotlight-input') {
+			state.spotlight.query = t.value;
+			state.spotlight.activeIndex = 0;
+			renderSpotlightResults();
 		}
 	});
 
 	document.addEventListener('keydown', (ev) => {
+		const mod = isMac ? ev.metaKey : ev.ctrlKey;
+		if (mod && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'k') {
+			ev.preventDefault();
+			if ($('spotlight')?.open) closeSpotlight();
+			else openSpotlight();
+			return;
+		}
+		if ($('spotlight')?.open) {
+			if (ev.key === 'ArrowDown' || (ev.ctrlKey && ev.key.toLowerCase() === 'n')) {
+				ev.preventDefault();
+				setSpotlightActive(state.spotlight.activeIndex + 1);
+				return;
+			}
+			if (ev.key === 'ArrowUp' || (ev.ctrlKey && ev.key.toLowerCase() === 'p')) {
+				ev.preventDefault();
+				setSpotlightActive(state.spotlight.activeIndex - 1);
+				return;
+			}
+			if (ev.key === 'Enter' && document.activeElement?.id === 'spotlight-input') {
+				if (state.spotlight.results.length) {
+					ev.preventDefault();
+					pickSpotlightItem(state.spotlight.activeIndex);
+				}
+				return;
+			}
+			return;
+		}
+		if (ev.key === 'Escape' && state.themeMenuOpen) { setThemeMenuOpen(false); $('btn-theme')?.focus(); return; }
+		const themePop = ev.target.closest?.('#theme-popover');
+		if (themePop && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+			ev.preventDefault();
+			const items = [...themePop.querySelectorAll('button:not([disabled])')];
+			if (!items.length) return;
+			const i = items.indexOf(document.activeElement);
+			items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+			return;
+		}
 		if (ev.key === 'Escape' && state.menuOpen) { state.menuOpen = false; renderFolder(); $('btn-menu')?.focus(); return; }
 		const menu = ev.target.closest?.('.menu');
 		if (menu && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
@@ -2449,6 +2810,14 @@
 			const i = items.indexOf(document.activeElement);
 			items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
 			return;
+		}
+		if (ev.key === '/' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !modal().open && !$('drawer').open) {
+			const tag = document.activeElement?.tagName;
+			if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+				ev.preventDefault();
+				openSpotlight();
+				return;
+			}
 		}
 		if (state.view === 'replay' && state.replay && !modal().open && !$('drawer').open) {
 			const tag = document.activeElement?.tagName;
@@ -2462,13 +2831,14 @@
 	});
 
 	// Dialogs: block Escape and backdrop clicks while work is running.
-	for (const id of ['modal', 'drawer']) {
+	for (const id of ['modal', 'drawer', 'spotlight']) {
 		const d = $(id);
 		d.addEventListener('cancel', (ev) => { if (id === 'modal' && state.busyModal) ev.preventDefault(); });
 		d.addEventListener('click', (ev) => { if (ev.target === d && !(id === 'modal' && state.busyModal)) d.close(); });
 		d.addEventListener('close', () => {
 			if (id === 'modal') state.flow = null;
 			if (id === 'drawer') { state.proofDrawerSnapId = null; ensureCooldownTicker(); }
+			if (id === 'spotlight') { state.spotlight.query = ''; state.spotlight.results = []; state.spotlight.activeIndex = 0; }
 		});
 	}
 
@@ -2536,6 +2906,11 @@
 	setInterval(() => { if (state.view === 'folder') refreshHead(); }, 30_000);
 
 	(async function boot() {
+		Themes.init();
+		Themes.onChange(refreshThemeUI);
+		refreshThemeUI();
+		const kbd = $('search-kbd');
+		if (kbd) kbd.textContent = isMac ? '⌘K' : 'Ctrl K';
 		Whimsy.init();
 		const brandLeaf = $('brand-leaf');
 		if (brandLeaf) brandLeaf.innerHTML = Whimsy.LEAF_SVG;
