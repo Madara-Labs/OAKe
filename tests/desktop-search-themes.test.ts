@@ -147,3 +147,55 @@ describe('Desktop Spotlight & Theme UI wiring', () => {
 		assert.match(app, /part\.match \? `<mark>\$\{esc\(part\.text\)\}<\/mark>` : esc\(part\.text\)/);
 	});
 });
+
+describe('Desktop Settings search & Spotlight settings integration', () => {
+	it('ships a complete settings catalog covering every submenu', () => {
+		assert.ok(Array.isArray(Search.SETTINGS_CATALOG) && Search.SETTINGS_CATALOG.length >= 10);
+		const sections = new Set(Search.SETTINGS_CATALOG.map((item: any) => item.section));
+		for (const required of ['appearance', 'schedule', 'publishing', 'background', 'key', 'key-handover', 'storage', 'updates', 'shortcuts']) {
+			assert.ok(sections.has(required), `missing settings section "${required}"`);
+		}
+	});
+
+	it('searches settings by title, description, section, and keywords with highlight ranges', () => {
+		const themeRes = Search.searchSettings(Search.SETTINGS_CATALOG, 'parchment');
+		assert.ok(themeRes.length >= 1);
+		assert.equal(themeRes[0].item.section, 'appearance');
+
+		const pruneRes = Search.searchSettings(Search.SETTINGS_CATALOG, 'prune storage');
+		assert.ok(pruneRes.length >= 1);
+		assert.equal(pruneRes[0].item.id, 'storage');
+		assert.ok(pruneRes[0].titleRanges.length > 0);
+
+		const trayRes = Search.searchSettings(Search.SETTINGS_CATALOG, 'tray');
+		assert.ok(trayRes.some((r: any) => r.item.id === 'tray'));
+
+		const handoverRes = Search.searchSettings(Search.SETTINGS_CATALOG, 'new computer');
+		assert.ok(handoverRes.some((r: any) => r.item.id === 'key-handover'));
+	});
+
+	it('wires wider Settings modal, search bar, submenu back buttons, and Spotlight settings results', () => {
+		const app = fs.readFileSync('desktop/ui/app.js', 'utf8');
+		const css = fs.readFileSync('desktop/ui/styles.css', 'utf8');
+		assert.match(css, /\.modal\.modal-wide\s*\{/);
+		assert.match(css, /\.settings-layout\s*\{/);
+		assert.match(css, /\.settings-sidebar\s*\{/);
+		assert.match(css, /\.settings-pane\s*\{/);
+		assert.match(css, /\.settings-back\s*\{/);
+		assert.match(css, /\.storage-donut-svg\s*\{/);
+		assert.match(css, /\.storage-folder-viz\s*\{/);
+		assert.match(css, /\.storage-reclaim-viz\s*\{/);
+		assert.match(css, /\.spotlight-section-head\s*\{/);
+		assert.match(app, /id="settings-search"/);
+		assert.match(app, /id="settings-nav"/);
+		assert.match(app, /id="settings-pane-scroll"/);
+		assert.match(app, /storageDonutSvg/);
+		assert.match(app, /storage-folder-viz-bar-wrap/);
+		assert.match(app, /data-action="settings-back"/);
+		assert.match(app, /Back to Settings/);
+		assert.match(app, /Back to Storage/);
+		assert.match(app, /Back to Signing Key/);
+		assert.match(app, /Search\.searchSettings\(/);
+		assert.match(app, /item\.kind === 'setting'/);
+	});
+});

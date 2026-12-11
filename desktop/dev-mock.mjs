@@ -108,7 +108,23 @@ function buildFolder(path, { seed, days, perDay, anchorEveryHours, confirmedAfte
 		if (!covered.length) continue;
 		anchors.push({ at: t, entry: ulid(r), last: covered[covered.length - 1].id });
 	}
-	return { path, name: path.split('/').pop(), snaps, anchors, confirmedAfterMs: confirmedAfterHours * HOUR, rand: r, calls: 0, exists: true, publish: null };
+	return {
+		path,
+		name: path.split('/').pop(),
+		snaps,
+		anchors,
+		confirmedAfterMs: confirmedAfterHours * HOUR,
+		rand: r,
+		calls: 0,
+		exists: true,
+		publish: null,
+		respect_gitignore: true,
+		proof_interval_hours: null,
+		oakeignore: '',
+		notes: new Map(),
+		looseObjects: Math.max(4, Math.min(48, snaps.length * 2)),
+		bridgeManifests: 0
+	};
 }
 
 const SAVED = {
@@ -142,7 +158,86 @@ function proofOf(folder, snap) {
 
 function toSummary(folder, s) {
 	const { _t, ...rest } = s;
-	return { ...rest, proof: proofOf(folder, s) };
+	const meta = folder.notes?.get(s.manifest_hash) || null;
+	return {
+		...rest,
+		proof: proofOf(folder, s),
+		note: meta?.note ?? null,
+		pinned: Boolean(meta?.pinned)
+	};
+}
+
+const mockPrefs = { keep_in_tray: true, notifications_enabled: true };
+let mockAutostart = false;
+
+function mockIsDirectlyProven(folder, snap) {
+	return folder.anchors.some((a) => a.last === snap.id);
+}
+
+function mockIsPinnedOrNoted(folder, snap) {
+	const m = folder.notes?.get(snap.manifest_hash);
+	return Boolean(m && (m.pinned || (m.note && m.note.trim())));
+}
+
+function mockPlanRetention(folder, policy) {
+	const now = Date.now();
+	const snaps = folder.snaps || [];
+	if (!snaps.length) return { kept: [], pruned: 0, provenKept: 0, pinnedKept: 0, bridges: 0 };
+	const cutoff = policy === 'keep_7_days' ? now - 7 * DAY : policy === 'keep_30_days' ? now - 30 * DAY : null;
+	const kept = [];
+	let provenKept = 0;
+	let pinnedKept = 0;
+	snaps.forEach((s, idx) => {
+		const isProven = mockIsDirectlyProven(folder, s);
+		const isPinned = mockIsPinnedOrNoted(folder, s);
+		const isHead = idx === snaps.length - 1;
+		const recent = cutoff != null && s._t >= cutoff;
+		const keep = policy === 'compact_only' || isProven || isPinned || isHead || recent;
+		if (keep) {
+			kept.push(s);
+			if (isProven) provenKept++;
+			if (isPinned) pinnedKept++;
+		}
+	});
+	const pruned = snaps.length - kept.length;
+	const span = kept.length >= 2 ? kept[kept.length - 1].sequence - kept[0].sequence + 1 : kept.length;
+	const bridges = Math.max(0, span - kept.length);
+	return { kept, pruned, provenKept, pinnedKept, bridges };
+}
+
+function mockFolderStorage(folder) {
+	const snaps = folder.snaps || [];
+	const loose = folder.looseObjects ?? 0;
+	const gitPackBytes = snaps.length * 145_000;
+	const gitLooseBytes = loose * 58_000;
+	const gitBytes = gitPackBytes + gitLooseBytes;
+	const manifestsBytes = (snaps.length + (folder.bridgeManifests || 0)) * 3_400;
+	const proofsBytes = (folder.anchors?.length || 0) * 9_200;
+	const metadataBytes = 12_000 + snaps.length * 240;
+	const provenCount = snaps.filter((s) => mockIsDirectlyProven(folder, s)).length;
+	const pinnedCount = snaps.filter((s) => mockIsPinnedOrNoted(folder, s)).length;
+	return {
+		path: folder.path,
+		name: folder.name,
+		exists: folder.exists !== false,
+		git_bytes: gitBytes,
+		git_pack_bytes: gitPackBytes,
+		git_loose_bytes: gitLooseBytes,
+		git_loose_objects: loose,
+		manifests_bytes: manifestsBytes,
+		proofs_bytes: proofsBytes,
+		metadata_bytes: metadataBytes,
+		total_bytes: gitBytes + manifestsBytes + proofsBytes + metadataBytes,
+		snapshot_count: snaps.length,
+		proven_count: provenCount,
+		pinned_count: pinnedCount,
+		unproven_count: snaps.length - provenCount,
+		bridge_manifest_count: folder.bridgeManifests || 0,
+		prunable_proven_only: mockPlanRetention(folder, 'proven_only').pruned,
+		prunable_keep_7_days: mockPlanRetention(folder, 'keep_7_days').pruned,
+		prunable_keep_30_days: mockPlanRetention(folder, 'keep_30_days').pruned,
+		estimated_compact_reclaim_bytes: loose >= 4 ? Math.round(gitLooseBytes * 0.45) : 0
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -392,13 +487,224 @@ export const mockHandlers = {
 	},
 
 	async folder_settings({ path }) {
-		return { publish: getFolder(path).publish };
+		const f = getFolder(path);
+		return {
+			publish: f.publish,
+			respect_gitignore: f.respect_gitignore !== false,
+			proof_interval_hours: f.proof_interval_hours ?? null
+		};
 	},
 
 	async set_folder_publish({ path, publish }) {
 		const f = getFolder(path);
 		f.publish = Boolean(publish);
-		return { publish: f.publish };
+		return {
+			publish: f.publish,
+			respect_gitignore: f.respect_gitignore !== false,
+			proof_interval_hours: f.proof_interval_hours ?? null
+		};
+	},
+
+	async set_folder_interval({ path, hours }) {
+		const f = getFolder(path);
+		f.proof_interval_hours = hours == null ? null : Number(hours);
+		return {
+			publish: f.publish,
+			respect_gitignore: f.respect_gitignore !== false,
+			proof_interval_hours: f.proof_interval_hours
+		};
+	},
+
+	async set_snapshot_meta({ path, snapshot_id, note, pinned }) {
+		const f = getFolder(path);
+		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');
+		const cur = f.notes.get(s.manifest_hash) || { note: null, pinned: false };
+		if (note !== undefined) {
+			const trimmed = String(note || '').trim().slice(0, 240);
+			cur.note = trimmed || null;
+		}
+		if (pinned !== undefined && pinned !== null) {
+			cur.pinned = Boolean(pinned);
+		}
+		if (!cur.pinned && !cur.note) f.notes.delete(s.manifest_hash);
+		else f.notes.set(s.manifest_hash, cur);
+		return toSummary(f, s);
+	},
+
+	async relink_workspace({ old_path, new_path }) {
+		const prev = folders.get(old_path);
+		const nextName = String(new_path).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || new_path;
+		if (prev) {
+			folders.delete(old_path);
+			prev.path = new_path;
+			prev.name = nextName;
+			prev.exists = !/missing/i.test(new_path);
+			folders.set(new_path, prev);
+			return { path: prev.path, name: prev.name, exists: prev.exists };
+		}
+		const fresh = buildFolder(new_path, { seed: 41, days: 1, perDay: 1, anchorEveryHours: 24 });
+		folders.set(new_path, fresh);
+		return { path: fresh.path, name: fresh.name, exists: true };
+	},
+
+	async get_folder_ignore_rules({ path }) {
+		const f = getFolder(path);
+		return {
+			respect_gitignore: f.respect_gitignore !== false,
+			has_gitignore: true,
+			oakeignore_exists: Boolean(f.oakeignore && f.oakeignore.trim()),
+			oakeignore_content: f.oakeignore || '',
+			default_ignored_dirs: ['node_modules', 'target', 'dist', 'build', '.venv', '__pycache__', '.cache'],
+			default_ignored_files: ['.DS_Store', 'Thumbs.db', '~$*', '*.tmp', '*.swp', '*.pyc'],
+			sample_ignored_paths: ['node_modules/', '.DS_Store', 'scratch/tmp-cache.tmp'],
+			ignored_count: 14,
+			tracked_count: f.snaps[f.snaps.length - 1]?.file_count ?? 24
+		};
+	},
+
+	async save_folder_ignore_rules({ path, oakeignore_content, respect_gitignore }) {
+		const f = getFolder(path);
+		f.oakeignore = String(oakeignore_content || '');
+		f.respect_gitignore = Boolean(respect_gitignore);
+		return mockHandlers.get_folder_ignore_rules({ path });
+	},
+
+	async export_proof_bundle({ path, snapshot_id, destination_file }) {
+		const f = getFolder(path);
+		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');
+		if (proofOf(f, s).state === 'saved') throw new Error('This version has not been proven yet.');
+		return destination_file;
+	},
+
+	async export_proof_certificate({ path, snapshot_id, destination_file }) {
+		const f = getFolder(path);
+		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');
+		if (proofOf(f, s).state === 'saved') throw new Error('This version has not been proven yet.');
+		return destination_file;
+	},
+
+	async folder_storage_info({ path }) {
+		const f = need(folders.get(path), `No such folder: ${path}`);
+		return mockFolderStorage(f);
+	},
+
+	async all_storage_info() {
+		const list = [...folders.values()].map(mockFolderStorage).sort((a, b) => b.total_bytes - a.total_bytes);
+		return {
+			total_bytes: list.reduce((a, x) => a + x.total_bytes, 0),
+			git_bytes: list.reduce((a, x) => a + x.git_bytes, 0),
+			manifests_bytes: list.reduce((a, x) => a + x.manifests_bytes, 0),
+			proofs_bytes: list.reduce((a, x) => a + x.proofs_bytes, 0),
+			metadata_bytes: list.reduce((a, x) => a + x.metadata_bytes, 0),
+			total_snapshots: list.reduce((a, x) => a + x.snapshot_count, 0),
+			total_proven: list.reduce((a, x) => a + x.proven_count, 0),
+			total_prunable_proven_only: list.reduce((a, x) => a + x.prunable_proven_only, 0),
+			folders: list
+		};
+	},
+
+	async preview_prune_storage({ path, policy }) {
+		const f = getFolder(path);
+		const info = mockFolderStorage(f);
+		const plan = mockPlanRetention(f, policy);
+		const frac = f.snaps.length ? plan.pruned / f.snaps.length : 0;
+		const estPrune = Math.round(info.git_bytes * frac * 0.65);
+		const estReclaim = Math.min(info.git_bytes, info.estimated_compact_reclaim_bytes + estPrune);
+		return {
+			policy,
+			total_snapshots: f.snaps.length,
+			kept_snapshots: plan.kept.length,
+			pruned_snapshots: plan.pruned,
+			proven_kept: plan.provenKept,
+			pinned_kept: plan.pinnedKept,
+			bridge_manifests_preserved: plan.bridges,
+			current_bytes: info.total_bytes,
+			estimated_after_bytes: Math.max(0, info.total_bytes - estReclaim),
+			estimated_reclaim_bytes: estReclaim,
+			can_compact_loose: info.git_loose_objects > 0
+		};
+	},
+
+	async compact_folder_storage({ path }) {
+		return mockHandlers.prune_folder_storage({ path, policy: 'compact_only' });
+	},
+
+	async prune_folder_storage({ path, policy }) {
+		const f = getFolder(path);
+		const before = mockFolderStorage(f);
+		const plan = mockPlanRetention(f, policy);
+		f.snaps = plan.kept;
+		f.looseObjects = 0;
+		f.bridgeManifests = plan.bridges;
+		const after = mockFolderStorage(f);
+		return {
+			policy,
+			kept_snapshots: plan.kept.length,
+			pruned_snapshots: plan.pruned,
+			proven_kept: plan.provenKept,
+			pinned_kept: plan.pinnedKept,
+			bridge_manifests_preserved: plan.bridges,
+			bytes_before: before.total_bytes,
+			bytes_after: after.total_bytes,
+			bytes_reclaimed: Math.max(0, before.total_bytes - after.total_bytes),
+			verified_after: true
+		};
+	},
+
+	async export_key_backup({ destination_file }) {
+		return destination_file;
+	},
+
+	async rotate_key_desktop({ successor_dir, offline }) {
+		return {
+			from_pubkey: 'ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+			to_pubkey: 'ed25519:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+			entry_id: ulid(rng(91)),
+			bundle_path: `${successor_dir}/handover.oake-succession.zip`,
+			tsa_count: offline ? 0 : 2,
+			ots_status: offline ? 'provisional' : 'pending',
+			published_to: null,
+			warnings: []
+		};
+	},
+
+	async reveal_in_file_manager() {
+		return { ok: true };
+	},
+
+	async get_desktop_prefs() {
+		return { ...mockPrefs };
+	},
+
+	async set_desktop_prefs({ keep_in_tray, notifications_enabled }) {
+		if (keep_in_tray != null) mockPrefs.keep_in_tray = Boolean(keep_in_tray);
+		if (notifications_enabled != null) mockPrefs.notifications_enabled = Boolean(notifications_enabled);
+		return { ...mockPrefs };
+	},
+
+	async get_autostart() {
+		return mockAutostart;
+	},
+
+	async set_autostart({ enabled }) {
+		mockAutostart = Boolean(enabled);
+		return mockAutostart;
+	},
+
+	async send_desktop_notification() {
+		return mockPrefs.notifications_enabled;
+	},
+
+	async sync_watched_folders() {
+		return { ok: true };
+	},
+
+	async get_pending_open_paths() {
+		return [];
+	},
+
+	async set_tray_status() {
+		return { ok: true };
 	},
 
 	async inspect_folder_proofs({ path }) {
@@ -651,33 +957,88 @@ export const mockHandlers = {
 		};
 	},
 
-	async replay_state({ session_id, sequence }) {
+	async replay_state({ session_id, sequence, compare_sequence }) {
 		const sess = need(replaySessions.get(session_id), 'Replay session expired');
 		const fr = need(sess.frames.find((x) => x.summary.sequence === Number(sequence)), `Version ${sequence} not found`);
+		const cmp = compare_sequence != null
+			? sess.frames.find((x) => x.summary.sequence === Number(compare_sequence)) || null
+			: null;
+		if (!cmp) {
+			return {
+				frame: fr.summary,
+				rehash_ms: 6,
+				files: fr.files.map(({ _content, _prevContent, ...pub }) => pub),
+				skipped: []
+			};
+		}
+		const cmpMap = new Map(cmp.files.filter((x) => x.status !== 'removed').map((x) => [x.path, x]));
+		const curMap = new Map(fr.files.filter((x) => x.status !== 'removed').map((x) => [x.path, x]));
+		const allPaths = [...new Set([...cmpMap.keys(), ...curMap.keys()])].sort();
+		const files = allPaths.map((p) => {
+			const prev = cmpMap.get(p);
+			const cur = curMap.get(p);
+			let status = 'unchanged';
+			if (!prev && cur) status = 'added';
+			else if (prev && !cur) status = 'removed';
+			else if (prev && cur && prev._content !== cur._content) status = 'modified';
+			const base = cur || prev;
+			return {
+				path: p,
+				status,
+				size: cur ? cur.size : 0,
+				prev_size: prev ? prev.size : null,
+				recorded_sha256: cur ? cur.recorded_sha256 : null,
+				recomputed_sha256: cur ? cur.recomputed_sha256 : null,
+				ok: base.ok,
+				reason: base.reason
+			};
+		});
 		return {
-			frame: fr.summary,
+			frame: {
+				...fr.summary,
+				added: files.filter((x) => x.status === 'added').length,
+				modified: files.filter((x) => x.status === 'modified').length,
+				removed: files.filter((x) => x.status === 'removed').length
+			},
 			rehash_ms: 6,
-			files: fr.files.map(({ _content, _prevContent, ...pub }) => pub),
+			files,
 			skipped: []
 		};
 	},
 
-	async replay_file_diff({ session_id, sequence, file_path }) {
+	async replay_file_diff({ session_id, sequence, file_path, compare_sequence }) {
 		const sess = need(replaySessions.get(session_id), 'Replay session expired');
 		const fr = need(sess.frames.find((x) => x.summary.sequence === Number(sequence)), `Version ${sequence} not found`);
-		const entry = need(fr.files.find((x) => x.path === file_path), `File not found: ${file_path}`);
+		const cmp = compare_sequence != null
+			? sess.frames.find((x) => x.summary.sequence === Number(compare_sequence)) || null
+			: null;
+		const entry = fr.files.find((x) => x.path === file_path) || null;
+		const cmpEntry = cmp ? cmp.files.find((x) => x.path === file_path) || null : null;
+		if (!entry && !cmpEntry) throw new Error(`File not found: ${file_path}`);
+		const active = entry || cmpEntry;
 		const isBin = /\.(png|jpg|jpeg|gif|webp|pdf)$/i.test(file_path);
+		const prevText = cmp ? (cmpEntry && cmpEntry.status !== 'removed' ? cmpEntry._content ?? '' : '') : (entry?._prevContent ?? '');
+		const curText = entry && entry.status !== 'removed' ? entry._content ?? '' : '';
+		const status = cmp
+			? (!cmpEntry || cmpEntry.status === 'removed') && entry && entry.status !== 'removed'
+				? 'added'
+				: (!entry || entry.status === 'removed')
+					? 'removed'
+					: prevText !== curText
+						? 'modified'
+						: 'unchanged'
+			: active.status;
 		if (isBin) {
 			return {
-				path: entry.path,
-				status: entry.status,
+				path: file_path,
+				status,
 				is_binary: true,
 				truncated: false,
-				size: entry.size,
-				prev_size: entry.prev_size,
-				recorded_sha256: entry.recorded_sha256,
-				recomputed_sha256: entry.recomputed_sha256,
-				hash_ok: entry.ok,
+				size: entry && entry.status !== 'removed' ? entry.size : 0,
+				prev_size: cmp ? (cmpEntry?.size ?? null) : active.prev_size,
+				recorded_sha256: entry?.recorded_sha256 ?? null,
+				recomputed_sha256: entry?.recomputed_sha256 ?? null,
+				hash_ok: active.ok,
 				content: null,
 				image_data_url: null,
 				diff_lines: [],
@@ -685,20 +1046,18 @@ export const mockHandlers = {
 				deletions: 0
 			};
 		}
-		const prevText = entry._prevContent ?? '';
-		const curText = entry._content ?? '';
 		const { lines, additions, deletions } = buildMockDiff(prevText, curText);
 		return {
-			path: entry.path,
-			status: entry.status,
+			path: file_path,
+			status,
 			is_binary: false,
 			truncated: false,
-			size: entry.size,
-			prev_size: entry.prev_size,
-			recorded_sha256: entry.recorded_sha256,
-			recomputed_sha256: entry.recomputed_sha256,
-			hash_ok: entry.ok,
-			content: entry.status === 'removed' ? null : curText,
+			size: entry && entry.status !== 'removed' ? entry.size : 0,
+			prev_size: cmp ? (cmpEntry?.size ?? null) : active.prev_size,
+			recorded_sha256: entry?.recorded_sha256 ?? null,
+			recomputed_sha256: entry?.recomputed_sha256 ?? null,
+			hash_ok: active.ok,
+			content: status === 'removed' ? null : curText,
 			image_data_url: null,
 			diff_lines: lines,
 			additions,
@@ -712,6 +1071,15 @@ export const mockHandlers = {
 		if (!fr.summary.ok) throw new Error('Refusing to restore: this version does not match its fingerprint.');
 		if (/exists/i.test(destination)) throw new Error('Destination already exists and is not empty');
 		return { destination, files_restored: fr.summary.file_count };
+	},
+
+	async replay_restore_file({ session_id, sequence, file_path, destination_file }) {
+		const sess = need(replaySessions.get(session_id), 'Replay session expired');
+		const fr = need(sess.frames.find((x) => x.summary.sequence === Number(sequence)), `Version ${sequence} not found`);
+		if (!fr.summary.ok) throw new Error('Refusing to restore: this version does not match its fingerprint.');
+		need(fr.files.find((x) => x.path === file_path && x.status !== 'removed'), `File not found: ${file_path}`);
+		if (/exists/i.test(destination_file)) throw new Error('File already exists');
+		return { destination: destination_file, files_restored: 1 };
 	},
 
 	// Preview only: a browser can't open a native dialog, so pretend the user picked something.

@@ -19,8 +19,30 @@ a 1-minute UI cooldown after any proof (matching the backend's 60 s OpenTimestam
 | `list_workspaces` | – | Home cards. UI reads only `path`, `name`, `exists`. |
 | `add_workspace` | `path` | Add-folder confirm. |
 | `remove_workspace` | `path` | Stop protecting. |
-| `folder_settings` | `path` | Each folder's `publish`: `true`, `false`, or `null` (not chosen: never published; the folder view asks). |
+| `relink_workspace` | `old_path`, `new_path` | Relink a moved/renamed folder while keeping its snapshot history and settings. |
+| `folder_settings` | `path` | Each folder's `publish` (`true` \| `false` \| `null`), `respect_gitignore`, and optional per-folder `proof_interval_hours`. |
 | `set_folder_publish` | `path`, `publish` | Add-folder checkbox, the folder menu, the "Publish proofs of this folder?" notice. Stored in the folder's store under OAKE_HOME, so a moved folder keeps it and a copied folder (new history) has to choose again. |
+| `set_folder_interval` | `path`, `hours` | Per-folder proof interval override (`null` = use global setting, or `0`/`1`/`6`/`12`/`24`). |
+| `get_folder_ignore_rules` | `path` | Read `.oakeignore`, `.gitignore` toggle, built-in defaults, and live ignored/tracked preview counts. |
+| `save_folder_ignore_rules` | `path`, `oakeignore_content`, `respect_gitignore` | Save `.oakeignore` and `.gitignore` setting for a folder. |
+| `set_snapshot_meta` | `path`, `snapshot_id`, `note`, `pinned` | Attach an optional note and/or pin bookmark to a version (pinned/noted versions are never pruned). |
+| `folder_storage_info` | `path` | Exact storage breakdown (git packs, loose objects, manifests, `.oake/proofs`, metadata) and prunable version counts. |
+| `all_storage_info` | – | Total storage footprint across all protected folders. |
+| `preview_prune_storage` | `path`, `policy` | Dry-run preview for safe pruning (`compact_only` \| `keep_7_days` \| `keep_30_days` \| `proven_only`). |
+| `compact_folder_storage` | `path` | Lossless delta-compressed git repack + verified cleanup of redundant loose objects. |
+| `prune_folder_storage` | `path`, `policy` | Cryptographically safe pruning: keeps all proven, pinned/noted, and latest versions, preserves bridge manifests so hash chains verify intact, repacks, and rehashes every kept version before swapping. |
+| `export_proof_bundle` | `path`, `snapshot_id`, `destination_file` | Copies the verified `.oake.zip` proof bundle covering a version (no source files). |
+| `export_proof_certificate` | `path`, `snapshot_id`, `destination_file` | Exports a self-contained, print-ready HTML Provenance Certificate. |
+| `get_identity` | – | Signing key public fingerprint, creation date, and local key file path (Settings → Signing key). |
+| `export_key_backup` | `destination_file` | Saves a private backup copy of `id_ed25519.json` (0600 on Unix, never overwrites). |
+| `rotate_key_desktop` | `successor_dir`, `create_if_missing`, `offline`, `publish` | Guided Ed25519 key handover (`OAKe-succession/v1`). |
+| `reveal_in_file_manager` | `path` | Safely opens or selects an existing local file or folder in Finder / Explorer / file manager. |
+| `get_desktop_prefs` / `set_desktop_prefs` | `keep_in_tray`, `notifications_enabled` | Persistent desktop shell preferences in `<OAKE_HOME>/desktop-prefs.json`. |
+| `get_autostart` / `set_autostart` | `enabled` | Cross-platform Launch at Login toggle. |
+| `send_desktop_notification` | `title`, `body` | Calm OS notification for key milestones (respects `notifications_enabled`). |
+| `sync_watched_folders` | `paths` | Updates the debounced background filesystem watcher with current protected folder paths. |
+| `get_pending_open_paths` | – | Returns any `.oake-replay` / `.oake.zip` paths passed at launch or via macOS file-association open. |
+| `set_tray_status` | `tooltip` | Updates the native menu bar / system tray tooltip. |
 | `inspect_folder_proofs` | `path` | Read-only cryptographic verification of `.oake/proofs/*.oake.zip` inside a folder (never trusts `.oake/index.jsonl`). Used on the add-folder screen and folder view to surface verified prior proofs even when the local version store was cleared or the folder came from another computer. |
 | `snapshot_workspace` | `path` | Saving a version: on add, every 60 s for every folder, and on window focus. |
 | `list_snapshots` | `path` | Versions list and the status line. `proof.state` is `saved`, `timestamped` (a timestamp token's signature was checked, here or by the ledger) or `confirmed` (the ledger's own Bitcoin check). `proof.ots_status` is `provisional` (not sent to a Bitcoin calendar yet), `pending` (submitted to a calendar), or `upgraded` (confirmed). When `provisional`, `proof.ots_reason` (`offline` \| `cooldown` \| `calendar_backoff` \| `calendar_unreachable`), `proof.ots_retry_until_ms`, and `proof.ots_error` explain why. `proof.public_seq`, `proof.public_url`, `proof.btc_block`, `proof.btc_time` come from the ledger. |
@@ -34,10 +56,11 @@ a 1-minute UI cooldown after any proof (matching the backend's 60 s OpenTimestam
 | `open_replay` | `source_kind`, `path` | Opens a `.oake-replay` file (`"file"`) or a protected folder (`"workspace"`) in the `git2` replay machine, verifying and rehashing every saved version. |
 | `close_replay` | `session_id` | Closes an open replay session and removes any unpacked temporary directory. |
 | `replay_rehash` | `session_id`, `sequence` | Live-rehashes one saved version (`sequence`) or all versions (`null`) directly from `git2` blob bytes, rebuilding canonical manifests and checking proofs. |
-| `replay_state` | `session_id`, `sequence` | Loads one saved version's file list, diff statuses, and live per-file SHA-256 rehash results from `git2`. |
-| `replay_file_diff` | `session_id`, `sequence`, `file_path` | Reads a file's bytes from `git2`, recomputes its SHA-256 against the manifest, and computes a unified diff against the previous version via `git2::Patch`. |
+| `replay_state` | `session_id`, `sequence`, `compare_sequence?` | Loads one saved version's file list, diff statuses (against previous or chosen comparison version), and live per-file SHA-256 rehash results from `git2`. |
+| `replay_file_diff` | `session_id`, `sequence`, `file_path`, `compare_sequence?` | Reads a file's bytes from `git2`, recomputes its SHA-256 against the manifest, and computes a unified diff against the previous (or chosen comparison) version via `git2::Patch`. |
 | `replay_restore` | `session_id`, `sequence`, `destination` | Restores one verified saved version from the replay session into a new empty folder, verifying each blob's SHA-256 on write. |
-| `verify_bundle` | `bundle_path` | Dropped/chosen `*.oake.zip`. Reads `verdict`, `valid`, `client_ts`. A file's own Bitcoin claim is never shown as confirmed. |
+| `replay_restore_file` | `session_id`, `sequence`, `file_path`, `destination_file` | Restores one verified file from a replay version to a new path, verifying its SHA-256 against the manifest. |
+| `verify_bundle` | `bundle_path`, `original_file_path?` | Dropped/chosen `*.oake.zip`, optionally checked against an original file. Reads `verdict`, `valid`, `client_ts`, TSA checks, key binding, and fingerprint. A file's own Bitcoin claim is never shown as confirmed. |
 | `check_for_update` | – | Settings → Updates, only when asked. Reads `current_version`, `configured`, `available.version`, `available.notes`. |
 | `install_update` | `version` | Settings → Updates → Install and restart. |
 | `plugin:dialog\|open` / `plugin:dialog\|save` | `options` | Native pickers. |

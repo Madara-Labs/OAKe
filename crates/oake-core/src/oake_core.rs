@@ -325,8 +325,8 @@ pub(crate) struct StoredIdentityFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredWorkspaceRecord {
-    path: String,
-    added_at: String,
+    pub(crate) path: String,
+    pub(crate) added_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -914,6 +914,78 @@ pub fn get_identity() -> Result<IdentityInfo, String> {
         short_fingerprint,
         key_path: clean_path_string(&key_path),
         created_at: stored.created_at,
+    })
+}
+
+/// Safely exports a private backup copy of `id_ed25519.json` with owner-only permissions (0600 on Unix).
+/// Never overwrites an existing file.
+pub fn export_key_backup(destination_file: String) -> Result<String, String> {
+    let (_, _, key_path) = load_or_create_identity_internal()?;
+    let raw = fs::read(&key_path)
+        .map_err(|e| format!("Failed to read signing key {}: {}", key_path.display(), e))?;
+    let dest = expand_user_path(&destination_file, dirs::home_dir().as_deref());
+    if dest.exists() {
+        return Err("A file with that name already exists. Choose another name.".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+    write_new_private_file(&dest, &raw)
+        .map_err(|e| format!("Failed to write key backup {}: {}", dest.display(), e))?;
+    let canon = fs::canonicalize(&dest).unwrap_or(dest);
+    Ok(clean_path_string(&canon))
+}
+
+/// Guided key handover for desktop users (`OAKe-succession/v1`).
+/// If `create_if_missing` is true and `successor_dir` has no `id_ed25519.json`, generates a fresh
+/// Ed25519 signing key there (owner-only 0600 permissions) before signing & timestamping the handover.
+pub fn rotate_key_desktop(
+    successor_dir: String,
+    create_if_missing: bool,
+    offline: bool,
+    publish: bool,
+) -> Result<succession::RotateKeyResult, String> {
+    let _ = load_or_create_identity_internal()?;
+    let target = expand_user_path(&successor_dir, dirs::home_dir().as_deref());
+    if !target.exists() {
+        fs::create_dir_all(&target)
+            .map_err(|e| format!("Failed to create {}: {}", target.display(), e))?;
+    }
+    if !target.is_dir() {
+        return Err("Choose a folder for the new key.".to_string());
+    }
+    let key_file = target.join("id_ed25519.json");
+    if !key_file.exists() {
+        if !create_if_missing {
+            return Err(format!("No key found in {}.", target.display()));
+        }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
+        let pubkey = format!(
+            "ed25519:{}",
+            hex::encode(signing_key.verifying_key().to_bytes())
+        );
+        let created = StoredIdentityFile {
+            pubkey,
+            private_key_pem: encode_pkcs8_pem(&seed),
+            created_at: now_iso(),
+        };
+        let serialized = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&created).map_err(|e| e.to_string())?
+        );
+        write_new_private_file(&key_file, serialized.as_bytes())
+            .map_err(|e| format!("Failed to create new key {}: {}", key_file.display(), e))?;
+    }
+    succession::rotate_key(succession::RotateKeyOptions {
+        successor_home: target,
+        offline,
+        publish,
+        endpoint: None,
     })
 }
 
@@ -2993,7 +3065,7 @@ pub(crate) fn load_workspace_records() -> Result<Vec<StoredWorkspaceRecord>, Str
         .map_err(|e| format!("Failed to parse {}: {}", reg_path.display(), e))
 }
 
-fn save_workspace_records(records: &[StoredWorkspaceRecord]) -> Result<(), String> {
+pub(crate) fn save_workspace_records(records: &[StoredWorkspaceRecord]) -> Result<(), String> {
     let oake_home = get_oake_home()?;
     fs::create_dir_all(&oake_home)
         .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
@@ -3006,7 +3078,7 @@ fn save_workspace_records(records: &[StoredWorkspaceRecord]) -> Result<(), Strin
         .map_err(|e| format!("Failed to write {}: {}", reg_path.display(), e))
 }
 
-fn build_workspace_summary(rec: &StoredWorkspaceRecord) -> WorkspaceSummary {
+pub(crate) fn build_workspace_summary(rec: &StoredWorkspaceRecord) -> WorkspaceSummary {
     let root = Path::new(&rec.path);
     let name = root
         .file_name()

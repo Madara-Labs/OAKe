@@ -1,17 +1,26 @@
+mod desktop_ops;
 mod updates;
 
-use oake_core::snapshot::{
-    self, FolderPriorProofs, FolderSettings, ReplayExportResult, ReplayVerifyResult,
-    RestoreResult, SnapshotAnchorResult, SnapshotChanges, SnapshotResult, SnapshotSummary,
-    SyncResult,
+use desktop_ops::{DesktopPrefs, FolderWatcherState, PendingOpenPaths};
+use oake_core::snapshot::replay::{
+    ReplayFileInspection, ReplayRehashResult, ReplaySessionInfo, ReplayStateDetail,
 };
+use oake_core::snapshot::storage::{
+    FolderStorageInfo, PrunePreview, PruneResult, StorageOverview,
+};
+use oake_core::snapshot::{
+    self, FolderIgnoreInfo, FolderPriorProofs, FolderSettings, ReplayExportResult,
+    ReplayVerifyResult, RestoreResult, SnapshotAnchorResult, SnapshotChanges, SnapshotResult,
+    SnapshotSummary, SyncResult,
+};
+use oake_core::succession::RotateKeyResult;
 use oake_core::{
     AnchorBatchResult, BundleVerifyResult, IdentityInfo, PushSummary, WorkspaceScanResult,
     WorkspaceSummary,
 };
-use snapshot::replay::{
-    ReplayFileInspection, ReplayRehashResult, ReplaySessionInfo, ReplayStateDetail,
-};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 
 /// Run blocking/network OAKe work on a dedicated OS thread outside the Tokio runtime
 /// so `reqwest::blocking::Client` never collides with Tauri's async runtime.
@@ -35,6 +44,24 @@ async fn get_identity() -> Result<IdentityInfo, String> {
 }
 
 #[tauri::command]
+async fn export_key_backup(destination_file: String) -> Result<String, String> {
+    run_on_worker_thread(move || oake_core::export_key_backup(destination_file)).await
+}
+
+#[tauri::command]
+async fn rotate_key_desktop(
+    successor_dir: String,
+    create_if_missing: bool,
+    offline: bool,
+    publish: bool,
+) -> Result<RotateKeyResult, String> {
+    run_on_worker_thread(move || {
+        oake_core::rotate_key_desktop(successor_dir, create_if_missing, offline, publish)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn list_workspaces() -> Result<Vec<WorkspaceSummary>, String> {
     run_on_worker_thread(oake_core::list_workspaces).await
 }
@@ -47,6 +74,11 @@ async fn add_workspace(path: String) -> Result<WorkspaceSummary, String> {
 #[tauri::command]
 async fn remove_workspace(path: String) -> Result<(), String> {
     run_on_worker_thread(move || oake_core::remove_workspace(path)).await
+}
+
+#[tauri::command]
+async fn relink_workspace(old_path: String, new_path: String) -> Result<WorkspaceSummary, String> {
+    run_on_worker_thread(move || snapshot::relink_workspace(old_path, new_path)).await
 }
 
 #[tauri::command]
@@ -97,6 +129,16 @@ async fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotC
 }
 
 #[tauri::command]
+async fn set_snapshot_meta(
+    path: String,
+    snapshot_id: String,
+    note: Option<String>,
+    pinned: Option<bool>,
+) -> Result<SnapshotSummary, String> {
+    run_on_worker_thread(move || snapshot::set_snapshot_meta(path, snapshot_id, note, pinned)).await
+}
+
+#[tauri::command]
 async fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorResult, String> {
     run_on_worker_thread(move || snapshot::anchor_workspace(path, offline)).await
 }
@@ -119,6 +161,30 @@ async fn export_replay(
 ) -> Result<ReplayExportResult, String> {
     run_on_worker_thread(move || {
         snapshot::export_replay(path, from_snapshot_id, to_snapshot_id, destination_file)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_proof_bundle(
+    path: String,
+    snapshot_id: String,
+    destination_file: String,
+) -> Result<String, String> {
+    run_on_worker_thread(move || {
+        snapshot::export_proof_bundle(path, snapshot_id, destination_file)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_proof_certificate(
+    path: String,
+    snapshot_id: String,
+    destination_file: String,
+) -> Result<String, String> {
+    run_on_worker_thread(move || {
+        snapshot::export_proof_certificate(path, snapshot_id, destination_file)
     })
     .await
 }
@@ -147,8 +213,15 @@ async fn replay_rehash(
 }
 
 #[tauri::command]
-async fn replay_state(session_id: String, sequence: u64) -> Result<ReplayStateDetail, String> {
-    run_on_worker_thread(move || snapshot::replay::replay_state(session_id, sequence)).await
+async fn replay_state(
+    session_id: String,
+    sequence: u64,
+    compare_sequence: Option<u64>,
+) -> Result<ReplayStateDetail, String> {
+    run_on_worker_thread(move || {
+        snapshot::replay::replay_state_compared(session_id, sequence, compare_sequence)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -156,9 +229,17 @@ async fn replay_file_diff(
     session_id: String,
     sequence: u64,
     file_path: String,
+    compare_sequence: Option<u64>,
 ) -> Result<ReplayFileInspection, String> {
-    run_on_worker_thread(move || snapshot::replay::replay_file_diff(session_id, sequence, file_path))
-        .await
+    run_on_worker_thread(move || {
+        snapshot::replay::replay_file_diff_compared(
+            session_id,
+            sequence,
+            file_path,
+            compare_sequence,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -172,6 +253,19 @@ async fn replay_restore(
 }
 
 #[tauri::command]
+async fn replay_restore_file(
+    session_id: String,
+    sequence: u64,
+    file_path: String,
+    destination_file: String,
+) -> Result<RestoreResult, String> {
+    run_on_worker_thread(move || {
+        snapshot::replay::replay_restore_file(session_id, sequence, file_path, destination_file)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn folder_settings(path: String) -> Result<FolderSettings, String> {
     run_on_worker_thread(move || snapshot::folder_settings(path)).await
 }
@@ -182,6 +276,28 @@ async fn set_folder_publish(path: String, publish: bool) -> Result<FolderSetting
 }
 
 #[tauri::command]
+async fn set_folder_interval(path: String, hours: Option<u32>) -> Result<FolderSettings, String> {
+    run_on_worker_thread(move || snapshot::set_folder_interval(path, hours)).await
+}
+
+#[tauri::command]
+async fn get_folder_ignore_rules(path: String) -> Result<FolderIgnoreInfo, String> {
+    run_on_worker_thread(move || snapshot::get_folder_ignore_rules(path)).await
+}
+
+#[tauri::command]
+async fn save_folder_ignore_rules(
+    path: String,
+    oakeignore_content: String,
+    respect_gitignore: bool,
+) -> Result<FolderIgnoreInfo, String> {
+    run_on_worker_thread(move || {
+        snapshot::save_folder_ignore_rules(path, oakeignore_content, respect_gitignore)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String> {
     run_on_worker_thread(move || snapshot::inspect_folder_proofs(path)).await
 }
@@ -189,6 +305,97 @@ async fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String
 #[tauri::command]
 async fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
     run_on_worker_thread(move || snapshot::sync_proofs(path, offline)).await
+}
+
+// ----- Storage footprint, lossless compaction, and safe pruning -------------
+
+#[tauri::command]
+async fn folder_storage_info(path: String) -> Result<FolderStorageInfo, String> {
+    run_on_worker_thread(move || snapshot::storage::folder_storage_info(path)).await
+}
+
+#[tauri::command]
+async fn all_storage_info() -> Result<StorageOverview, String> {
+    run_on_worker_thread(snapshot::storage::all_storage_info).await
+}
+
+#[tauri::command]
+async fn preview_prune_storage(path: String, policy: String) -> Result<PrunePreview, String> {
+    run_on_worker_thread(move || snapshot::storage::preview_prune_storage(path, policy)).await
+}
+
+#[tauri::command]
+async fn compact_folder_storage(path: String) -> Result<PruneResult, String> {
+    run_on_worker_thread(move || snapshot::storage::compact_folder_storage(path)).await
+}
+
+#[tauri::command]
+async fn prune_folder_storage(path: String, policy: String) -> Result<PruneResult, String> {
+    run_on_worker_thread(move || snapshot::storage::prune_folder_storage(path, policy)).await
+}
+
+// ----- Native desktop OS commands -------------------------------------------
+
+#[tauri::command]
+async fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    run_on_worker_thread(move || desktop_ops::reveal_path(&path)).await
+}
+
+#[tauri::command]
+async fn get_desktop_prefs() -> Result<DesktopPrefs, String> {
+    run_on_worker_thread(|| Ok(desktop_ops::load_desktop_prefs())).await
+}
+
+#[tauri::command]
+async fn set_desktop_prefs(
+    keep_in_tray: Option<bool>,
+    notifications_enabled: Option<bool>,
+) -> Result<DesktopPrefs, String> {
+    run_on_worker_thread(move || {
+        let mut prefs = desktop_ops::load_desktop_prefs();
+        if let Some(v) = keep_in_tray {
+            prefs.keep_in_tray = v;
+        }
+        if let Some(v) = notifications_enabled {
+            prefs.notifications_enabled = v;
+        }
+        desktop_ops::save_desktop_prefs(&prefs)?;
+        Ok(prefs)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_autostart() -> Result<bool, String> {
+    run_on_worker_thread(desktop_ops::is_autostart_enabled).await
+}
+
+#[tauri::command]
+async fn set_autostart(enabled: bool) -> Result<bool, String> {
+    run_on_worker_thread(move || desktop_ops::set_autostart_enabled(enabled)).await
+}
+
+#[tauri::command]
+async fn send_desktop_notification(title: String, body: String) -> Result<bool, String> {
+    run_on_worker_thread(move || desktop_ops::send_notification(&title, &body)).await
+}
+
+#[tauri::command]
+fn sync_watched_folders(paths: Vec<String>, watcher: State<'_, FolderWatcherState>) {
+    watcher.set_paths(paths);
+}
+
+#[tauri::command]
+fn get_pending_open_paths(pending: State<'_, PendingOpenPaths>) -> Vec<String> {
+    pending.take_all()
+}
+
+#[tauri::command]
+fn set_tray_status(app: tauri::AppHandle, tooltip: String) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let clean = oake_core::one_line(&tooltip);
+        let _ = tray.set_tooltip(Some(clean));
+    }
 }
 
 /// Opens one public record page in the default browser. The address is built here from the
@@ -216,16 +423,108 @@ fn open_in_browser(url: &str) -> Result<(), String> {
         .map_err(|e| format!("Couldn't open the browser: {}", e))
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let start_hidden = std::env::args().any(|a| a == "--background");
+    let pending_open = PendingOpenPaths::default();
+    for p in desktop_ops::collect_startup_open_paths() {
+        pending_open.push(p);
+    }
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(pending_open)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            app.manage(FolderWatcherState::new(handle.clone()));
+
+            // Build native system tray / menu bar icon.
+            let open_item = MenuItem::with_id(app, "tray-open", "Open OAKe", true, None::<&str>)?;
+            let prove_item = MenuItem::with_id(
+                app,
+                "tray-prove-all",
+                "Prove all folders now",
+                true,
+                None::<&str>,
+            )?;
+            let offline_item = MenuItem::with_id(
+                app,
+                "tray-toggle-offline",
+                "Toggle offline mode",
+                true,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray-quit", "Quit OAKe", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[&open_item, &prove_item, &offline_item, &sep, &quit_item],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("OAKe Desktop")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-open" => show_main_window(app),
+                    "tray-prove-all" => {
+                        let _ = app.emit("oake://tray-prove-all", ());
+                    }
+                    "tray-toggle-offline" => {
+                        let _ = app.emit("oake://tray-toggle-offline", ());
+                    }
+                    "tray-quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app);
+
+            if start_hidden && desktop_ops::load_desktop_prefs().keep_in_tray {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if desktop_ops::load_desktop_prefs().keep_in_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_identity,
+            export_key_backup,
+            rotate_key_desktop,
             list_workspaces,
             add_workspace,
             remove_workspace,
+            relink_workspace,
             scan_workspace,
             anchor_files,
             verify_bundle,
@@ -235,9 +534,12 @@ pub fn run() {
             snapshot_workspace,
             list_snapshots,
             snapshot_changes,
+            set_snapshot_meta,
             anchor_workspace,
             restore_snapshot,
             export_replay,
+            export_proof_bundle,
+            export_proof_certificate,
             verify_replay,
             open_replay,
             close_replay,
@@ -245,12 +547,48 @@ pub fn run() {
             replay_state,
             replay_file_diff,
             replay_restore,
+            replay_restore_file,
             folder_settings,
             set_folder_publish,
+            set_folder_interval,
+            get_folder_ignore_rules,
+            save_folder_ignore_rules,
             inspect_folder_proofs,
             sync_proofs,
+            folder_storage_info,
+            all_storage_info,
+            preview_prune_storage,
+            compact_folder_storage,
+            prune_folder_storage,
+            reveal_in_file_manager,
+            get_desktop_prefs,
+            set_desktop_prefs,
+            get_autostart,
+            set_autostart,
+            send_desktop_notification,
+            sync_watched_folders,
+            get_pending_open_paths,
+            set_tray_status,
             open_public_record,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OAKe Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building OAKe Desktop");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Opened { urls } = event {
+            for url in urls {
+                if let Ok(path) = url.to_file_path() {
+                    let s = path.to_string_lossy().to_string();
+                    if let Some(pending) = app_handle.try_state::<PendingOpenPaths>() {
+                        pending.push(s.clone());
+                    }
+                    show_main_window(app_handle);
+                    let _ = app_handle.emit("oake://open-path", serde_json::json!({ "path": s }));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }

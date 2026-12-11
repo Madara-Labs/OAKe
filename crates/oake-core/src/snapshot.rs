@@ -36,6 +36,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[path = "replay.rs"]
 pub mod replay;
+#[path = "storage.rs"]
+pub mod storage;
 
 pub const MANIFEST_CANON: &str = "manifest/v1";
 const MANIFEST_VERSION: &str = "oake-manifest/v1";
@@ -99,6 +101,9 @@ pub struct FolderSettings {
     /// Whether `.gitignore` rules are respected when snapshotting (default: true).
     #[serde(default = "default_true")]
     pub respect_gitignore: bool,
+    /// Optional per-folder proof interval override in hours (`None` = use global setting; `Some(0)` = manual only).
+    #[serde(default)]
+    pub proof_interval_hours: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +146,31 @@ pub struct SnapshotSummary {
     pub removed: usize,
     pub total_bytes: u64,
     pub proof: ProofInfo,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SnapshotMeta {
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderIgnoreInfo {
+    pub respect_gitignore: bool,
+    pub has_gitignore: bool,
+    pub oakeignore_exists: bool,
+    pub oakeignore_content: String,
+    pub default_ignored_dirs: Vec<String>,
+    pub default_ignored_files: Vec<String>,
+    pub sample_ignored_paths: Vec<String>,
+    pub ignored_count: usize,
+    pub tracked_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,8 +490,8 @@ fn rows_path(store: &Store) -> PathBuf {
     store.dir.join("snapshots.jsonl")
 }
 
-fn read_rows(store: &Store) -> Result<Vec<SnapshotRow>, String> {
-    let path = rows_path(store);
+fn read_rows_from_dir(store_dir: &Path) -> Result<Vec<SnapshotRow>, String> {
+    let path = store_dir.join("snapshots.jsonl");
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -476,6 +506,10 @@ fn read_rows(store: &Store) -> Result<Vec<SnapshotRow>, String> {
         .collect()
 }
 
+fn read_rows(store: &Store) -> Result<Vec<SnapshotRow>, String> {
+    read_rows_from_dir(&store.dir)
+}
+
 fn append_row(store: &Store, row: &SnapshotRow) -> Result<(), String> {
     let path = rows_path(store);
     let mut file = fs::OpenOptions::new()
@@ -488,8 +522,8 @@ fn append_row(store: &Store, row: &SnapshotRow) -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }
 
-fn read_trusted_anchors(store: &Store) -> Result<HashMap<String, TrustedAnchor>, String> {
-    let path = store.dir.join("anchors.jsonl");
+fn read_trusted_anchors_from_dir(store_dir: &Path) -> Result<HashMap<String, TrustedAnchor>, String> {
+    let path = store_dir.join("anchors.jsonl");
     if !path.exists() {
         return Ok(HashMap::new());
     }
@@ -503,6 +537,75 @@ fn read_trusted_anchors(store: &Store) -> Result<HashMap<String, TrustedAnchor>,
         out.insert(a.manifest_hash.to_ascii_lowercase(), a);
     }
     Ok(out)
+}
+
+fn read_trusted_anchors(store: &Store) -> Result<HashMap<String, TrustedAnchor>, String> {
+    read_trusted_anchors_from_dir(&store.dir)
+}
+
+fn read_snapshot_notes_from_dir(store_dir: &Path) -> HashMap<String, SnapshotMeta> {
+    let path = store_dir.join("notes.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice::<HashMap<String, SnapshotMeta>>(&bytes).unwrap_or_default()
+}
+
+fn read_snapshot_notes(store: &Store) -> HashMap<String, SnapshotMeta> {
+    read_snapshot_notes_from_dir(&store.dir)
+}
+
+fn write_snapshot_notes(
+    store: &Store,
+    notes: &HashMap<String, SnapshotMeta>,
+) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
+    write_atomic(&store.dir.join("notes.json"), json.as_bytes())
+}
+
+/// Verifies cryptographic manifest hash-chain continuity between `prev_seq` and `cur_seq`.
+/// When `cur_seq == prev_seq + 1`, checks direct equality `cur_parent == prev_hash`.
+/// When unproven intermediate snapshots were pruned (`cur_seq > prev_seq + 1`), walks each
+/// preserved bridge manifest backwards (`cur_seq - 1 ..= prev_seq + 1`), verifying every
+/// SHA-256 hash and `parent` link all the way back to `prev_hash`.
+pub(super) fn verify_manifest_bridge<F>(
+    prev_seq: u64,
+    prev_hash: &str,
+    cur_seq: u64,
+    cur_parent: &str,
+    mut load_bridge_raw: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, String>,
+{
+    if cur_seq <= prev_seq {
+        return Err("the chain of versions is broken here".to_string());
+    }
+    if cur_seq == prev_seq + 1 {
+        if cur_parent.eq_ignore_ascii_case(prev_hash) {
+            return Ok(0);
+        }
+        return Err("the chain of versions is broken here".to_string());
+    }
+    let mut expected_hash = cur_parent.to_string();
+    let mut seq = cur_seq - 1;
+    let mut bridged = 0u64;
+    while seq > prev_seq {
+        let raw = load_bridge_raw(seq)
+            .map_err(|_| "a version is missing from the history".to_string())?;
+        if !sha256_prefixed(&raw).eq_ignore_ascii_case(&expected_hash) {
+            return Err("the chain of versions is broken here".to_string());
+        }
+        let m: Manifest = serde_json::from_slice(&raw)
+            .map_err(|_| "the chain of versions is broken here".to_string())?;
+        expected_hash = m.parent;
+        bridged += 1;
+        seq -= 1;
+    }
+    if !expected_hash.eq_ignore_ascii_case(prev_hash) {
+        return Err("the chain of versions is broken here".to_string());
+    }
+    Ok(bridged)
 }
 
 fn append_trusted_anchor(store: &Store, anchor: &TrustedAnchor) -> Result<(), String> {
@@ -551,6 +654,7 @@ fn read_settings(store: &Store) -> FolderSettings {
         .unwrap_or(FolderSettings {
             publish: None,
             respect_gitignore: true,
+            proof_interval_hours: None,
         })
 }
 
@@ -1106,7 +1210,7 @@ fn proof_infos(
     out
 }
 
-fn summarize(row: &SnapshotRow, proof: ProofInfo) -> SnapshotSummary {
+fn summarize(row: &SnapshotRow, proof: ProofInfo, meta: Option<&SnapshotMeta>) -> SnapshotSummary {
     SnapshotSummary {
         id: row.id.clone(),
         sequence: row.sequence,
@@ -1119,6 +1223,8 @@ fn summarize(row: &SnapshotRow, proof: ProofInfo) -> SnapshotSummary {
         removed: row.removed,
         total_bytes: row.total_bytes,
         proof,
+        note: meta.and_then(|m| m.note.clone()),
+        pinned: meta.is_some_and(|m| m.pinned),
     }
 }
 
@@ -1241,7 +1347,7 @@ fn snapshot_locked(path: &str) -> Result<SnapshotResult, String> {
         total_bytes: manifest.files.iter().map(|f| f.size).sum(),
     };
     append_row(&store, &row)?;
-    Ok(SnapshotResult { created: true, snapshot: Some(summarize(&row, saved_proof())) })
+    Ok(SnapshotResult { created: true, snapshot: Some(summarize(&row, saved_proof(), None)) })
 }
 
 pub fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
@@ -1249,13 +1355,17 @@ pub fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
+    let notes = read_snapshot_notes(&store);
     let endpoint = ledger::ledger_endpoint().ok();
     let published = endpoint.as_deref().map(|e| read_published(&store, e)).unwrap_or_default();
     let mut proofs = proof_infos(&rows, &read_trusted_anchors(&store)?, &published, endpoint.as_deref());
     Ok(rows
         .iter()
         .rev()
-        .map(|r| summarize(r, proofs.remove(&r.sequence).unwrap_or_else(saved_proof)))
+        .map(|r| {
+            let meta = notes.get(&r.manifest_hash.to_ascii_lowercase());
+            summarize(r, proofs.remove(&r.sequence).unwrap_or_else(saved_proof), meta)
+        })
         .collect())
 }
 
@@ -1265,8 +1375,16 @@ pub fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotCha
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
     let row = find_row(&rows, &snapshot_id)?;
+    let idx = rows
+        .iter()
+        .position(|r| r.id == row.id)
+        .ok_or_else(|| format!("Snapshot not found: {}", snapshot_id))?;
     let manifest = load_manifest(&store, row.sequence)?;
-    let prev = if row.sequence > 1 { Some(load_manifest(&store, row.sequence - 1)?) } else { None };
+    let prev = if idx > 0 {
+        Some(load_manifest(&store, rows[idx - 1].sequence)?)
+    } else {
+        None
+    };
     let (added, modified, removed) = diff_manifests(prev.as_ref(), &manifest.files);
     Ok(SnapshotChanges { added, modified, removed })
 }
@@ -1953,11 +2071,21 @@ pub fn export_replay(
         return Err("There are no snapshots to replay yet.".to_string());
     }
     let from_idx = match from_snapshot_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(id) => find_row(&rows, id)?.sequence as usize - 1,
+        Some(id) => {
+            let row = find_row(&rows, id)?;
+            rows.iter()
+                .position(|r| r.id == row.id)
+                .ok_or_else(|| format!("Snapshot not found: {}", id))?
+        }
         None => 0,
     };
     let to_idx = match to_snapshot_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(id) => find_row(&rows, id)?.sequence as usize - 1,
+        Some(id) => {
+            let row = find_row(&rows, id)?;
+            rows.iter()
+                .position(|r| r.id == row.id)
+                .ok_or_else(|| format!("Snapshot not found: {}", id))?
+        }
         None => rows.len() - 1,
     };
     if from_idx > to_idx {
@@ -2006,13 +2134,31 @@ pub fn export_replay(
         .iter()
         .map(|(id, hash, _)| json!({ "entry_id": id, "artifact_hash": hash, "file": format!("proofs/{}.oake.zip", id) }))
         .collect();
-    let replay_json = json!({
+    // Collect any bridge manifests spanning pruned intermediate snapshots inside `selected`.
+    let mut bridge_seqs: Vec<u64> = Vec::new();
+    for pair in selected.windows(2) {
+        if pair[1].sequence > pair[0].sequence + 1 {
+            for seq in (pair[0].sequence + 1)..pair[1].sequence {
+                bridge_seqs.push(seq);
+            }
+        }
+    }
+    let bridge_json: Vec<serde_json::Value> = bridge_seqs
+        .iter()
+        .map(|&seq| json!({ "sequence": seq, "manifest_file": format!("manifests/{}", manifest_file_name(seq)) }))
+        .collect();
+
+    let mut replay_obj = json!({
         "version": REPLAY_VERSION,
         "workspace": root.file_name().map(|s| s.to_string_lossy().to_string()),
         "created_at": format_iso_millis(chrono::Utc::now()),
         "snapshots": snapshots_json,
         "anchors": anchors_json,
     });
+    if !bridge_json.is_empty() {
+        replay_obj["bridge_manifests"] = serde_json::Value::Array(bridge_json);
+    }
+    let replay_json = replay_obj;
 
     let tmp = dest.with_extension("partial");
     let file = fs::File::create(&tmp).map_err(|e| format!("Failed to create {}: {}", tmp.display(), e))?;
@@ -2023,6 +2169,11 @@ pub fn export_replay(
         let bytes = fs::read(manifest_path(&store, r.sequence))
             .map_err(|e| format!("Failed to read manifest {}: {}", r.sequence, e))?;
         zip_add(&mut zip, &format!("manifests/{}", manifest_file_name(r.sequence)), &bytes, false)?;
+    }
+    for seq in &bridge_seqs {
+        let bytes = fs::read(manifest_path(&store, *seq))
+            .map_err(|e| format!("Failed to read bridge manifest {}: {}", seq, e))?;
+        zip_add(&mut zip, &format!("manifests/{}", manifest_file_name(*seq)), &bytes, false)?;
     }
     for (id, _, bytes) in &proofs {
         zip_add(&mut zip, &format!("proofs/{}.oake.zip", id), bytes, true)?;
@@ -2121,10 +2272,18 @@ struct ReplayAnchorRef {
 }
 
 #[derive(Deserialize)]
+struct ReplayBridgeRef {
+    sequence: u64,
+    manifest_file: String,
+}
+
+#[derive(Deserialize)]
 struct ReplayFile {
     version: String,
     snapshots: Vec<ReplaySnapshotRef>,
     anchors: Vec<ReplayAnchorRef>,
+    #[serde(default)]
+    bridge_manifests: Vec<ReplayBridgeRef>,
 }
 
 pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> {
@@ -2222,16 +2381,22 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
         }
     }
 
+    let mut bridge_raws: HashMap<u64, Vec<u8>> = HashMap::new();
+    for b in &replay.bridge_manifests {
+        if !b.manifest_file.starts_with("manifests/") {
+            return Err("The replay file is damaged.".to_string());
+        }
+        let raw = archive.read(&b.manifest_file, MAX_JSON_BYTES)?;
+        if bridge_raws.insert(b.sequence, raw).is_some() {
+            return Err("The replay file is damaged.".to_string());
+        }
+    }
+
     let mut checks = Vec::with_capacity(ordered.len());
     let mut prev: Option<&ReplaySnapshotRef> = None;
     for s in &ordered {
         let mut problem: Option<String> = None;
         let result = (|| -> Result<(), String> {
-            if let Some(p) = prev {
-                if s.sequence != p.sequence + 1 {
-                    return Err("a snapshot is missing from the replay".to_string());
-                }
-            }
             if !s.manifest_file.starts_with("manifests/") {
                 return Err("the replay is damaged".to_string());
             }
@@ -2241,9 +2406,18 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
             }
             let manifest: Manifest = serde_json::from_slice(&raw).map_err(|_| "the manifest is damaged".to_string())?;
             if let Some(p) = prev {
-                if !manifest.parent.eq_ignore_ascii_case(&p.manifest_hash) {
-                    return Err("the chain of snapshots is broken here".to_string());
-                }
+                verify_manifest_bridge(
+                    p.sequence,
+                    &p.manifest_hash,
+                    s.sequence,
+                    &manifest.parent,
+                    |seq| {
+                        bridge_raws
+                            .get(&seq)
+                            .cloned()
+                            .ok_or_else(|| "a snapshot is missing from the replay".to_string())
+                    },
+                )?;
             }
             let oid = Oid::from_str(&s.id).map_err(|_| "the history is damaged".to_string())?;
             let commit = repo.find_commit(oid).map_err(|_| "this snapshot is missing from the history".to_string())?;
@@ -2301,6 +2475,517 @@ pub fn verify_replay(replay_path: String) -> Result<ReplayVerifyResult, String> 
         format!("{} of {} snapshots could not be verified.", total - good, total)
     };
     Ok(ReplayVerifyResult { ok, snapshots: checks, summary })
+}
+
+// ============================================================================
+// Desktop companion helpers: cadence, notes/pins, ignore rules, exports, relink
+// ============================================================================
+
+/// Sets an optional per-folder proof interval override in hours (`None` = use global schedule,
+/// `Some(0)` = manual only, or `Some(1 | 6 | 12 | 24)`).
+pub fn set_folder_interval(path: String, hours: Option<u32>) -> Result<FolderSettings, String> {
+    if let Some(h) = hours {
+        if !matches!(h, 0 | 1 | 6 | 12 | 24) {
+            return Err("Proof interval must be off (0) or 1, 6, 12, or 24 hours.".to_string());
+        }
+    }
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let store = open_store(&workspace_root(&path)?)?;
+    let mut settings = read_settings(&store);
+    settings.proof_interval_hours = hours;
+    write_atomic(
+        &store.dir.join("settings.json"),
+        serde_json::to_string(&settings).map_err(|e| e.to_string())?.as_bytes(),
+    )?;
+    Ok(settings)
+}
+
+/// Attaches a user note and/or pin bookmark to a version. Pinned and noted versions are never pruned.
+pub fn set_snapshot_meta(
+    path: String,
+    snapshot_id: String,
+    note: Option<String>,
+    pinned: Option<bool>,
+) -> Result<SnapshotSummary, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let root = workspace_root(&path)?;
+    let store = open_store(&root)?;
+    let rows = read_rows(&store)?;
+    let row = find_row(&rows, &snapshot_id)?;
+    let mut notes = read_snapshot_notes(&store);
+    let key = row.manifest_hash.to_ascii_lowercase();
+    let entry = notes.entry(key.clone()).or_default();
+    if let Some(raw_note) = note {
+        let cleaned: String = raw_note
+            .trim()
+            .chars()
+            .filter(|&c| c != '\0' && (c >= ' ' || c == '\t'))
+            .take(240)
+            .collect();
+        entry.note = if cleaned.is_empty() { None } else { Some(cleaned) };
+    }
+    if let Some(pin) = pinned {
+        entry.pinned = pin;
+    }
+    let updated_meta = entry.clone();
+    if !updated_meta.pinned && updated_meta.note.is_none() {
+        notes.remove(&key);
+    }
+    write_snapshot_notes(&store, &notes)?;
+
+    let endpoint = ledger::ledger_endpoint().ok();
+    let published = endpoint.as_deref().map(|e| read_published(&store, e)).unwrap_or_default();
+    let mut proofs = proof_infos(&rows, &read_trusted_anchors(&store)?, &published, endpoint.as_deref());
+    Ok(summarize(
+        row,
+        proofs.remove(&row.sequence).unwrap_or_else(saved_proof),
+        notes.get(&key),
+    ))
+}
+
+fn preview_ignore_walk(
+    root: &Path,
+    dir: &Path,
+    rel_dir: &str,
+    matcher: &IgnoreMatcher,
+    depth: usize,
+    tracked: &mut usize,
+    ignored: &mut usize,
+    samples: &mut Vec<String>,
+    budget: &mut usize,
+) {
+    if depth > MAX_TREE_DEPTH || *budget == 0 {
+        return;
+    }
+    let mut local_matcher = matcher.clone();
+    if !rel_dir.is_empty() {
+        local_matcher.load_dir(dir, rel_dir);
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if crate::ignore::is_always_ignored_dir(&name) {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel_dir, name)
+        };
+        if meta.is_dir() {
+            if local_matcher.is_ignored(&rel, &name, true, false) {
+                *ignored += 1;
+                if samples.len() < 40 {
+                    samples.push(format!("{}/", rel));
+                }
+            } else {
+                preview_ignore_walk(root, &p, &rel, &local_matcher, depth + 1, tracked, ignored, samples, budget);
+            }
+        } else if meta.is_file() {
+            if local_matcher.is_ignored(&rel, &name, false, false) {
+                *ignored += 1;
+                if samples.len() < 40 {
+                    samples.push(rel);
+                }
+            } else {
+                *tracked += 1;
+            }
+        }
+    }
+}
+
+pub fn get_folder_ignore_rules(path: String) -> Result<FolderIgnoreInfo, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let root = workspace_root(&path)?;
+    let store = open_store(&root)?;
+    let settings = read_settings(&store);
+    let oakeignore_path = root.join(".oakeignore");
+    let oakeignore_exists = fs::symlink_metadata(&oakeignore_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    let oakeignore_content = if oakeignore_exists {
+        fs::read_to_string(&oakeignore_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let has_gitignore = fs::symlink_metadata(root.join(".gitignore"))
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+
+    let matcher = IgnoreMatcher::new(&root, settings.respect_gitignore);
+    let mut tracked_count = 0usize;
+    let mut ignored_count = 0usize;
+    let mut sample_ignored_paths = Vec::new();
+    let mut budget = 6000usize;
+    preview_ignore_walk(
+        &root,
+        &root,
+        "",
+        &matcher,
+        0,
+        &mut tracked_count,
+        &mut ignored_count,
+        &mut sample_ignored_paths,
+        &mut budget,
+    );
+
+    Ok(FolderIgnoreInfo {
+        respect_gitignore: settings.respect_gitignore,
+        has_gitignore,
+        oakeignore_exists,
+        oakeignore_content,
+        default_ignored_dirs: vec![
+            "node_modules".into(), "target".into(), "dist".into(), "build".into(),
+            ".venv".into(), "venv".into(), "__pycache__".into(), ".next".into(),
+            ".cache".into(), "DerivedData".into(), "Pods".into(), ".gradle".into(),
+            "coverage".into(), ".idea".into(),
+        ],
+        default_ignored_files: vec![
+            ".DS_Store".into(), "Thumbs.db".into(), "~$*".into(), ".~lock.*".into(),
+            "*.tmp".into(), "*.swp".into(), "*.pyc".into(),
+        ],
+        sample_ignored_paths,
+        ignored_count,
+        tracked_count,
+    })
+}
+
+pub fn save_folder_ignore_rules(
+    path: String,
+    oakeignore_content: String,
+    respect_gitignore: bool,
+) -> Result<FolderIgnoreInfo, String> {
+    {
+        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        let root = workspace_root(&path)?;
+        let store = open_store(&root)?;
+        let mut settings = read_settings(&store);
+        settings.respect_gitignore = respect_gitignore;
+        write_atomic(
+            &store.dir.join("settings.json"),
+            serde_json::to_string(&settings).map_err(|e| e.to_string())?.as_bytes(),
+        )?;
+
+        let oakeignore_path = root.join(".oakeignore");
+        if let Ok(meta) = fs::symlink_metadata(&oakeignore_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite symlinked .oakeignore file.".to_string());
+            }
+        }
+        let normalized = oakeignore_content.replace("\r\n", "\n");
+        if normalized.trim().is_empty() {
+            if oakeignore_path.exists() {
+                fs::remove_file(&oakeignore_path)
+                    .map_err(|e| format!("Failed to remove .oakeignore: {}", e))?;
+            }
+        } else {
+            let final_text = if normalized.ends_with('\n') {
+                normalized
+            } else {
+                format!("{}\n", normalized)
+            };
+            write_atomic(&oakeignore_path, final_text.as_bytes())?;
+        }
+    }
+    get_folder_ignore_rules(path)
+}
+
+/// Copies the verified `.oake.zip` proof bundle covering `snapshot_id` to `destination_file`
+/// (privacy-preserving: contains only the proof bundle, never source files).
+pub fn export_proof_bundle(
+    path: String,
+    snapshot_id: String,
+    destination_file: String,
+) -> Result<String, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let root = workspace_root(&path)?;
+    let store = open_store(&root)?;
+    let rows = read_rows(&store)?;
+    let row = find_row(&rows, &snapshot_id)?;
+    let anchors = read_trusted_anchors(&store)?;
+    let endpoint = ledger::ledger_endpoint().ok();
+    let published = endpoint.as_deref().map(|e| read_published(&store, e)).unwrap_or_default();
+    let proofs = proof_infos(&rows, &anchors, &published, endpoint.as_deref());
+    let proof = proofs
+        .get(&row.sequence)
+        .ok_or_else(|| "This version has not been proven yet.".to_string())?;
+    let entry_id = proof
+        .anchor_entry_id
+        .as_deref()
+        .ok_or_else(|| "This version has not been proven yet.".to_string())?;
+    let anchor = anchors
+        .values()
+        .find(|a| a.entry_id == entry_id)
+        .ok_or_else(|| "The proof record for this version was not found.".to_string())?;
+    let (bundle_path, _) = anchor_bundle(&root, anchor)
+        .ok_or_else(|| "The proof file inside this folder is missing or could not be verified.".to_string())?;
+
+    let dest = expand_user_path(&destination_file, dirs::home_dir().as_deref());
+    if dest.exists() {
+        return Err("A file with that name already exists. Choose another name.".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+    let bytes = fs::read(&bundle_path)
+        .map_err(|e| format!("Failed to read proof bundle: {}", e))?;
+    write_atomic(&dest, &bytes)?;
+    let canon = fs::canonicalize(&dest).unwrap_or(dest);
+    Ok(clean_path_string(&canon))
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generates a self-contained, print-ready HTML Provenance Certificate for a proven version.
+pub fn export_proof_certificate(
+    path: String,
+    snapshot_id: String,
+    destination_file: String,
+) -> Result<String, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let root = workspace_root(&path)?;
+    let store = open_store(&root)?;
+    let rows = read_rows(&store)?;
+    let row = find_row(&rows, &snapshot_id)?;
+    let anchors = read_trusted_anchors(&store)?;
+    let endpoint = ledger::ledger_endpoint().ok();
+    let published = endpoint.as_deref().map(|e| read_published(&store, e)).unwrap_or_default();
+    let proofs = proof_infos(&rows, &anchors, &published, endpoint.as_deref());
+    let proof = proofs
+        .get(&row.sequence)
+        .ok_or_else(|| "This version has not been proven yet.".to_string())?;
+    if proof.state == "saved" {
+        return Err("This version has not been proven yet.".to_string());
+    }
+    let notes = read_snapshot_notes(&store);
+    let note_text = notes
+        .get(&row.manifest_hash.to_ascii_lowercase())
+        .and_then(|m| m.note.clone());
+    let folder_name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Protected folder".to_string());
+    let pubkey = read_existing_pubkey().unwrap_or_else(|| "Unknown".to_string());
+    let entry_id = proof.anchor_entry_id.as_deref().unwrap_or("Unknown");
+    let anchored_at = proof.anchored_at.as_deref().unwrap_or(&row.taken_at);
+    let status_label = if proof.state == "confirmed" {
+        "Proven &amp; Confirmed on Bitcoin"
+    } else {
+        "Proven with Independent Timestamp Authorities"
+    };
+    let btc_row = if let Some(block) = proof.btc_block {
+        format!(
+            "<tr><th>Bitcoin Confirmation</th><td>Block #{} ({}) — verified by public ledger</td></tr>",
+            block,
+            escape_html(proof.btc_time.as_deref().unwrap_or("confirmed"))
+        )
+    } else {
+        format!(
+            "<tr><th>Bitcoin Anchor</th><td>{}</td></tr>",
+            escape_html(proof.ots_status.as_deref().unwrap_or("pending"))
+        )
+    };
+    let public_row = if let (Some(seq), Some(url)) = (proof.public_seq, proof.public_url.as_deref()) {
+        format!(
+            "<tr><th>Public Record</th><td>Record #{} — <code>{}</code></td></tr>",
+            seq,
+            escape_html(url)
+        )
+    } else {
+        "<tr><th>Public Record</th><td>Kept private on local computer</td></tr>".to_string()
+    };
+    let note_row = note_text
+        .as_deref()
+        .map(|n| format!("<tr><th>Version Note</th><td>{}</td></tr>", escape_html(n)))
+        .unwrap_or_default();
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OAKe Provenance Certificate — {title}</title>
+<style>
+  :root {{ --ink:#171c22; --muted:#576270; --line:#d8dee6; --bg:#f8f9fb; --accent:#236647; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; padding:32px 20px; background:var(--bg); color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  .cert {{ max-width:760px; margin:0 auto; background:#fff; border:1px solid var(--line); border-radius:14px; padding:36px 40px; box-shadow:0 8px 28px rgba(15,23,42,.06); }}
+  .eyebrow {{ text-transform:uppercase; letter-spacing:.08em; font-size:11px; font-weight:700; color:var(--accent); }}
+  h1 {{ margin:6px 0 4px; font-size:24px; line-height:1.25; }}
+  .sub {{ margin:0 0 24px; color:var(--muted); }}
+  .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; background:#e8f5ee; color:var(--accent); font-weight:600; font-size:12px; margin-bottom:20px; }}
+  table {{ width:100%; border-collapse:collapse; margin:8px 0 24px; }}
+  th, td {{ text-align:left; padding:10px 12px; border-top:1px solid var(--line); vertical-align:top; }}
+  th {{ width:210px; color:var(--muted); font-weight:600; font-size:13px; }}
+  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; word-break:break-all; background:#f3f5f8; padding:2px 5px; border-radius:4px; }}
+  .verify {{ background:#f8fafc; border:1px solid var(--line); border-radius:10px; padding:16px 18px; }}
+  .verify h2 {{ margin:0 0 8px; font-size:14px; }}
+  .verify pre {{ margin:8px 0 0; padding:10px 12px; background:#0f172a; color:#e2e8f0; border-radius:8px; overflow:auto; font-size:12px; }}
+  .foot {{ margin-top:22px; font-size:12px; color:var(--muted); display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+  @media print {{ body {{ background:#fff; padding:0; }} .cert {{ box-shadow:none; border:none; padding:0; }} }}
+</style>
+</head>
+<body>
+  <article class="cert">
+    <div class="eyebrow">OAKe — Open Attestation Kernel</div>
+    <h1>Cryptographic Provenance Certificate</h1>
+    <p class="sub">Verifiable proof of existence for <strong>{title}</strong> (version #{seq}).</p>
+    <div class="badge">{status_label}</div>
+    <table>
+      <tr><th>Proven By (UTC)</th><td><strong>{anchored_at}</strong></td></tr>
+      <tr><th>Version Saved</th><td>{taken_at} ({file_count} files, {total_bytes} bytes)</td></tr>
+      {note_row}
+      <tr><th>Version Fingerprint</th><td><code>{manifest_hash}</code></td></tr>
+      <tr><th>Canonicalization</th><td><code>{canon}</code></td></tr>
+      <tr><th>Proof Entry ID</th><td><code>{entry_id}</code></td></tr>
+      <tr><th>Signing Public Key</th><td><code>{pubkey}</code></td></tr>
+      <tr><th>Timestamp Services</th><td>{tsa_count} independent RFC 3161 TSA token(s) verified</td></tr>
+      {btc_row}
+      {public_row}
+    </table>
+    <section class="verify">
+      <h2>How to verify this proof independently</h2>
+      <p style="margin:0;color:var(--muted)">This certificate is a human-readable summary. Independent cryptographic verification requires the accompanying <code>.oake.zip</code> proof file (or <code>.oake-replay</code> archive) and can be performed offline:</p>
+      <pre>oake verify {entry_id}.oake.zip --offline</pre>
+    </section>
+    <div class="foot">
+      <span>Generated by OAKe Desktop on {generated_at}</span>
+      <span>What this proves: the holder of the signing key possessed this exact fingerprint by the proven time.</span>
+    </div>
+  </article>
+</body>
+</html>
+"#,
+        title = escape_html(&folder_name),
+        seq = row.sequence,
+        status_label = status_label,
+        anchored_at = escape_html(anchored_at),
+        taken_at = escape_html(&row.taken_at),
+        file_count = row.file_count,
+        total_bytes = row.total_bytes,
+        note_row = note_row,
+        manifest_hash = escape_html(&row.manifest_hash),
+        canon = MANIFEST_CANON,
+        entry_id = escape_html(entry_id),
+        pubkey = escape_html(&pubkey),
+        tsa_count = proof.tsa_count,
+        btc_row = btc_row,
+        public_row = public_row,
+        generated_at = escape_html(&now_iso()),
+    );
+
+    let dest = expand_user_path(&destination_file, dirs::home_dir().as_deref());
+    if dest.exists() {
+        return Err("A file with that name already exists. Choose another name.".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+    write_atomic(&dest, html.as_bytes())?;
+    let canon = fs::canonicalize(&dest).unwrap_or(dest);
+    Ok(clean_path_string(&canon))
+}
+
+/// Relinks a moved or renamed protected folder to its new path while preserving its snapshot
+/// store, proofs, notes, and settings.
+pub fn relink_workspace(
+    old_path: String,
+    new_path: String,
+) -> Result<crate::oake_core::WorkspaceSummary, String> {
+    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let new_root = workspace_root(&new_path)?;
+    let new_clean = clean_path_string(&new_root);
+
+    let repos = get_oake_home()?.join("repos");
+    let old_expanded = expand_user_path(&old_path, dirs::home_dir().as_deref());
+    let old_str = old_expanded.to_string_lossy().to_string();
+
+    // Find the old folder's store (via repo-id already in moved folder OR by previous root path).
+    let existing_id = read_repo_id(&new_root)
+        .filter(|id| repos.join(id).is_dir())
+        .or_else(|| find_store_by_root(&repos, &old_str))
+        .or_else(|| find_store_by_root(&repos, old_path.trim()));
+
+    if let Some(repo_id) = existing_id {
+        let store_dir = repos.join(&repo_id);
+        let oake_dir = new_root.join(".oake");
+        ensure_real_dir(&oake_dir)?;
+        write_atomic(&oake_dir.join("repo-id"), format!("{}\n", repo_id).as_bytes())?;
+        write_atomic(&store_dir.join("root"), new_root.to_string_lossy().as_bytes())?;
+    }
+
+    let mut records = crate::oake_core::load_workspace_records()?;
+    let trimmed_old = old_path.trim();
+    let mut updated = None;
+    let mut already_new = false;
+    for rec in records.iter_mut() {
+        if rec.path == new_clean {
+            already_new = true;
+        }
+        if rec.path == trimmed_old || rec.path == old_str {
+            rec.path = new_clean.clone();
+            updated = Some(rec.clone());
+        }
+    }
+    // Deduplicate if new_clean was also already registered.
+    if already_new && updated.is_some() {
+        let mut seen = false;
+        records.retain(|r| {
+            if r.path == new_clean {
+                if seen {
+                    return false;
+                }
+                seen = true;
+            }
+            true
+        });
+    }
+    let final_rec = match updated {
+        Some(r) => r,
+        None => {
+            let r = crate::oake_core::StoredWorkspaceRecord {
+                path: new_clean.clone(),
+                added_at: now_iso(),
+            };
+            if !already_new {
+                records.push(r.clone());
+            }
+            r
+        }
+    };
+    crate::oake_core::save_workspace_records(&records)?;
+    Ok(crate::oake_core::build_workspace_summary(&final_rec))
 }
 
 #[cfg(test)]
