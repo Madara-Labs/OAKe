@@ -226,9 +226,205 @@
 		return parts;
 	}
 
+	const SETTINGS_CATALOG = Object.freeze([
+		Object.freeze({
+			id: 'appearance',
+			section: 'appearance',
+			sectionLabel: 'Appearance & Animations',
+			title: 'Theme & color palette',
+			description: 'Switch between System, Light, Dark, Parchment, Forest, and Midnight themes',
+			keywords: 'theme dark light parchment forest midnight colors appearance palette'
+		}),
+		Object.freeze({
+			id: 'animations',
+			section: 'appearance',
+			sectionLabel: 'Appearance & Animations',
+			title: 'Oak animations',
+			description: 'Toggle swaying oaks, drifting autumn leaves, and motion cues',
+			keywords: 'animations motion whimsy leaves oak reduced motion'
+		}),
+		Object.freeze({
+			id: 'schedule',
+			section: 'schedule',
+			sectionLabel: 'Proof Schedule & Offline',
+			title: 'Proof schedule',
+			description: 'Choose how often OAKe proves new versions (hourly, 6h, 12h, daily, or off)',
+			keywords: 'schedule interval cadence hourly daily frequency autosave prove'
+		}),
+		Object.freeze({
+			id: 'offline',
+			section: 'schedule',
+			sectionLabel: 'Proof Schedule & Offline',
+			title: 'Offline mode',
+			description: 'Never connect to the internet; keep saving versions locally and prove later',
+			keywords: 'offline local network airplane internet disconnect'
+		}),
+		Object.freeze({
+			id: 'publishing',
+			section: 'publishing',
+			sectionLabel: 'Publishing',
+			title: 'Default publishing preference',
+			description: 'Choose whether newly added folders publish public records by default',
+			keywords: 'publish public record ledger madaralabs private default'
+		}),
+		Object.freeze({
+			id: 'tray',
+			section: 'background',
+			sectionLabel: 'Background & Notifications',
+			title: 'Keep protecting in menu bar / system tray',
+			description: 'Stay running quietly in the background when the window is closed',
+			keywords: 'tray menu bar background close hide always on watch'
+		}),
+		Object.freeze({
+			id: 'autostart',
+			section: 'background',
+			sectionLabel: 'Background & Notifications',
+			title: 'Start OAKe at sign-in',
+			description: 'Launch quietly in the background automatically when you log in',
+			keywords: 'autostart login startup boot sign in launch'
+		}),
+		Object.freeze({
+			id: 'notifications',
+			section: 'background',
+			sectionLabel: 'Background & Notifications',
+			title: 'Calm desktop notifications',
+			description: 'Notify only on Bitcoin confirmations, missing folders, or repeated errors',
+			keywords: 'notifications alerts toast bitcoin confirmation missing'
+		}),
+		Object.freeze({
+			id: 'signing-key',
+			section: 'key',
+			sectionLabel: 'Signing Key & Handover',
+			title: 'Your signing key & fingerprint',
+			description: 'View and copy your Ed25519 public key fingerprint or reveal the key file',
+			keywords: 'key identity ed25519 public fingerprint signer'
+		}),
+		Object.freeze({
+			id: 'key-backup',
+			section: 'key',
+			sectionLabel: 'Signing Key & Handover',
+			title: 'Back up signing key',
+			description: 'Save a private owner-only backup copy of your signing key file',
+			keywords: 'backup export key recovery id_ed25519'
+		}),
+		Object.freeze({
+			id: 'key-handover',
+			section: 'key-handover',
+			sectionLabel: 'Signing Key & Handover',
+			title: 'Hand over to a new signing key',
+			description: 'Create a signed, timestamped key handover when moving to a new computer',
+			keywords: 'handover rotate succession migrate new computer key'
+		}),
+		Object.freeze({
+			id: 'storage',
+			section: 'storage',
+			sectionLabel: 'Storage & Safe Pruning',
+			title: 'Storage footprint & safe pruning',
+			description: 'Inspect disk usage across folders, compact history, and safely prune unproven saves',
+			keywords: 'storage disk space footprint compact pack prune cleanup size'
+		}),
+		Object.freeze({
+			id: 'updates',
+			section: 'updates',
+			sectionLabel: 'Updates',
+			title: 'Check for updates',
+			description: 'Check GitHub releases and install signed updates when available',
+			keywords: 'update upgrade version release install check'
+		}),
+		Object.freeze({
+			id: 'shortcuts',
+			section: 'shortcuts',
+			sectionLabel: 'Keyboard Shortcuts',
+			title: 'Keyboard shortcuts',
+			description: 'View all keyboard shortcuts for Spotlight search, Settings, and Replay',
+			keywords: 'shortcuts hotkeys keyboard keybindings cmd ctrl'
+		})
+	]);
+
+	/**
+	 * Searches Settings items across title, section label, description, and keywords.
+	 * @param {Array<{id: string, section: string, sectionLabel?: string, title: string, description?: string, keywords?: string}>} items
+	 * @param {string} query
+	 */
+	function searchSettings(items, query) {
+		const list = Array.isArray(items) ? items : SETTINGS_CATALOG;
+		const trimmed = String(query || '').trim();
+
+		if (!trimmed) {
+			return list.map((item, index) => ({
+				item,
+				score: 0,
+				index,
+				titleRanges: [],
+				descRanges: []
+			}));
+		}
+
+		const tokens = trimmed.split(/\s+/).filter(Boolean);
+		const results = [];
+
+		for (let index = 0; index < list.length; index++) {
+			const item = list[index];
+			const title = String(item.title || '');
+			const sectionLabel = String(item.sectionLabel || '');
+			const description = String(item.description || '');
+			const keywords = String(item.keywords || '');
+
+			let totalScore = 0;
+			let allMatched = true;
+			const titleRanges = [];
+			const descRanges = [];
+
+			if (tokens.length > 1) {
+				const phraseTitle = matchToken(title, trimmed);
+				if (phraseTitle && phraseTitle.score >= 600) totalScore += 220;
+				const phraseDesc = matchToken(description, trimmed);
+				if (phraseDesc && phraseDesc.score >= 600) totalScore += 100;
+			}
+
+			for (const tok of tokens) {
+				const tMatch = matchToken(title, tok);
+				const sMatch = sectionLabel ? matchToken(sectionLabel, tok) : null;
+				const dMatch = description ? matchToken(description, tok) : null;
+				const kMatch = keywords ? matchToken(keywords, tok) : null;
+
+				if (!tMatch && !sMatch && !dMatch && !kMatch) {
+					allMatched = false;
+					break;
+				}
+
+				if (tMatch) titleRanges.push(...tMatch.ranges);
+				if (dMatch) descRanges.push(...dMatch.ranges);
+
+				const best = Math.max(
+					tMatch ? tMatch.score * 2.0 : 0,
+					sMatch ? sMatch.score * 1.3 : 0,
+					dMatch ? dMatch.score * 1.1 : 0,
+					kMatch ? kMatch.score * 0.95 : 0
+				);
+				totalScore += best;
+			}
+
+			if (!allMatched) continue;
+
+			results.push({
+				item,
+				score: totalScore,
+				index,
+				titleRanges: mergeRanges(titleRanges),
+				descRanges: mergeRanges(descRanges)
+			});
+		}
+
+		results.sort((a, b) => b.score - a.score || a.index - b.index);
+		return results;
+	}
+
 	globalThis.OakeSearch = {
+		SETTINGS_CATALOG,
 		matchToken,
 		searchFolders,
+		searchSettings,
 		highlightParts,
 		mergeRanges
 	};

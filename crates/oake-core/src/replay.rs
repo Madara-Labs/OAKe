@@ -44,6 +44,12 @@ pub struct ReplayFrameSummary {
     pub modified: usize,
     pub removed: usize,
     pub proof: ProofInfo,
+    #[serde(default)]
+    pub pruned_before: u64,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +160,8 @@ struct SessionSnapshot {
     recorded_manifest_hash: String,
     manifest_raw: Vec<u8>,
     manifest_disk_path: Option<PathBuf>,
+    note: Option<String>,
+    pinned: bool,
 }
 
 struct ReplaySession {
@@ -163,6 +171,8 @@ struct ReplaySession {
     workspace_root: Option<PathBuf>,
     created_at: Option<String>,
     git_dir: PathBuf,
+    manifests_dir: Option<PathBuf>,
+    bridge_manifests: HashMap<u64, Vec<u8>>,
     _temp_dir: Option<TempDir>,
     snapshots: Vec<SessionSnapshot>,
     anchors: Vec<SessionAnchor>,
@@ -228,6 +238,12 @@ struct ExtendedReplayAnchorRef {
 }
 
 #[derive(Deserialize)]
+struct ExtendedReplayBridgeRef {
+    sequence: u64,
+    manifest_file: String,
+}
+
+#[derive(Deserialize)]
 struct ExtendedReplayFile {
     version: String,
     #[serde(default)]
@@ -236,6 +252,8 @@ struct ExtendedReplayFile {
     created_at: Option<String>,
     snapshots: Vec<ExtendedReplaySnapshotRef>,
     anchors: Vec<ExtendedReplayAnchorRef>,
+    #[serde(default)]
+    bridge_manifests: Vec<ExtendedReplayBridgeRef>,
 }
 
 // ============================================================================
@@ -415,11 +433,23 @@ struct EvaluatedSnapshot {
     parsed_manifest: Option<Manifest>,
 }
 
+fn load_bridge_manifest_bytes(session: &ReplaySession, seq: u64) -> Result<Vec<u8>, String> {
+    if let Some(raw) = session.bridge_manifests.get(&seq) {
+        return Ok(raw.clone());
+    }
+    if let Some(ref dir) = session.manifests_dir {
+        let p = dir.join(manifest_file_name(seq));
+        return fs::read(&p).map_err(|_| "a version is missing from the history".to_string());
+    }
+    Err("a version is missing from the history".to_string())
+}
+
 fn evaluate_snapshot(
+    session: &ReplaySession,
     repo: &Repository,
     snap: &SessionSnapshot,
     prev_snap: Option<&SessionSnapshot>,
-    prev_manifest: Option<&Manifest>,
+    compare_manifest: Option<&Manifest>,
     anchor_cover: Option<&VerifiedAnchor>,
     include_file_entries: bool,
 ) -> EvaluatedSnapshot {
@@ -448,19 +478,23 @@ fn evaluate_snapshot(
         }
     }
 
-    // 2. Check hash-chain continuity
+    // 2. Check hash-chain continuity (supporting verified bridge manifests across pruned spans)
     let mut chain_ok = true;
-    if let Some(prev) = prev_snap {
-        if snap.sequence != prev.sequence + 1 {
-            chain_ok = false;
-            set_problem("a version is missing from the history".to_string());
-        }
-    }
+    let mut pruned_before = 0u64;
     if let Some(ref m) = parsed_manifest {
         if let Some(prev) = prev_snap {
-            if !m.parent.eq_ignore_ascii_case(&prev.recorded_manifest_hash) {
-                chain_ok = false;
-                set_problem("the chain of versions is broken here".to_string());
+            match verify_manifest_bridge(
+                prev.sequence,
+                &prev.recorded_manifest_hash,
+                snap.sequence,
+                &m.parent,
+                |seq| load_bridge_manifest_bytes(session, seq),
+            ) {
+                Ok(bridged) => pruned_before = bridged,
+                Err(msg) => {
+                    chain_ok = false;
+                    set_problem(msg);
+                }
             }
         } else if snap.sequence == 1 && !m.parent.eq_ignore_ascii_case(GENESIS) {
             chain_ok = false;
@@ -576,18 +610,18 @@ fn evaluate_snapshot(
         }
     }
 
-    // 7. Compute diff counts vs previous version
+    // 7. Compute diff counts vs comparison version (previous version by default)
     let current_files_for_diff: &[ManifestFile] = parsed_manifest
         .as_ref()
         .map(|m| m.files.as_slice())
         .unwrap_or(actual_files.as_slice());
     let (added_paths, modified_paths, removed_paths) =
-        diff_manifests(prev_manifest, current_files_for_diff);
+        diff_manifests(compare_manifest, current_files_for_diff);
 
     // 8. Build detailed per-file entries when requested
     let mut file_entries = Vec::new();
     if include_file_entries {
-        let prev_map: HashMap<&str, &ManifestFile> = prev_manifest
+        let prev_map: HashMap<&str, &ManifestFile> = compare_manifest
             .map(|m| m.files.iter().map(|f| (f.path.as_str(), f)).collect())
             .unwrap_or_default();
         let added_set: HashSet<&str> = added_paths.iter().map(|s| s.as_str()).collect();
@@ -690,6 +724,9 @@ fn evaluate_snapshot(
         modified: modified_paths.len(),
         removed: removed_paths.len(),
         proof,
+        pruned_before,
+        note: snap.note.clone(),
+        pinned: snap.pinned,
     };
 
     EvaluatedSnapshot {
@@ -745,6 +782,7 @@ fn evaluate_all_session_snapshots(
 
     for snap in &session.snapshots {
         let eval = evaluate_snapshot(
+            session,
             &repo,
             snap,
             prev_snap,
@@ -845,7 +883,20 @@ fn build_file_session(replay_path: &str) -> Result<ReplaySession, String> {
             recorded_manifest_hash: s.manifest_hash,
             manifest_raw,
             manifest_disk_path: None,
+            note: None,
+            pinned: false,
         });
+    }
+
+    let mut bridge_manifests = HashMap::new();
+    for b in &replay.bridge_manifests {
+        if !b.manifest_file.starts_with("manifests/") {
+            return Err("The replay file is damaged.".to_string());
+        }
+        let raw = archive.read(&b.manifest_file, MAX_JSON_BYTES)?;
+        if bridge_manifests.insert(b.sequence, raw).is_some() {
+            return Err("The replay file is damaged.".to_string());
+        }
     }
 
     let title = replay
@@ -861,6 +912,8 @@ fn build_file_session(replay_path: &str) -> Result<ReplaySession, String> {
         workspace_root: None,
         created_at: replay.created_at,
         git_dir,
+        manifests_dir: None,
+        bridge_manifests,
         _temp_dir: Some(tmp_dir),
         snapshots,
         anchors,
@@ -885,10 +938,12 @@ fn build_workspace_session(path: &str) -> Result<ReplaySession, String> {
         .map(|e| read_published(&store, e))
         .unwrap_or_default();
 
+    let notes = read_snapshot_notes(&store);
     let mut snapshots = Vec::with_capacity(rows.len());
     for row in &rows {
         let mpath = manifest_path(&store, row.sequence);
         let manifest_raw = fs::read(&mpath).unwrap_or_default();
+        let meta = notes.get(&row.manifest_hash.to_ascii_lowercase());
         snapshots.push(SessionSnapshot {
             sequence: row.sequence,
             id: row.id.clone(),
@@ -897,6 +952,8 @@ fn build_workspace_session(path: &str) -> Result<ReplaySession, String> {
             recorded_manifest_hash: row.manifest_hash.clone(),
             manifest_raw,
             manifest_disk_path: Some(mpath),
+            note: meta.and_then(|m| m.note.clone()),
+            pinned: meta.is_some_and(|m| m.pinned),
         });
     }
 
@@ -943,6 +1000,8 @@ fn build_workspace_session(path: &str) -> Result<ReplaySession, String> {
         workspace_root: Some(root),
         created_at: None,
         git_dir: store.dir.join("git"),
+        manifests_dir: Some(store.dir.join("manifests")),
+        bridge_manifests: HashMap::new(),
         _temp_dir: None,
         snapshots,
         anchors,
@@ -1024,6 +1083,7 @@ pub fn replay_rehash(
                 .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
         });
         let eval = evaluate_snapshot(
+            session,
             &repo,
             snap,
             prev_snap,
@@ -1070,6 +1130,14 @@ pub fn replay_rehash(
 }
 
 pub fn replay_state(session_id: String, sequence: u64) -> Result<ReplayStateDetail, String> {
+    replay_state_compared(session_id, sequence, None)
+}
+
+pub fn replay_state_compared(
+    session_id: String,
+    sequence: u64,
+    compare_sequence: Option<u64>,
+) -> Result<ReplayStateDetail, String> {
     let reg = registry()
         .lock()
         .map_err(|_| "Replay session registry poisoned".to_string())?;
@@ -1089,17 +1157,28 @@ pub fn replay_state(session_id: String, sequence: u64) -> Result<ReplayStateDeta
     let anchor_covers = verify_all_anchors(&session.snapshots, &session.anchors, allow_ledger);
     let snap = &session.snapshots[idx];
     let prev_snap = idx.checked_sub(1).map(|i| &session.snapshots[i]);
-    let prev_manifest = prev_snap.and_then(|p| {
+    let compare_snap = match compare_sequence {
+        Some(cseq) => Some(
+            session
+                .snapshots
+                .iter()
+                .find(|s| s.sequence == cseq)
+                .ok_or_else(|| format!("Comparison version {} not found in this replay.", cseq))?,
+        ),
+        None => prev_snap,
+    };
+    let compare_manifest = compare_snap.and_then(|p| {
         load_snapshot_manifest_bytes(p)
             .ok()
             .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
     });
 
     let eval = evaluate_snapshot(
+        session,
         &repo,
         snap,
         prev_snap,
-        prev_manifest.as_ref(),
+        compare_manifest.as_ref(),
         anchor_covers.get(&snap.sequence),
         true,
     );
@@ -1214,6 +1293,15 @@ pub fn replay_file_diff(
     sequence: u64,
     file_path: String,
 ) -> Result<ReplayFileInspection, String> {
+    replay_file_diff_compared(session_id, sequence, file_path, None)
+}
+
+pub fn replay_file_diff_compared(
+    session_id: String,
+    sequence: u64,
+    file_path: String,
+    compare_sequence: Option<u64>,
+) -> Result<ReplayFileInspection, String> {
     let rel_path = validate_rel_file_path(&file_path)?;
     let reg = registry()
         .lock()
@@ -1230,7 +1318,16 @@ pub fn replay_file_diff(
 
     let repo = Repository::open_bare(&session.git_dir).map_err(ge)?;
     let snap = &session.snapshots[idx];
-    let prev_snap = idx.checked_sub(1).map(|i| &session.snapshots[i]);
+    let prev_snap = match compare_sequence {
+        Some(cseq) => Some(
+            session
+                .snapshots
+                .iter()
+                .find(|s| s.sequence == cseq)
+                .ok_or_else(|| format!("Comparison version {} not found in this replay.", cseq))?,
+        ),
+        None => idx.checked_sub(1).map(|i| &session.snapshots[i]),
+    };
 
     let cur_bytes = read_blob_at_snapshot(&repo, snap, &rel_path)?;
     let prev_bytes = match prev_snap {
@@ -1436,6 +1533,72 @@ pub fn replay_restore(
     Ok(RestoreResult {
         destination: clean_path_string(&dest_canon),
         files_restored: count,
+    })
+}
+
+/// Restores one verified file from a replay session to a new destination path.
+/// Verifies both the version's manifest hash and the file's exact SHA-256 before writing.
+pub fn replay_restore_file(
+    session_id: String,
+    sequence: u64,
+    file_path: String,
+    destination_file: String,
+) -> Result<RestoreResult, String> {
+    let rel_path = validate_rel_file_path(&file_path)?;
+    let reg = registry()
+        .lock()
+        .map_err(|_| "Replay session registry poisoned".to_string())?;
+    let session = reg
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| "Replay session expired. Open the replay again.".to_string())?;
+    let snap = session
+        .snapshots
+        .iter()
+        .find(|s| s.sequence == sequence)
+        .ok_or_else(|| format!("Version {} not found in this replay.", sequence))?;
+
+    let raw = load_snapshot_manifest_bytes(snap)?;
+    if !sha256_prefixed(&raw).eq_ignore_ascii_case(&snap.recorded_manifest_hash) {
+        return Err("Refusing to restore: this version's manifest does not match its fingerprint.".to_string());
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(&raw).map_err(|_| "The manifest for this version is damaged.".to_string())?;
+    let entry = manifest
+        .files
+        .iter()
+        .find(|f| f.path == rel_path)
+        .ok_or_else(|| format!("{} is not in this version.", rel_path))?;
+
+    let repo = Repository::open_bare(&session.git_dir).map_err(ge)?;
+    let bytes = read_blob_at_snapshot(&repo, snap, &rel_path)?
+        .ok_or_else(|| format!("{} is missing from the saved history.", rel_path))?;
+    if !sha256_prefixed(&bytes).eq_ignore_ascii_case(&entry.sha256) || bytes.len() as u64 != entry.size {
+        return Err(format!("Refusing to restore: {} does not match its recorded fingerprint.", rel_path));
+    }
+
+    let dest = expand_user_path(&destination_file, dirs::home_dir().as_deref());
+    if dest.exists() {
+        return Err("A file with that name already exists. Choose another place or name.".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+            if let Some(ref root) = session.workspace_root {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if canon_parent.starts_with(root) {
+                        return Err("Restore into a location outside the protected folder.".to_string());
+                    }
+                }
+            }
+        }
+    }
+    write_atomic(&dest, &bytes)?;
+    let final_path = fs::canonicalize(&dest).unwrap_or(dest);
+    Ok(RestoreResult {
+        destination: clean_path_string(&final_path),
+        files_restored: 1,
     })
 }
 

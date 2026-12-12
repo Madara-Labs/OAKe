@@ -27,6 +27,7 @@
 	const KEY_MANUAL_LAST = 'oake-desktop-manual-last';
 	const KEY_OFFLINE = 'oake-desktop-offline';
 	const KEY_PUBLISH_DEFAULT = 'oake-desktop-publish-default';
+	const KEY_HOME_SORT = 'oake-desktop-home-sort';
 
 	const DEFAULT_HOURS = 6;
 	const TICK_MS = 60_000; // save every folder, run due proofs, retry publishing
@@ -40,15 +41,21 @@
 		folders: null, // null = loading
 		foldersError: null,
 		cards: {}, // path -> { snaps: SnapshotSummary[] | null }
-		info: {}, // path -> { publish, phase, problem, firstRun, syncedAt }
+		info: {}, // path -> { publish, intervalHours, phase, problem, firstRun, syncedAt }
 		folder: null, // see openFolder()
 		replay: null, // see openReplay()
 		menuOpen: false,
 		themeMenuOpen: false,
+		homeSort: localStorage.getItem(KEY_HOME_SORT) || 'attention',
 		spotlight: { query: '', activeIndex: 0, results: [] },
 		hours: storedHours === null ? DEFAULT_HOURS : Autosave.normalizeHours(storedHours),
 		offline: localStorage.getItem(KEY_OFFLINE) === 'true',
 		publishDefault: localStorage.getItem(KEY_PUBLISH_DEFAULT) !== 'false',
+		desktopPrefs: { keep_in_tray: true, notifications_enabled: true },
+		autostart: false,
+		identity: null,
+		notifiedConfirmed: new Set(),
+		notifiedMissing: new Set(),
 		anchorLast: readJson(KEY_LAST, {}),
 		manualLast: Number(localStorage.getItem(KEY_MANUAL_LAST)) || 0,
 		busy: new Set(), // folders with a proof or publish running
@@ -62,7 +69,11 @@
 		try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 	}
 
-	const infoOf = (path) => (state.info[path] ||= { publish: null, phase: null, problem: null, firstRun: false, syncedAt: 0 });
+	const infoOf = (path) => (state.info[path] ||= { publish: null, intervalHours: null, phase: null, problem: null, firstRun: false, syncedAt: 0 });
+	const hoursFor = (path) => {
+		const ov = infoOf(path).intervalHours;
+		return ov != null ? Autosave.normalizeHours(ov) : state.hours;
+	};
 
 	// ========================================================================
 	// Backend bridge
@@ -96,14 +107,34 @@
 		list_workspaces: 'load your folders',
 		add_workspace: 'protect that folder',
 		remove_workspace: 'stop protecting that folder',
+		relink_workspace: 'relink that folder',
 		snapshot_workspace: 'save this folder',
 		list_snapshots: 'load the versions',
 		snapshot_changes: 'list the changed files',
+		set_snapshot_meta: 'save the version note',
 		anchor_workspace: 'get proof of time',
 		sync_proofs: 'publish the proof',
 		folder_settings: 'read this folder’s settings',
 		set_folder_publish: 'change publishing for this folder',
+		set_folder_interval: 'change the proof schedule for this folder',
+		get_folder_ignore_rules: 'read excluded files for this folder',
+		save_folder_ignore_rules: 'save excluded files for this folder',
 		inspect_folder_proofs: 'check for earlier proofs in this folder',
+		folder_storage_info: 'measure storage usage',
+		all_storage_info: 'measure storage across folders',
+		preview_prune_storage: 'preview safe pruning',
+		compact_folder_storage: 'compact storage',
+		prune_folder_storage: 'safely prune unproven versions',
+		export_proof_bundle: 'save the proof file',
+		export_proof_certificate: 'save the provenance certificate',
+		get_identity: 'read your signing key',
+		export_key_backup: 'back up your signing key',
+		rotate_key_desktop: 'create a key handover',
+		reveal_in_file_manager: 'open that location',
+		get_desktop_prefs: 'read background preferences',
+		set_desktop_prefs: 'save background preferences',
+		get_autostart: 'check startup settings',
+		set_autostart: 'change startup settings',
 		open_public_record: 'open the public record',
 		restore_snapshot: 'restore this version',
 		export_replay: 'save the replay file',
@@ -114,7 +145,8 @@
 		replay_rehash: 'rehash those versions',
 		replay_state: 'load that version',
 		replay_file_diff: 'load that file',
-		replay_restore: 'restore that version'
+		replay_restore: 'restore that version',
+		replay_restore_file: 'restore that file'
 	};
 
 	/** Turns whatever the backend said into a calm, specific sentence. Raw text never reaches the screen. */
@@ -166,12 +198,12 @@
 		}
 	}
 
-	async function pickSavePath(title, defaultName) {
+	async function pickSavePath(title, defaultName, filters = [{ name: 'OAKe replay file', extensions: ['oake-replay'] }]) {
 		try {
 			if (isTauri) {
-				const r = await window.__TAURI_INTERNALS__.invoke('plugin:dialog|save', {
-					options: { title, defaultPath: defaultName, filters: [{ name: 'OAKe replay file', extensions: ['oake-replay'] }] }
-				});
+				const opts = { title, defaultPath: defaultName };
+				if (filters && filters.length) opts.filters = filters;
+				const r = await window.__TAURI_INTERNALS__.invoke('plugin:dialog|save', { options: opts });
 				return r || null;
 			}
 			return (await rawInvoke('pick_path', { kind: 'save', name: defaultName })).path;
@@ -179,6 +211,48 @@
 			toast("OAKe couldn't open the save chooser. Try again.", 'error');
 			return null;
 		}
+	}
+
+	async function pickAnyFile(title) {
+		try {
+			if (isTauri) {
+				const r = await window.__TAURI_INTERNALS__.invoke('plugin:dialog|open', {
+					options: { multiple: false, title }
+				});
+				return r || null;
+			}
+			return (await rawInvoke('pick_path', { kind: 'file', name: 'manuscript.pdf' })).path;
+		} catch {
+			toast("OAKe couldn't open the file chooser. Try again.", 'error');
+			return null;
+		}
+	}
+
+	async function revealPath(path) {
+		if (!path) return;
+		try {
+			await call('reveal_in_file_manager', { path });
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function notifyCalm(title, body) {
+		if (!state.desktopPrefs?.notifications_enabled) return;
+		rawInvoke('send_desktop_notification', { title, body }).catch(() => {});
+	}
+
+	function syncNativeShell() {
+		const folders = state.folders || [];
+		const activePaths = folders.filter((f) => f.exists !== false).map((f) => f.path);
+		rawInvoke('sync_watched_folders', { paths: activePaths }).catch(() => {});
+		const missingCount = folders.filter((f) => f.exists === false).length;
+		const tooltip = offlineNow()
+			? `OAKe · Offline mode (${plural(activePaths.length, 'folder')})`
+			: missingCount
+				? `OAKe · ${plural(activePaths.length, 'folder')} protected · ${missingCount} missing`
+				: `OAKe · ${plural(activePaths.length, 'folder')} protected`;
+		rawInvoke('set_tray_status', { tooltip }).catch(() => {});
 	}
 
 	async function pickCheckFile() {
@@ -276,7 +350,16 @@
 		first: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6v12M18 6l-6 6 6 6"/></svg>',
 		last: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6v12M6 6l6 6-6 6"/></svg>',
 		rehash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
-		search: '<svg class="spotlight-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>'
+		search: '<svg class="spotlight-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>',
+		gear: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
+		palette: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 0 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.4 0-1.1.9-2 2-2h2.3A4.7 4.7 0 0 0 22 9.6C22 5.9 17.5 3 12 3Z"/></svg>',
+		clock: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+		globe: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 0 0 18M12 3a13 13 0 0 1 0 18"/></svg>',
+		bell: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10.3 20a2 2 0 0 0 3.4 0"/></svg>',
+		key: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 2 2m-4-1 2 2"/></svg>',
+		disk: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>',
+		update: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
+		keyboard: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>'
 	};
 
 	// ----- Proof chip ---------------------------------------------------------
@@ -306,6 +389,7 @@
 		const f = state.folders?.find((x) => x.path === path);
 		const info = infoOf(path);
 		const now = Date.now();
+		const h = hoursFor(path);
 		return Status.folderStatus({
 			exists: f ? f.exists : true,
 			snaps: snapsOf(path) ?? null,
@@ -313,8 +397,8 @@
 			phase: info.phase,
 			problem: info.problem,
 			offline: offlineNow(),
-			hours: state.hours,
-			nextProofAt: Status.nextProofAt(state.hours, state.anchorLast[path] || 0, now),
+			hours: h,
+			nextProofAt: Status.nextProofAt(h, state.anchorLast[path] || 0, now),
 			now
 		});
 	}
@@ -626,6 +710,31 @@
 
 	let animateHome = true;
 
+	function sortedHomeFolders() {
+		const list = [...(state.folders || [])];
+		const attentionRank = (f) => {
+			if (f.exists === false) return 0;
+			const st = statusOf(f.path);
+			if (st.tone === 'warn') return 1;
+			const snaps = snapsOf(f.path) || [];
+			const proven = Status.newestProven(snaps);
+			if (snaps.length && (!proven || proven.id !== snaps[0].id)) return 2;
+			return 3;
+		};
+		const latestTime = (f) => {
+			const head = (snapsOf(f.path) || [])[0];
+			return head?.taken_at ? Date.parse(head.taken_at) || 0 : 0;
+		};
+		const nameOf = (f) => (f.name || baseName(f.path)).toLowerCase();
+		if (state.homeSort === 'name') {
+			return list.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+		}
+		if (state.homeSort === 'recent') {
+			return list.sort((a, b) => latestTime(b) - latestTime(a) || nameOf(a).localeCompare(nameOf(b)));
+		}
+		return list.sort((a, b) => attentionRank(a) - attentionRank(b) || latestTime(b) - latestTime(a) || nameOf(a).localeCompare(nameOf(b)));
+	}
+
 	function renderHome(focus = false) {
 		if (focus) animateHome = true;
 		let body;
@@ -641,7 +750,24 @@
 		} else {
 			const shouldAnim = animateHome;
 			animateHome = false;
-			body = `<h2 class="section">Your folders</h2><ul class="cards">${state.folders.map((f, i) => card(f, i, shouldAnim)).join('')}</ul>`;
+			const ordered = sortedHomeFolders();
+			const attentionCount = ordered.filter((f) => f.exists === false || statusOf(f.path).tone === 'warn').length;
+			const provableCount = ordered.filter((f) => !proveNowOf(f.path).disabled).length;
+			const summaryParts = [plural(ordered.length, 'folder')];
+			if (attentionCount) summaryParts.push(`${attentionCount} ${attentionCount === 1 ? 'needs' : 'need'} attention`);
+			body = `<div class="home-bar">
+					<div><h2 class="section" style="display:inline">Your folders</h2><span class="home-summary">${esc(summaryParts.join(' · '))}</span></div>
+					<div class="home-controls">
+						<label class="small muted" for="home-sort">Sort</label>
+						<select class="inline-select" id="home-sort" aria-label="Sort folders">
+							<option value="attention" ${state.homeSort === 'attention' ? 'selected' : ''}>Needs attention first</option>
+							<option value="recent" ${state.homeSort === 'recent' ? 'selected' : ''}>Recently updated</option>
+							<option value="name" ${state.homeSort === 'name' ? 'selected' : ''}>Name (A–Z)</option>
+						</select>
+						${provableCount > 0 && !offlineNow() ? `<button class="btn" type="button" data-action="prove-all">Prove all (${esc(provableCount)})</button>` : ''}
+					</div>
+				</div>
+				<ul class="cards">${ordered.map((f, i) => card(f, i, shouldAnim)).join('')}</ul>`;
 			footer = Whimsy.groveFooterHtml(state.folders.length);
 		}
 		const compact = state.folders && state.folders.length > 0;
@@ -684,7 +810,11 @@
 						<span id="fv-oak-wrap">${folderOakHtml(fv)}</span>
 						<div class="fv-title-text">
 							<h1>${esc(fv.name)}</h1>
-							<p class="fv-path">${esc(fv.path)}</p>
+							<div class="fv-path-row">
+								<p class="fv-path">${esc(fv.path)}</p>
+								<button class="link small" type="button" data-action="reveal-path" data-path="${esc(fv.path)}">${isMac ? 'Show in Finder' : 'Show folder'}</button>
+								${infoOf(fv.path).intervalHours != null ? `<span class="pill">Schedule: ${esc(intervalLabel(infoOf(fv.path).intervalHours))}</span>` : ''}
+							</div>
 						</div>
 					</div>
 				</div>
@@ -697,7 +827,15 @@
 			<div id="fv-status" aria-live="polite">${headHtml(fv)}</div>
 			<div id="notices">${noticesHtml(fv)}</div>
 			<h2 class="section">Versions</h2>
-			<p class="small muted intro">OAKe saves a version whenever files change, while the app is open. Open one to see what changed or to get it back.</p>
+			<p class="small muted intro">OAKe watches this folder and saves a version whenever files change. Pin or add notes to milestones so they stand out and are never pruned.</p>
+			<div class="tl-bar" id="tl-bar">
+				<div class="tl-tabs" role="group" aria-label="Filter versions">
+					<button class="tl-tab" type="button" data-action="tl-filter" data-filter="all" aria-pressed="${fv.tlFilter === 'all'}">All</button>
+					<button class="tl-tab" type="button" data-action="tl-filter" data-filter="proven" aria-pressed="${fv.tlFilter === 'proven'}">Proven</button>
+					<button class="tl-tab" type="button" data-action="tl-filter" data-filter="pinned" aria-pressed="${fv.tlFilter === 'pinned'}">Pinned</button>
+				</div>
+				<input class="tl-search" id="tl-search" type="search" value="${esc(fv.tlQuery || '')}" placeholder="Filter by note, date, or changed file…" aria-label="Filter versions" />
+			</div>
 			<div id="timeline"></div>
 			<div id="prior-proofs"></div>
 		</div>`, focus);
@@ -738,6 +876,10 @@
 		ensureCooldownTicker();
 	}
 
+	function intervalLabel(hours) {
+		return { 1: 'Every hour', 6: 'Every 6 hours', 12: 'Every 12 hours', 24: 'Every day', 0: 'Manual only' }[hours] || 'Global default';
+	}
+
 	function menuHtml() {
 		const path = state.folder.path;
 		const info = infoOf(path);
@@ -750,6 +892,11 @@
 			<button role="menuitem" type="button" data-action="replay-folder" ${state.folder?.snaps?.length ? '' : 'disabled'}>Replay &amp; verify versions</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
 			${publishItem}
+			<hr />
+			<button role="menuitem" type="button" data-action="storage-open" data-path="${esc(path)}">Storage &amp; safe pruning…</button>
+			<button role="menuitem" type="button" data-action="interval-open">Proof schedule…</button>
+			<button role="menuitem" type="button" data-action="ignore-open">Excluded files (.oakeignore)…</button>
+			<button role="menuitem" type="button" data-action="reveal-path" data-path="${esc(path)}">${isMac ? 'Show in Finder' : 'Show in file manager'}</button>
 			<button role="menuitem" type="button" data-action="settings">Settings</button>
 			<hr />
 			<button role="menuitem" type="button" class="danger" data-action="stop-open">Stop protecting</button>
@@ -776,14 +923,33 @@
 	}
 
 	function signature(snaps) {
-		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.ots_status || ''}:${s.proof.anchored_at || ''}:${s.proof.public_seq ?? ''}`).join('|');
+		return (snaps || []).map((s) => `${s.id}:${s.proof.state}:${s.proof.ots_status || ''}:${s.proof.anchored_at || ''}:${s.proof.public_seq ?? ''}:${s.pinned ? 1 : 0}:${s.note || ''}`).join('|');
+	}
+
+	function filteredFolderSnaps(fv) {
+		const all = fv.snaps || [];
+		const q = String(fv.tlQuery || '').trim().toLowerCase();
+		return all.filter((s) => {
+			if (fv.tlFilter === 'proven' && s.proof.state === 'saved') return false;
+			if (fv.tlFilter === 'pinned' && !s.pinned && !(s.note && s.note.trim())) return false;
+			if (!q) return true;
+			if ((s.note || '').toLowerCase().includes(q)) return true;
+			if (dayLabel(s.taken_at).toLowerCase().includes(q) || fmtShort(s.taken_at).toLowerCase().includes(q)) return true;
+			if (String(s.sequence) === q) return true;
+			const ch = fv.changes[s.id]?.data;
+			if (ch) {
+				const hit = [...(ch.added || []), ...(ch.modified || []), ...(ch.removed || [])].some((f) => f.toLowerCase().includes(q));
+				if (hit) return true;
+			}
+			return false;
+		});
 	}
 
 	function renderTimeline(force = false) {
 		const fv = state.folder;
 		const host = $('timeline');
 		if (!fv || !host) return;
-		const sig = `${fv.status}|${fv.shownDays}|${signature(fv.snaps)}|${fv.error || ''}`;
+		const sig = `${fv.status}|${fv.shownDays}|${fv.tlFilter}|${fv.tlQuery}|${signature(fv.snaps)}|${fv.error || ''}`;
 		if (!force && sig === fv.renderedSig) return;
 		fv.renderedSig = sig;
 
@@ -803,8 +969,14 @@
 			return;
 		}
 
+		const visible = filteredFolderSnaps(fv);
+		if (!visible.length) {
+			host.innerHTML = `<div class="empty"><h2>No matching versions</h2><p>Try switching the filter back to All or clearing the search text.</p></div>`;
+			return;
+		}
+
 		const days = [];
-		for (const s of fv.snaps) {
+		for (const s of visible) {
 			const k = dayKey(s.taken_at);
 			if (!days.length || days[days.length - 1].key !== k) days.push({ key: k, label: dayLabel(s.taken_at), items: [] });
 			days[days.length - 1].items.push(s);
@@ -863,11 +1035,14 @@
 		const st = s.proof.state;
 		const animCls = anim && idx < 10 ? ' snap-anim' : '';
 		const animStyle = anim && idx < 10 ? ` style="--i:${idx}"` : '';
+		const pinMark = s.pinned ? `<span class="snap-pin" title="Pinned milestone (protected from pruning)" aria-label="Pinned">★</span>` : '';
+		const noteBadge = s.note ? `<span class="snap-note-badge" title="${esc(s.note)}">${esc(s.note)}</span>` : '';
 		return `<li class="snap${animCls}"${animStyle} data-id="${esc(s.id)}" data-open="${open}">
 			<span class="node node-${esc(st)}" aria-hidden="true">${st === 'confirmed' ? ICON.check : ''}</span>
 			<button class="snap-head" type="button" data-action="toggle-snap" data-id="${esc(s.id)}" aria-expanded="${open}" aria-controls="panel-${esc(s.sequence)}">
 				<span class="snap-time">${esc(fmtClock(s.taken_at))}</span>
-				<span class="snap-summary">${esc(summarize(s))}</span>
+				${pinMark}
+				<span class="snap-summary">${esc(summarize(s))}${noteBadge}</span>
 				${chip(st)}${ICON.chevron}
 			</button>
 			<div class="snap-panel" id="panel-${esc(s.sequence)}" role="region" aria-label="Version from ${esc(fmtShort(s.taken_at))}" ${open ? '' : 'hidden'}></div>
@@ -895,7 +1070,13 @@
 			: p.state !== 'confirmed' && p.ots_status === 'provisional'
 				? `Proven to exist by ${esc(fmtShort(p.anchored_at))}. ${esc(Status.otsProvisionalText(p, Date.now()))}`
 				: `Proven to exist by ${esc(fmtShort(p.anchored_at))}.`;
-		return `${list}<p class="anchor-line">${anchorLine}</p>
+		return `${list}
+			<div class="note-box">
+				<input class="note-input" type="text" maxlength="240" id="note-input-${esc(s.sequence)}" value="${esc(s.note || '')}" placeholder="Add a milestone note (e.g. Submitted v2 draft)…" aria-label="Version note" />
+				<button class="btn small" type="button" data-action="save-note" data-id="${esc(s.id)}" data-seq="${esc(s.sequence)}">Save note</button>
+				<button class="btn ghost small" type="button" data-action="toggle-pin" data-id="${esc(s.id)}" aria-pressed="${Boolean(s.pinned)}">${s.pinned ? '★ Pinned' : '☆ Pin'}</button>
+			</div>
+			<p class="anchor-line">${anchorLine}</p>
 			<div class="panel-actions">
 				<button class="btn" type="button" data-action="restore-open" data-id="${esc(s.id)}">Restore this version</button>
 				<button class="btn ghost" type="button" data-action="replay-at" data-seq="${esc(s.sequence)}">Open in replay</button>
@@ -953,11 +1134,28 @@
 			state.folders = list;
 			if (state.view === 'home') render();
 			await Promise.all(list.filter((f) => f.exists !== false).map(async (f) => {
-				try { state.cards[f.path] = { snaps: await call('list_snapshots', { path: f.path }) }; }
-				catch { state.cards[f.path] = { snaps: null }; }
-				try { infoOf(f.path).publish = (await call('folder_settings', { path: f.path })).publish ?? null; }
-				catch { /* stays as it was */ }
+				try {
+					const snaps = await call('list_snapshots', { path: f.path });
+					state.cards[f.path] = { ...(state.cards[f.path] || {}), snaps };
+					for (const s of snaps) {
+						if (s.proof?.state === 'confirmed' && s.proof.anchor_entry_id) {
+							state.notifiedConfirmed.add(s.proof.anchor_entry_id);
+						}
+					}
+				} catch { state.cards[f.path] = { ...(state.cards[f.path] || {}), snaps: null }; }
+				try {
+					const fsSet = await call('folder_settings', { path: f.path });
+					infoOf(f.path).publish = fsSet.publish ?? null;
+					infoOf(f.path).intervalHours = fsSet.proof_interval_hours ?? null;
+				} catch { /* stays as it was */ }
 			}));
+			for (const f of list) {
+				if (f.exists === false && !state.notifiedMissing.has(f.path)) {
+					state.notifiedMissing.add(f.path);
+					notifyCalm('Protected folder missing', `${f.name || baseName(f.path)} couldn’t be found at its usual path.`);
+				}
+			}
+			syncNativeShell();
 		} catch (err) {
 			state.folders = state.folders || [];
 			state.foldersError = err.message;
@@ -974,6 +1172,7 @@
 			path, name: known?.name || baseName(path), snaps: state.cards[path]?.snaps || null,
 			priorProofs: state.cards[path]?.priorProofs || null,
 			status: state.cards[path]?.snaps ? 'ready' : 'loading', error: null,
+			tlFilter: 'all', tlQuery: '',
 			shownDays: DAYS_PER_PAGE, expanded: null, changes: {}, notice: null, renderedSig: null
 		};
 		render(true);
@@ -997,6 +1196,13 @@
 	async function refreshSnaps(path) {
 		try {
 			const snaps = await call('list_snapshots', { path });
+			const newlyConfirmed = snaps.find((s) => s.proof?.state === 'confirmed' && s.proof.anchor_entry_id && !state.notifiedConfirmed.has(s.proof.anchor_entry_id));
+			for (const s of snaps) {
+				if (s.proof?.state === 'confirmed' && s.proof.anchor_entry_id) state.notifiedConfirmed.add(s.proof.anchor_entry_id);
+			}
+			if (newlyConfirmed) {
+				notifyCalm('Confirmed on Bitcoin', `${baseName(path)} (version #${newlyConfirmed.sequence}) is now confirmed on Bitcoin block #${newlyConfirmed.proof.btc_block ?? ''}.`);
+			}
 			state.cards[path] = { ...(state.cards[path] || {}), snaps };
 			const fv = state.folder;
 			if (fv?.path === path) { fv.snaps = snaps; fv.status = 'ready'; fv.error = null; }
@@ -1248,13 +1454,24 @@
 				if (offlineNow()) continue;
 				const info = infoOf(f.path);
 				const retryBlocked = info.problem?.step === 'timestamp' && now < info.problem.retryAt;
-				const due = Autosave.isDue(state.hours, state.anchorLast[f.path] || 0, now);
+				const due = Autosave.isDue(hoursFor(f.path), state.anchorLast[f.path] || 0, now);
 				if (due && !retryBlocked) await proveFolder(f.path);
 				else if (needsPublishing(f.path)) await publishFolder(f.path);
 			}
 		} finally {
 			ticking = false;
 		}
+	}
+
+	async function proveAllFolders() {
+		if (offlineNow()) { toast('Cannot prove while offline.'); return; }
+		const eligible = (state.folders || []).filter((f) => f.exists !== false && !proveNowOf(f.path).disabled);
+		if (!eligible.length) { toast('All folders are already up to date.'); return; }
+		toast(`Proving ${plural(eligible.length, 'folder')}…`);
+		for (const f of eligible) {
+			await proveFolder(f.path, { manual: false });
+		}
+		toast(`Finished proving ${plural(eligible.length, 'folder')}.`);
 	}
 
 	// ========================================================================
@@ -1330,16 +1547,19 @@
 	function dlg(title, body, foot) {
 		return `<div class="dlg"><h2 id="modal-title">${esc(title)}</h2>${body}${foot ? `<div class="dlg-foot">${foot}</div>` : ''}</div>`;
 	}
-	function showModal(html) {
+	function showModal(html, { wide = false, focus = true } = {}) {
 		const m = modal();
+		m.classList.toggle('modal-wide', Boolean(wide));
 		m.innerHTML = html;
 		if (!m.open) m.showModal();
-		(m.querySelector('[data-autofocus]') || m.querySelector('button, input, select'))?.focus();
+		if (focus) (m.querySelector('[data-autofocus]') || m.querySelector('button, input, select'))?.focus();
 	}
 	function closeModal() {
 		state.flow = null;
 		state.busyModal = false;
-		if (modal().open) modal().close();
+		const m = modal();
+		m.classList.remove('modal-wide');
+		if (m.open) m.close();
 	}
 
 	// ----- Publishing on / off ------------------------------------------------
@@ -1441,6 +1661,12 @@
 							: 'Shown only for published proofs';
 			rows.push(['Bitcoin', btcDetail]);
 		}
+		const exportActions = p.state !== 'saved'
+			? `<div class="drawer-actions">
+				<button class="btn" type="button" data-action="export-proof-bundle" data-id="${esc(s.id)}">Save proof file (.oake.zip)</button>
+				<button class="btn ghost" type="button" data-action="export-proof-cert" data-id="${esc(s.id)}">Export certificate (HTML)</button>
+			</div>`
+			: '';
 		$('drawer').innerHTML = `<div class="dlg">
 			${Whimsy.treeRingSealSvg(p.state)}
 			<button class="icon-btn close" type="button" data-action="close-drawer" aria-label="Close">${ICON.close}</button>
@@ -1448,6 +1674,7 @@
 			${chip(p.state)}
 			<p class="proof-sentence">${esc(proofSentence(s))}</p>
 			${explain}
+			${exportActions}
 			<details><summary>Technical details</summary>
 				<dl class="facts">${rows.map(([k, v, copy]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${copy ? `<button class="link" type="button" data-action="copy" data-text="${esc(copy)}">Copy</button>` : ''}</dd>`).join('')}</dl>
 			</details>
@@ -1510,7 +1737,7 @@
 			state.busyModal = false;
 			showModal(dlg('Version restored',
 				`${Whimsy.doneMarkSvg()}<p>${plural(f.result.files_restored, 'file')} restored to a new folder.</p><div class="pathbox">${esc(f.result.destination)}</div>`,
-				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+				`<button class="btn" type="button" data-action="reveal-path" data-path="${esc(f.result.destination)}">${isMac ? 'Show in Finder' : 'Show folder'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
 			Whimsy.burstLeaves(modal(), { count: 8, acorns: 1 });
 		} else {
 			state.busyModal = false;
@@ -1568,7 +1795,7 @@
 				`${Whimsy.doneMarkSvg()}<p>It holds ${plural(f.result.snapshots, 'version')} (${esc(bytesLabel(f.result.bytes))}) and the proofs that cover them.</p>
 				<div class="pathbox">${esc(f.result.path)}</div>
 				<p><strong>It never leaves your computer</strong> unless you send it yourself. OAKe doesn’t upload it anywhere.</p>`,
-				`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+				`<button class="btn" type="button" data-action="reveal-path" data-path="${esc(f.result.path)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
 			Whimsy.burstLeaves(modal(), { count: 8, acorns: 1 });
 		} else {
 			state.busyModal = false;
@@ -1596,15 +1823,25 @@
 
 	const isProofFile = (p) => /\.oake\.zip$/i.test(p);
 
-	async function verifyPath(path) {
+	async function verifyPath(path, originalFilePath = null) {
 		if (!isProofFile(path)) {
 			return openReplay('file', path);
 		}
-		const f = { kind: 'verify', step: 'running', name: baseName(path), proof: true, onlyProblems: false };
+		const f = {
+			kind: 'verify',
+			step: 'running',
+			name: baseName(path),
+			bundlePath: path,
+			originalFilePath: originalFilePath || null,
+			proof: true,
+			onlyProblems: false
+		};
 		state.flow = f;
 		showVerify();
 		try {
-			f.result = await call('verify_bundle', { bundle_path: path });
+			const args = { bundle_path: path };
+			if (originalFilePath) args.original_file_path = originalFilePath;
+			f.result = await call('verify_bundle', args);
 			f.step = 'done';
 		} catch (err) { f.error = err.message; f.step = 'error'; }
 		if (state.flow === f) showVerify();
@@ -1625,15 +1862,49 @@
 		const verdict = r.verdict || (r.valid ? 'verified' : 'failed');
 		// A file's own Bitcoin claim isn't checked here, so it is never shown as confirmed.
 		const text = {
-			verified: 'This proof checks out: its signature and timestamps are valid.',
+			verified: f.originalFilePath
+				? 'This file matches the proof, and its signature and timestamps are valid.'
+				: 'This proof checks out: its signature and timestamps are valid.',
 			incomplete: 'This proof is valid so far, but not every part of it could be checked.',
-			failed: 'This proof doesn’t check out.'
+			failed: f.originalFilePath && r.original_file_match === false
+				? 'This file does not match the proof.'
+				: 'This proof doesn’t check out.'
 		}[verdict];
 		const cls = { verified: '', incomplete: 'mid', failed: 'bad' }[verdict];
+		const tsaTokens = Array.isArray(r.tsa_tokens) ? r.tsa_tokens : [];
+		const verifiedTsas = tsaTokens.filter((t) => t.openssl_verified === true && t.digest_matches);
+		const isMyKey = Boolean(state.identity?.pubkey && r.user_pubkey && state.identity.pubkey === r.user_pubkey);
+		const fileMatchBox = f.originalFilePath
+			? `<div class="verify-file-box">
+				<strong>Checked against file:</strong> ${esc(baseName(f.originalFilePath))}
+				<div class="small muted">${r.original_file_match === true ? 'Exact cryptographic match.' : r.original_file_match === false ? 'Mismatch — the file differs from what this proof covers.' : 'File checked.'}</div>
+				<div style="margin-top:8px"><button class="btn small" type="button" data-action="verify-pick-original">Check another file…</button></div>
+			</div>`
+			: (r.canonicalization !== 'manifest/v1'
+				? `<div class="verify-file-box">
+					<div class="small muted">Want to confirm this proof covers a specific file (such as a PDF, Word doc, or notebook)?</div>
+					<div style="margin-top:8px"><button class="btn small" type="button" data-action="verify-pick-original">Check against a file…</button></div>
+				</div>`
+				: '');
+		const detailRows = [];
+		if (r.entry_id) detailRows.push(['Proof id', r.entry_id, r.entry_id]);
+		if (r.artifact_hash) detailRows.push(['Fingerprint', r.artifact_hash, r.artifact_hash]);
+		if (r.canonicalization) detailRows.push(['Format', r.canonicalization]);
+		if (r.user_pubkey) detailRows.push(['Signing key', `${r.user_pubkey}${isMyKey ? ' (Your key)' : ''}`, r.user_pubkey]);
+		if (r.stamp_binding || r.stamp) detailRows.push(['Timestamp binding', r.stamp_binding || r.stamp]);
+		detailRows.push(['Timestamp services', `${verifiedTsas.length} of ${tsaTokens.length} verified`]);
+		if (r.ots_present) detailRows.push(['Bitcoin anchor', 'Present in bundle (not verified offline)']);
+		const detailsHtml = detailRows.length
+			? `<details style="margin-top:12px"><summary>Technical details</summary>
+				<dl class="facts">${detailRows.map(([k, v, copy]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${copy ? `<button class="link" type="button" data-action="copy" data-text="${esc(copy)}">Copy</button>` : ''}</dd>`).join('')}</dl>
+			</details>`
+			: '';
 		showModal(dlg(f.name,
 			`<p class="verdict ${cls}" role="status">${esc(text)}</p>
 			<ul class="vlist"><li>${verdict === 'failed' ? `<span class="vmark bad">${ICON.cross}</span>` : `<span class="vmark">${ICON.check}</span>`}
-			<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>`, close));
+			<div class="grow">Proof${r.client_ts ? `, made ${esc(fmtShort(r.client_ts))}` : ''}</div>${verdict === 'verified' ? chip('timestamped') : ''}</li></ul>
+			${fileMatchBox}
+			${detailsHtml}`, close));
 		if (verdict === 'verified') {
 			Whimsy.ringRipple(modal());
 			Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
@@ -1716,6 +1987,7 @@
 				lastRehashNote: null,
 				fileFilter: 'changed',
 				inspectorMode: 'diff',
+				compareSeq: null,
 				stateCache: {},
 				fileCache: {},
 				selectedFile: null
@@ -1836,10 +2108,25 @@
 		const total = rp.frames.length;
 		if (!frame) return `<p class="muted">No saved versions in this replay.</p>`;
 		const pState = replayProofState(rp, frame);
+		const compareOpts = rp.frames
+			.filter((x) => x.sequence !== frame.sequence)
+			.map((x) => `<option value="${esc(x.sequence)}" ${rp.compareSeq === x.sequence ? 'selected' : ''}>Version #${esc(x.sequence)}${x.taken_at ? ` (${esc(fmtShort(x.taken_at))})` : ''}</option>`)
+			.join('');
+		const compareHtml = total > 1
+			? `<div class="rp-compare-bar"><label for="rp-compare">Compare against</label>
+				<select class="inline-select" id="rp-compare">
+					<option value="" ${rp.compareSeq == null ? 'selected' : ''}>Previous version</option>
+					${compareOpts}
+				</select>
+			</div>`
+			: '';
 		return `<div class="rp-frame-info">
-				<span class="rp-frame-num">Version ${esc(frame.sequence)} of ${esc(total)}</span>
+				<span class="rp-frame-num">Version #${esc(frame.sequence)} (${esc(rp.index + 1)} of ${esc(total)})</span>
+				${frame.pinned ? `<span class="snap-pin" title="Pinned">★</span>` : ''}
 				${frame.taken_at ? `<span class="rp-frame-time">${esc(fmtShort(frame.taken_at))}</span>` : ''}
 				<span class="rp-frame-delta">${esc(summarizeFrame(frame))} · ${esc(bytesLabel(frame.total_bytes))}</span>
+				${frame.note ? `<span class="snap-note-badge">${esc(frame.note)}</span>` : ''}
+				${compareHtml}
 			</div>
 			<div>${frame.ok ? chip(pState) : `<span class="chip chip-problem">${ICON.cross}Failed check</span>`}</div>`;
 	}
@@ -1858,7 +2145,13 @@
 					? `<span class="rp-check ok">${ICON.check}Proven (${esc(plural(p.tsa_count || 1, 'timestamp service'))})</span>`
 					: `<span class="rp-check">Saved (not proven yet)</span>`;
 		const chainLabel = frame.chain_ok
-			? (rp.index === 0 && frame.sequence === 1 ? 'Chain start' : rp.index > 0 ? `Linked to Version ${rp.frames[rp.index - 1].sequence}` : 'Chain intact')
+			? (rp.index === 0 && frame.sequence === 1
+				? 'Chain start'
+				: frame.pruned_before > 0
+					? `Chain intact (${plural(frame.pruned_before, 'pruned save')} bridged)`
+					: rp.index > 0
+						? `Linked to Version ${rp.frames[rp.index - 1].sequence}`
+						: 'Chain intact')
 			: 'Chain broken';
 		const detailRows = [
 			['Recorded fingerprint', frame.recorded_manifest_hash, frame.recorded_manifest_hash],
@@ -1893,10 +2186,14 @@
 			</details>`;
 	}
 
+	function replayStateCacheKey(rp, sequence) {
+		return `${sequence}|${rp.compareSeq ?? 'prev'}`;
+	}
+
 	function replayFilesPaneHtml(rp) {
 		const frame = rp.frames[rp.index];
 		if (!frame) return '';
-		const entry = rp.stateCache[frame.sequence];
+		const entry = rp.stateCache[replayStateCacheKey(rp, frame.sequence)];
 		if (!entry || entry.status === 'loading') {
 			return `<div class="rp-pane-head"><span class="small muted">Files</span></div>
 				<div class="rp-empty-pane" aria-busy="true">Rehashing files for Version ${esc(frame.sequence)}…</div>`;
@@ -1940,7 +2237,7 @@
 			return `<div class="rp-pane-head"><span class="small muted">File inspector</span></div>
 				<div class="rp-empty-pane">Choose a file on the left to inspect its changes, content, and recomputed SHA-256 hash.</div>`;
 		}
-		const cacheKey = `${frame.sequence}:${rp.selectedFile}`;
+		const cacheKey = `${frame.sequence}|${rp.compareSeq ?? 'prev'}:${rp.selectedFile}`;
 		const item = rp.fileCache[cacheKey];
 		if (!item || item.status === 'loading') {
 			return `<div class="rp-pane-head"><span class="rp-inspector-path">${esc(rp.selectedFile)}</span></div>
@@ -1991,10 +2288,13 @@
 					<span class="pill">${esc(statusLabels[d.status] || d.status)}</span>
 					${!d.is_binary && (d.additions || d.deletions) ? `<span class="rp-diff-stats"><span class="rp-stat-add">+${esc(d.additions)}</span><span class="rp-stat-del">−${esc(d.deletions)}</span></span>` : ''}
 				</div>
-				${!d.is_binary && d.status !== 'removed' ? `<div class="rp-tabs" role="tablist" aria-label="View mode">
-					<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="diff" aria-selected="${mode === 'diff'}">Changes</button>
-					<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="content" aria-selected="${mode === 'content'}">Full file</button>
-				</div>` : ''}
+				<div class="rp-inspector-actions">
+					${d.status !== 'removed' && frame.ok ? `<button class="btn small" type="button" data-action="replay-restore-file" data-file="${esc(d.path)}">Restore this file…</button>` : ''}
+					${!d.is_binary && d.status !== 'removed' ? `<div class="rp-tabs" role="tablist" aria-label="View mode">
+						<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="diff" aria-selected="${mode === 'diff'}">Changes</button>
+						<button class="rp-tab" role="tab" type="button" data-action="replay-mode" data-mode="content" aria-selected="${mode === 'content'}">Full file</button>
+					</div>` : ''}
+				</div>
 			</div>
 			${hashBar}
 			${d.truncated ? `<div class="rp-skipped">Showing the first 256 KB of this file. The SHA-256 above was computed over the entire file.</div>` : ''}
@@ -2056,21 +2356,24 @@
 	async function loadReplayState(sequence, { force = false } = {}) {
 		const rp = state.replay;
 		if (!rp) return;
-		const existing = rp.stateCache[sequence];
+		const cacheKey = replayStateCacheKey(rp, sequence);
+		const existing = rp.stateCache[cacheKey];
 		if (!force && existing && existing.status === 'ready') {
 			rp.selectedFile = pickBestFile(rp, existing.data.files || []);
 			refreshReplaySections();
 			if (rp.selectedFile) loadReplayFileDiff(sequence, rp.selectedFile);
 			return;
 		}
-		rp.stateCache[sequence] = { status: 'loading' };
+		rp.stateCache[cacheKey] = { status: 'loading' };
 		refreshReplaySections();
 		try {
-			const data = await call('replay_state', { session_id: rp.sessionId, sequence });
+			const args = { session_id: rp.sessionId, sequence };
+			if (rp.compareSeq != null) args.compare_sequence = rp.compareSeq;
+			const data = await call('replay_state', args);
 			if (state.replay !== rp) return;
-			rp.stateCache[sequence] = { status: 'ready', data };
+			rp.stateCache[cacheKey] = { status: 'ready', data };
 			const idx = rp.frames.findIndex((f) => f.sequence === sequence);
-			if (idx >= 0 && data.frame) rp.frames[idx] = data.frame;
+			if (idx >= 0 && data.frame && rp.compareSeq == null) rp.frames[idx] = data.frame;
 			if (rp.frames[rp.index]?.sequence === sequence) {
 				rp.selectedFile = pickBestFile(rp, data.files || []);
 				if (rp.fileFilter === 'changed' && !(data.files || []).some((f) => f.status !== 'unchanged' || !f.ok)) {
@@ -2081,7 +2384,7 @@
 			}
 		} catch (err) {
 			if (state.replay !== rp) return;
-			rp.stateCache[sequence] = { status: 'error', error: err.message };
+			rp.stateCache[cacheKey] = { status: 'error', error: err.message };
 			refreshReplaySections();
 		}
 	}
@@ -2089,7 +2392,7 @@
 	async function loadReplayFileDiff(sequence, filePath, { force = false } = {}) {
 		const rp = state.replay;
 		if (!rp || !filePath) return;
-		const key = `${sequence}:${filePath}`;
+		const key = `${sequence}|${rp.compareSeq ?? 'prev'}:${filePath}`;
 		const existing = rp.fileCache[key];
 		if (!force && existing && existing.status === 'ready') {
 			const inspEl = $('rp-inspector');
@@ -2100,7 +2403,9 @@
 		const inspEl = $('rp-inspector');
 		if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(rp);
 		try {
-			const data = await call('replay_file_diff', { session_id: rp.sessionId, sequence, file_path: filePath });
+			const args = { session_id: rp.sessionId, sequence, file_path: filePath };
+			if (rp.compareSeq != null) args.compare_sequence = rp.compareSeq;
+			const data = await call('replay_file_diff', args);
 			if (state.replay !== rp) return;
 			rp.fileCache[key] = { status: 'ready', data };
 		} catch (err) {
@@ -2113,12 +2418,37 @@
 		}
 	}
 
+	async function startReplayRestoreFile(filePath) {
+		const rp = state.replay;
+		if (!rp || !filePath) return;
+		const frame = rp.frames[rp.index];
+		if (!frame || !frame.ok) return;
+		stopReplayPlay();
+		const dest = await pickSavePath(`Save ${baseName(filePath)}`, baseName(filePath), []);
+		if (!dest) return;
+		try {
+			const res = await call('replay_restore_file', {
+				session_id: rp.sessionId,
+				sequence: frame.sequence,
+				file_path: filePath,
+				destination_file: dest
+			});
+			showModal(dlg('File restored',
+				`${Whimsy.doneMarkSvg()}<p><strong>${esc(baseName(filePath))}</strong> from version #${esc(frame.sequence)} was verified and saved.</p><div class="pathbox">${esc(res.destination)}</div>`,
+				`<button class="btn" type="button" data-action="reveal-path" data-path="${esc(res.destination)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+			Whimsy.burstLeaves(modal(), { count: 6, acorns: 1 });
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
 	function selectReplayIndex(nextIdx, { keepPlaying = false } = {}) {
 		const rp = state.replay;
 		if (!rp || !rp.frames.length) return;
 		if (!keepPlaying) stopReplayPlay();
 		const clamped = Math.max(0, Math.min(rp.frames.length - 1, Number(nextIdx) || 0));
 		rp.index = clamped;
+		if (rp.compareSeq === rp.frames[clamped].sequence) rp.compareSeq = null;
 		refreshReplaySections();
 		loadReplayState(rp.frames[clamped].sequence);
 	}
@@ -2329,10 +2659,26 @@
 	}
 
 	function openMissingDialog(folder) {
-		state.flow = { kind: 'missing', path: folder.path };
+		state.flow = { kind: 'missing', path: folder.path, name: folder.name || baseName(folder.path) };
 		showModal(dlg('Can’t find this folder',
-			`<p><strong>${esc(folder.name || baseName(folder.path))}</strong> isn’t at its usual place. It may have been moved or renamed. Move it back to see its versions again, or stop protecting it.</p><div class="pathbox">${esc(folder.path)}</div>`,
-			`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run" data-autofocus>Stop protecting</button>`));
+			`<p><strong>${esc(folder.name || baseName(folder.path))}</strong> isn’t at its usual place. If you moved or renamed it, locate it to keep all its versions and proofs connected.</p><div class="pathbox">${esc(folder.path)}</div>`,
+			`<button class="btn" type="button" data-action="close-modal">Close</button><button class="btn danger" type="button" data-action="stop-run">Stop protecting</button><button class="btn primary" type="button" data-action="relink-pick" data-autofocus>Locate moved folder…</button>`));
+	}
+
+	async function relinkMissingFolder() {
+		const f = state.flow;
+		if (!f || f.kind !== 'missing') return;
+		const nextPath = await pickFolder(`Locate moved folder “${f.name}”`);
+		if (!nextPath) return;
+		try {
+			const res = await call('relink_workspace', { old_path: f.path, new_path: nextPath });
+			closeModal();
+			toast(`Relinked ${res.name || baseName(res.path)}. History and settings kept.`);
+			await loadFolders();
+			openFolder(res.path);
+		} catch (err) {
+			toast(err.message, 'error');
+		}
 	}
 
 	function closeSpotlight() {
@@ -2353,7 +2699,7 @@
 			<div class="spotlight-bar">
 				${ICON.search}
 				<input class="spotlight-input" id="spotlight-input" type="text" autocomplete="off" spellcheck="false"
-					placeholder="Search added folders by name, path, or status…"
+					placeholder="Search folders and settings…"
 					role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="spotlight-list" />
 				<button class="spotlight-clear" id="spotlight-clear" type="button" data-action="spotlight-clear" aria-label="Clear search" hidden>${ICON.close}</button>
 				<kbd class="kbd" aria-hidden="true">Esc</kbd>
@@ -2374,6 +2720,21 @@
 		if (state.folders === null) loadFolders();
 	}
 
+	function settingsIconFor(section) {
+		const map = {
+			appearance: ICON.palette,
+			schedule: ICON.clock,
+			publishing: ICON.globe,
+			background: ICON.bell,
+			key: ICON.key,
+			'key-handover': ICON.key,
+			storage: ICON.disk,
+			updates: ICON.update,
+			shortcuts: ICON.keyboard
+		};
+		return map[section] || ICON.gear;
+	}
+
 	function renderSpotlightResults() {
 		const sp = $('spotlight');
 		const body = $('spotlight-body');
@@ -2383,9 +2744,10 @@
 		if (!sp?.open || !body) return;
 
 		const query = state.spotlight.query;
+		const trimmed = query.trim();
 		if (clearBtn) clearBtn.hidden = !query.length;
 
-		if (state.folders === null) {
+		if (state.folders === null && !trimmed) {
 			state.spotlight.results = [];
 			body.innerHTML = `<div class="spotlight-empty" aria-busy="true"><p>Loading your folders…</p></div>`;
 			if (countEl) countEl.textContent = '';
@@ -2393,72 +2755,106 @@
 			return;
 		}
 
-		const total = state.folders.length;
-		if (total === 0) {
-			state.spotlight.results = [];
-			body.innerHTML = `<div class="spotlight-empty">
-				<strong>No folders added yet</strong>
-				<p>Add a folder to OAKe and it will show up here for instant search.</p>
-				<button class="btn primary" type="button" data-action="spotlight-add">Add a folder</button>
-			</div>`;
-			if (countEl) countEl.textContent = '0 folders';
-			if (input) input.removeAttribute('aria-activedescendant');
-			return;
-		}
-
-		const results = Search.searchFolders(state.folders, query, {
+		const folderList = state.folders || [];
+		const folderMatches = Search.searchFolders(folderList, query, {
 			getStatusText: (f) => {
 				const st = statusOf(f.path);
 				return [st.text, st.sub].filter(Boolean).join(' ');
 			}
 		});
-		state.spotlight.results = results;
-		if (state.spotlight.activeIndex >= results.length) state.spotlight.activeIndex = 0;
+		const allSettingMatches = Search.searchSettings(Search.SETTINGS_CATALOG, query);
+		const settingMatches = trimmed
+			? allSettingMatches.slice(0, 8)
+			: allSettingMatches.filter((m) => ['appearance', 'schedule', 'tray', 'signing-key', 'storage', 'updates'].includes(m.item.id));
+
+		const combined = [
+			...folderMatches.map((m) => ({ kind: 'folder', ...m })),
+			...settingMatches.map((m) => ({ kind: 'setting', ...m }))
+		];
+		state.spotlight.results = combined;
+		if (state.spotlight.activeIndex >= combined.length) state.spotlight.activeIndex = 0;
 		if (state.spotlight.activeIndex < 0) state.spotlight.activeIndex = 0;
 
-		const trimmed = query.trim();
-		if (!results.length) {
+		if (!combined.length) {
 			body.innerHTML = `<div class="spotlight-empty">
-				<strong>No folders match “${esc(trimmed)}”</strong>
-				<p>Try part of a folder name, path, or status like “Bitcoin” or “private”.</p>
+				<strong>No folders or settings match “${esc(trimmed)}”</strong>
+				<p>Try a folder name, a status like “Bitcoin” or “private”, or a setting like “theme”, “storage”, or “key”.</p>
 				<button class="btn" type="button" data-action="spotlight-clear">Clear search</button>
 			</div>`;
-			if (countEl) countEl.textContent = `0 of ${plural(total, 'folder')}`;
+			if (countEl) countEl.textContent = '0 matches';
 			if (input) input.removeAttribute('aria-activedescendant');
 			return;
 		}
 
-		const heading = trimmed
-			? `${plural(results.length, 'matching folder')}`
-			: `Added folders (${total})`;
-		const rows = results.map((item, idx) => {
-			const f = item.folder;
-			const missing = f.exists === false;
-			const active = idx === state.spotlight.activeIndex;
-			const stage = Whimsy.stageOf({ exists: f.exists, snaps: snapsOf(f.path) });
-			const busy = state.busy.has(f.path) || Boolean(infoOf(f.path).phase);
-			const st = statusOf(f.path);
-			const nameHtml = renderHighlight(item.name, item.nameRanges);
-			const pathHtml = renderHighlight(f.path, item.pathRanges);
-			return `<li><button class="spotlight-item${missing ? ' missing' : ''}" id="sp-opt-${idx}" role="option" type="button"
-				data-action="spotlight-pick" data-idx="${idx}" aria-selected="${active}">
-				<span class="spotlight-oak">${Whimsy.stageOakSvg(stage, { busy })}</span>
-				<span class="spotlight-text">
-					<span class="spotlight-name">${nameHtml}</span>
-					<span class="spotlight-path">${pathHtml}</span>
-					${st.text ? `<span class="spotlight-sub">${esc(st.text)}</span>` : ''}
-				</span>
-				<span class="spotlight-end">
-					${spotlightChipHtml(f)}
-					<kbd class="kbd spotlight-enter" aria-hidden="true">↵</kbd>
-				</span>
-			</button></li>`;
-		}).join('');
+		let runningIdx = 0;
+		let html = '';
 
-		body.innerHTML = `<div class="spotlight-meta">${esc(heading)}</div>
-			<ul class="spotlight-list" id="spotlight-list" role="listbox" aria-label="Added folders">${rows}</ul>`;
+		if (folderMatches.length) {
+			const fHead = trimmed
+				? `Folders (${folderMatches.length})`
+				: `Added folders (${folderList.length})`;
+			const fRows = folderMatches.map((item) => {
+				const idx = runningIdx++;
+				const f = item.folder;
+				const missing = f.exists === false;
+				const active = idx === state.spotlight.activeIndex;
+				const stage = Whimsy.stageOf({ exists: f.exists, snaps: snapsOf(f.path) });
+				const busy = state.busy.has(f.path) || Boolean(infoOf(f.path).phase);
+				const st = statusOf(f.path);
+				const nameHtml = renderHighlight(item.name, item.nameRanges);
+				const pathHtml = renderHighlight(f.path, item.pathRanges);
+				return `<li><button class="spotlight-item${missing ? ' missing' : ''}" id="sp-opt-${idx}" role="option" type="button"
+					data-action="spotlight-pick" data-idx="${idx}" aria-selected="${active}">
+					<span class="spotlight-oak">${Whimsy.stageOakSvg(stage, { busy })}</span>
+					<span class="spotlight-text">
+						<span class="spotlight-name">${nameHtml}</span>
+						<span class="spotlight-path">${pathHtml}</span>
+						${st.text ? `<span class="spotlight-sub">${esc(st.text)}</span>` : ''}
+					</span>
+					<span class="spotlight-end">
+						${spotlightChipHtml(f)}
+						<kbd class="kbd spotlight-enter" aria-hidden="true">↵</kbd>
+					</span>
+				</button></li>`;
+			}).join('');
+			html += `<div class="spotlight-section-head">${esc(fHead)}</div><ul class="spotlight-list">${fRows}</ul>`;
+		} else if (!trimmed && folderList.length === 0) {
+			html += `<div class="spotlight-section-head">Folders</div>
+				<div class="spotlight-empty" style="padding:16px">
+					<p style="margin:0 0 8px">No folders added yet.</p>
+					<button class="btn small primary" type="button" data-action="spotlight-add">Add a folder</button>
+				</div>`;
+		}
+
+		if (settingMatches.length) {
+			const sHead = trimmed ? `Settings (${settingMatches.length})` : 'Settings';
+			const sRows = settingMatches.map((m) => {
+				const idx = runningIdx++;
+				const active = idx === state.spotlight.activeIndex;
+				const titleHtml = renderHighlight(m.item.title, m.titleRanges);
+				const descHtml = renderHighlight(m.item.description, m.descRanges);
+				return `<li><button class="spotlight-item spotlight-setting" id="sp-opt-${idx}" role="option" type="button"
+					data-action="spotlight-pick" data-idx="${idx}" aria-selected="${active}">
+					<span class="spotlight-settings-icon" aria-hidden="true">${settingsIconFor(m.item.section)}</span>
+					<span class="spotlight-text">
+						<span class="spotlight-name">${titleHtml}</span>
+						<span class="spotlight-sub">${descHtml}</span>
+					</span>
+					<span class="spotlight-end">
+						<span class="pill">${esc(m.item.sectionLabel)}</span>
+						<kbd class="kbd spotlight-enter" aria-hidden="true">↵</kbd>
+					</span>
+				</button></li>`;
+			}).join('');
+			html += `<div class="spotlight-section-head">${esc(sHead)}</div><ul class="spotlight-list">${sRows}</ul>`;
+		}
+
+		body.innerHTML = `<div id="spotlight-list" role="listbox" aria-label="Folders and settings">${html}</div>`;
 		if (countEl) {
-			countEl.textContent = trimmed ? `${results.length} of ${plural(total, 'folder')}` : plural(total, 'folder');
+			const parts = [];
+			if (folderMatches.length) parts.push(plural(folderMatches.length, 'folder'));
+			if (settingMatches.length) parts.push(plural(settingMatches.length, 'setting'));
+			countEl.textContent = parts.join(' · ');
 		}
 		if (input) input.setAttribute('aria-activedescendant', `sp-opt-${state.spotlight.activeIndex}`);
 	}
@@ -2482,8 +2878,16 @@
 	function pickSpotlightItem(idx = state.spotlight.activeIndex) {
 		const item = state.spotlight.results[idx];
 		if (!item) return;
-		const folder = item.folder;
 		closeSpotlight();
+		if (item.kind === 'setting') {
+			if (item.item.section === 'key-handover') {
+				openKeyHandoverModal({ fromSettings: true });
+			} else {
+				showSettings(item.item.section);
+			}
+			return;
+		}
+		const folder = item.folder;
 		disposeReplaySession();
 		if (folder.exists === false) {
 			openMissingDialog(folder);
@@ -2492,29 +2896,861 @@
 		openFolder(folder.path);
 	}
 
-	// ----- Settings -----------------------------------------------------------
+	// ----- Storage footprint & safe pruning ----------------------------------
 
-	function showSettings() {
+	function storageBarHtml(info) {
+		const total = Math.max(1, info.total_bytes || 0);
+		const pct = (v) => Math.max(v > 0 ? 1.5 : 0, Math.round((v / total) * 1000) / 10);
+		const segs = [
+			['history', info.git_pack_bytes, `Packed history (${bytesLabel(info.git_pack_bytes)})`],
+			['loose', info.git_loose_bytes, `Unpacked objects (${bytesLabel(info.git_loose_bytes)})`],
+			['manifests', info.manifests_bytes + info.metadata_bytes, `Manifests & metadata (${bytesLabel(info.manifests_bytes + info.metadata_bytes)})`],
+			['proofs', info.proofs_bytes, `Proof bundles (${bytesLabel(info.proofs_bytes)})`]
+		];
+		return `<div class="storage-bar" role="img" aria-label="Storage breakdown">${segs
+			.filter(([, v]) => v > 0)
+			.map(([cls, v, title]) => `<span class="storage-seg storage-seg-${cls}" style="width:${pct(v)}%" title="${esc(title)}"></span>`)
+			.join('')}</div>
+			<div class="storage-legend">${segs
+				.map(([cls, , label]) => `<span class="storage-legend-item"><span class="storage-swatch storage-seg-${cls}"></span>${esc(label)}</span>`)
+				.join('')}</div>`;
+	}
+
+	async function openStorageModal(path, { fromSettings = false } = {}) {
+		const name = baseName(path);
+		state.flow = { kind: 'storage', path, name, fromSettings, policy: 'keep_30_days', info: null, preview: null, loading: true, busy: false, result: null };
+		showStorageModal();
+		try {
+			const [info, preview] = await Promise.all([
+				call('folder_storage_info', { path }),
+				call('preview_prune_storage', { path, policy: 'keep_30_days' })
+			]);
+			if (state.flow?.kind !== 'storage' || state.flow.path !== path) return;
+			state.flow.info = info;
+			state.flow.preview = preview;
+			state.flow.loading = false;
+			showStorageModal();
+		} catch (err) {
+			if (state.flow?.kind !== 'storage') return;
+			state.flow.loading = false;
+			state.flow.error = err.message;
+			showStorageModal();
+		}
+	}
+
+	async function updateStoragePolicy(policy) {
+		const f = state.flow;
+		if (!f || f.kind !== 'storage' || f.busy) return;
+		f.policy = policy;
+		f.preview = null;
+		showStorageModal();
+		try {
+			const preview = await call('preview_prune_storage', { path: f.path, policy });
+			if (state.flow === f && f.policy === policy) {
+				f.preview = preview;
+				showStorageModal();
+			}
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function runStorageAction(policy) {
+		const f = state.flow;
+		if (!f || f.kind !== 'storage' || f.busy) return;
+		f.busy = true;
+		state.busyModal = true;
+		showStorageModal();
+		try {
+			const res = policy === 'compact_only'
+				? await call('compact_folder_storage', { path: f.path })
+				: await call('prune_folder_storage', { path: f.path, policy });
+			const [info, preview] = await Promise.all([
+				call('folder_storage_info', { path: f.path }),
+				call('preview_prune_storage', { path: f.path, policy: f.policy })
+			]);
+			f.busy = false;
+			state.busyModal = false;
+			f.result = res;
+			f.info = info;
+			f.preview = preview;
+			if (state.folder?.path === f.path) await refreshSnaps(f.path);
+			showStorageModal();
+			Whimsy.burstLeaves(modal(), { count: 7, acorns: 1 });
+		} catch (err) {
+			f.busy = false;
+			state.busyModal = false;
+			toast(err.message, 'error');
+			showStorageModal();
+		}
+	}
+
+	function showStorageModal() {
+		const f = state.flow;
+		if (!f || f.kind !== 'storage') return;
+		const wide = Boolean(f.fromSettings);
+		const backBtn = f.fromSettings
+			? `<button class="settings-back" type="button" data-action="settings-section" data-section="storage">${ICON.back}Back to Storage</button>`
+			: '';
+		if (f.loading) {
+			return showModal(`<div class="dlg">${backBtn}<h2 id="modal-title">Storage for ${esc(f.name)}</h2>
+				<div class="progress" role="progressbar" aria-label="Measuring storage"><span></span></div><p>Measuring snapshots, packfiles, manifests, and proof bundles…</p>
+				<div class="dlg-foot"><button class="btn" type="button" data-action="close-modal">Close</button></div></div>`, { wide });
+		}
+		if (f.error) {
+			return showModal(`<div class="dlg">${backBtn}<h2 id="modal-title">Storage for ${esc(f.name)}</h2>
+				<p role="alert">${esc(f.error)}</p>
+				<div class="dlg-foot"><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Close</button></div></div>`, { wide });
+		}
+		if (f.busy) {
+			return showModal(dlg('Compacting & verifying…',
+				`<div class="progress" role="progressbar" aria-label="Compacting"><span></span></div>
+				<p>Repacking history into a delta-compressed packfile and rehashing every kept version against its manifest before swapping.</p>`,
+				''), { wide });
+		}
+		const info = f.info;
+		const pv = f.preview;
+		const resultNotice = f.result
+			? `<div class="notice"><div class="grow"><strong>Done &amp; verified.</strong> Reclaimed <strong>${esc(bytesLabel(f.result.bytes_reclaimed))}</strong> (${esc(bytesLabel(f.result.bytes_before))} → ${esc(bytesLabel(f.result.bytes_after))}). Kept ${esc(plural(f.result.kept_snapshots, 'version'))} (${esc(f.result.proven_kept)} proven, ${esc(f.result.pinned_kept)} pinned)${f.result.pruned_snapshots ? `, safely pruned ${esc(f.result.pruned_snapshots)} unproven saves` : ''}.</div></div>`
+			: '';
+		const policies = [
+			['keep_30_days', 'Keep last 30 days + all proven & pinned', info.prunable_keep_30_days],
+			['keep_7_days', 'Keep last 7 days + all proven & pinned', info.prunable_keep_7_days],
+			['proven_only', 'Keep proven, pinned & latest only', info.prunable_proven_only]
+		];
+		const previewHtml = pv
+			? (() => {
+				const maxB = Math.max(1, pv.current_bytes || 1);
+				const afterPct = Math.max(2, Math.min(100, Math.round(((pv.estimated_after_bytes || 0) / maxB) * 1000) / 10));
+				return `<div class="prune-preview">
+					<strong>Dry-run preview</strong>
+					<div class="storage-reclaim-viz" role="img" aria-label="Estimated size before and after pruning">
+						<div class="storage-reclaim-row"><span>Now</span><div class="storage-reclaim-track"><div class="storage-reclaim-fill-before" style="width:100%"></div></div><span style="text-align:right;font-family:var(--mono)">${esc(bytesLabel(pv.current_bytes))}</span></div>
+						<div class="storage-reclaim-row"><span>After</span><div class="storage-reclaim-track"><div class="storage-reclaim-fill-after" style="width:${afterPct}%"></div></div><span style="text-align:right;font-family:var(--mono)">${esc(bytesLabel(pv.estimated_after_bytes))}</span></div>
+					</div>
+					<div class="prune-preview-grid">
+						<div>Versions kept: <strong>${esc(pv.kept_snapshots)}</strong></div>
+						<div>Unproven saves pruned: <strong>${esc(pv.pruned_snapshots)}</strong></div>
+						<div>Proven protected: <strong>${esc(pv.proven_kept)}</strong></div>
+						<div>Pinned/noted protected: <strong>${esc(pv.pinned_kept)}</strong></div>
+						<div>Hash-chain bridges kept: <strong>${esc(pv.bridge_manifests_preserved)}</strong></div>
+						<div>Est. space reclaimed: <strong>~${esc(bytesLabel(pv.estimated_reclaim_bytes))}</strong></div>
+					</div>
+				</div>`;
+			})()
+			: `<p class="small muted">Calculating preview…</p>`;
+		const canPrune = Boolean(pv && (pv.pruned_snapshots > 0 || pv.can_compact_loose));
+		const innerBody = `${backBtn}<h2 id="modal-title">Storage &amp; safe pruning — ${esc(f.name)}</h2>
+			${resultNotice}
+			<div class="storage-hero">
+				<div><div class="small muted">Total footprint</div><div class="storage-total">${esc(bytesLabel(info.total_bytes))}</div></div>
+				<div class="small muted">${esc(plural(info.snapshot_count, 'version'))}${info.bridge_manifest_count ? ` · ${esc(plural(info.bridge_manifest_count, 'bridge manifest'))}` : ''}</div>
+			</div>
+			${storageBarHtml(info)}
+			<div class="storage-stats">
+				<div class="storage-stat"><strong>${esc(info.proven_count)}</strong><span>Proven (kept)</span></div>
+				<div class="storage-stat"><strong>${esc(info.pinned_count)}</strong><span>Pinned / noted</span></div>
+				<div class="storage-stat"><strong>${esc(info.unproven_count)}</strong><span>Unproven saves</span></div>
+				<div class="storage-stat"><strong>${esc(info.git_loose_objects)}</strong><span>Loose objects</span></div>
+			</div>
+			<div class="prune-guarantee">
+				<strong>Cryptographic safety guarantee:</strong> Every proven version, pinned or noted milestone, the latest version, and all <code>.oake.zip</code> proof files are never deleted. Tiny hash-chain bridges stay on disk so replays verify end-to-end, and every kept version is rehashed before swapping.
+			</div>
+			<div class="prune-card">
+				<h3>1. Lossless compaction</h3>
+				<p class="small muted" style="margin:0 0 10px">Pack ${esc(info.git_loose_objects)} loose objects (${esc(bytesLabel(info.git_loose_bytes))}) into a delta-compressed packfile without removing any version.</p>
+				<button class="btn" type="button" data-action="storage-compact" ${info.git_loose_objects === 0 ? 'disabled' : ''}>Compact losslessly${info.estimated_compact_reclaim_bytes > 0 ? ` (~${esc(bytesLabel(info.estimated_compact_reclaim_bytes))})` : ''}</button>
+			</div>
+			<div class="prune-card">
+				<h3>2. Safely prune old unproven saves</h3>
+				<fieldset style="margin:6px 0 0"><legend class="small muted">Retention policy</legend>
+					${policies.map(([val, label, count]) => `<label class="opt"><input type="radio" name="prune-policy" value="${esc(val)}" ${f.policy === val ? 'checked' : ''}> <span>${esc(label)} <span class="small muted">(${esc(count)} prunable)</span></span></label>`).join('')}
+				</fieldset>
+				${previewHtml}
+				<div style="margin-top:10px">
+					<button class="btn primary" type="button" data-action="storage-prune" ${canPrune ? '' : 'disabled'}>Compact &amp; safely prune</button>
+				</div>
+			</div>`;
+		if (f.fromSettings) {
+			showModal(settingsShellHtml('storage', '', innerBody, `<button class="btn ghost" type="button" data-action="settings-section" data-section="storage">Back to Storage</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`), { wide: true });
+		} else {
+			showModal(`<div class="dlg">${innerBody}<div class="dlg-foot"><button class="btn" type="button" data-action="close-modal" data-autofocus>Done</button></div></div>`, { wide: false });
+		}
+	}
+
+	// ----- Per-folder proof schedule -----------------------------------------
+
+	function openIntervalModal() {
+		const fv = state.folder;
+		if (!fv) return;
+		const current = infoOf(fv.path).intervalHours;
+		const opts = [
+			['default', `Use global setting (${intervalLabel(state.hours)})`],
+			['1', 'Every hour'],
+			['6', 'Every 6 hours'],
+			['12', 'Every 12 hours'],
+			['24', 'Every day'],
+			['0', 'Manual only (never automatic)']
+		];
+		const sel = current == null ? 'default' : String(current);
+		state.flow = { kind: 'interval', path: fv.path };
+		showModal(dlg(`Proof schedule for ${fv.name}`,
+			`<p>Choose how often OAKe proves new versions of this folder.</p>
+			<fieldset><legend>Schedule</legend>
+				${opts.map(([val, label]) => `<label class="opt"><input type="radio" name="folder-interval" value="${esc(val)}" ${sel === val ? 'checked' : ''}> ${esc(label)}</label>`).join('')}
+			</fieldset>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="interval-save" data-autofocus>Save schedule</button>`));
+	}
+
+	async function saveFolderInterval() {
+		const f = state.flow;
+		if (!f || f.kind !== 'interval') return;
+		const checked = modal().querySelector('input[name="folder-interval"]:checked')?.value;
+		const hours = !checked || checked === 'default' ? null : Number(checked);
+		try {
+			const res = await call('set_folder_interval', { path: f.path, hours });
+			infoOf(f.path).intervalHours = res.proof_interval_hours ?? null;
+			closeModal();
+			if (state.view === 'folder' && state.folder?.path === f.path) renderFolder();
+			toast(hours == null ? 'Folder uses the global proof schedule.' : `Proof schedule set to ${intervalLabel(hours).toLowerCase()}.`);
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	// ----- Excluded files (.oakeignore) --------------------------------------
+
+	async function openIgnoreModal() {
+		const fv = state.folder;
+		if (!fv) return;
+		state.flow = { kind: 'ignore', path: fv.path, name: fv.name };
+		showModal(dlg(`Excluded files — ${fv.name}`, `<div class="progress" role="progressbar"><span></span></div><p>Reading ignore rules…</p>`, ''));
+		try {
+			const info = await call('get_folder_ignore_rules', { path: fv.path });
+			if (state.flow?.kind !== 'ignore') return;
+			state.flow.info = info;
+			showIgnoreModal(info);
+		} catch (err) {
+			closeModal();
+			toast(err.message, 'error');
+		}
+	}
+
+	function showIgnoreModal(info) {
+		const f = state.flow;
+		if (!f || f.kind !== 'ignore') return;
+		const samplesHtml = info.sample_ignored_paths?.length
+			? `<details style="margin-top:10px"><summary>Currently excluded (${esc(info.ignored_count)} items skipped · ${esc(info.tracked_count)} tracked)</summary>
+				<ul class="ignore-samples">${info.sample_ignored_paths.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>
+			</details>`
+			: `<p class="small muted">Currently tracking ${esc(plural(info.tracked_count, 'file'))} (${esc(info.ignored_count)} excluded).</p>`;
+		showModal(dlg(`Excluded files — ${f.name}`,
+			`<p class="small muted">Add one pattern per line in <code>.oakeignore</code> to skip large datasets, scratch folders, or temporary files. Prefix a pattern with <code>!</code> to force-include a file.</p>
+			<label class="opt"><input type="checkbox" id="ignore-gitignore" ${info.respect_gitignore ? 'checked' : ''}> <span>Respect this folder’s <code>.gitignore</code> rules${info.has_gitignore ? '' : ' (no .gitignore present yet)'}</span></label>
+			<div class="field" style="margin-top:10px">
+				<label for="ignore-text">Custom rules (<code>.oakeignore</code>)</label>
+				<textarea class="ignore-editor" id="ignore-text" spellcheck="false" placeholder="# Examples:\nraw-data/\n*.parquet\n!important.csv">${esc(info.oakeignore_content || '')}</textarea>
+			</div>
+			<details><summary>Built-in defaults always skipped (unless negated with !)</summary>
+				<div class="ignore-pills">${[...(info.default_ignored_dirs || []).map((d) => `${d}/`), ...(info.default_ignored_files || [])].map((x) => `<span class="ignore-pill">${esc(x)}</span>`).join('')}</div>
+			</details>
+			${samplesHtml}`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="ignore-save" data-autofocus>Save rules</button>`));
+	}
+
+	async function saveIgnoreRules() {
+		const f = state.flow;
+		if (!f || f.kind !== 'ignore') return;
+		const content = $('ignore-text')?.value ?? '';
+		const respect = Boolean($('ignore-gitignore')?.checked);
+		try {
+			const updated = await call('save_folder_ignore_rules', { path: f.path, oakeignore_content: content, respect_gitignore: respect });
+			closeModal();
+			toast(`Saved excluded file rules (${updated.tracked_count} tracked, ${updated.ignored_count} skipped).`);
+			saveQuiet(f.path);
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	// ----- Version notes, pins & proof exports -------------------------------
+
+	async function saveSnapshotNote(id, seq) {
+		if (!state.folder) return;
+		const input = $(`note-input-${seq}`);
+		const note = input ? input.value : '';
+		try {
+			const updated = await call('set_snapshot_meta', { path: state.folder.path, snapshot_id: id, note });
+			const idx = state.folder.snaps.findIndex((x) => x.id === id);
+			if (idx >= 0) state.folder.snaps[idx] = updated;
+			renderTimeline(true);
+			toast(updated.note ? 'Note saved (version protected from pruning).' : 'Note cleared.');
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function toggleSnapshotPin(id) {
+		if (!state.folder) return;
+		const cur = state.folder.snaps.find((x) => x.id === id);
+		if (!cur) return;
+		try {
+			const updated = await call('set_snapshot_meta', { path: state.folder.path, snapshot_id: id, pinned: !cur.pinned });
+			const idx = state.folder.snaps.findIndex((x) => x.id === id);
+			if (idx >= 0) state.folder.snaps[idx] = updated;
+			renderTimeline(true);
+			toast(updated.pinned ? 'Version pinned (protected from pruning).' : 'Version unpinned.');
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function exportProofBundle(id) {
+		const fv = state.folder;
+		const s = fv?.snaps?.find((x) => x.id === id);
+		if (!s) return;
+		const entryId = s.proof?.anchor_entry_id || `version-${s.sequence}`;
+		const dest = await pickSavePath('Save proof file', `${safeName(fv.name)}-${safeName(entryId)}.oake.zip`, [{ name: 'OAKe proof bundle', extensions: ['zip'] }]);
+		if (!dest) return;
+		try {
+			const saved = await call('export_proof_bundle', { path: fv.path, snapshot_id: id, destination_file: dest });
+			if ($('drawer').open) $('drawer').close();
+			showModal(dlg('Proof file saved',
+				`${Whimsy.doneMarkSvg()}<p>Saved the standalone <code>.oake.zip</code> proof file. It contains only fingerprints and timestamps—never your source files.</p><div class="pathbox">${esc(saved)}</div>`,
+				`<button class="btn" type="button" data-action="reveal-path" data-path="${esc(saved)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function exportProofCertificate(id) {
+		const fv = state.folder;
+		const s = fv?.snaps?.find((x) => x.id === id);
+		if (!s) return;
+		const dest = await pickSavePath('Save provenance certificate', `${safeName(fv.name)}-v${s.sequence}-certificate.html`, [{ name: 'HTML certificate', extensions: ['html'] }]);
+		if (!dest) return;
+		try {
+			const saved = await call('export_proof_certificate', { path: fv.path, snapshot_id: id, destination_file: dest });
+			if ($('drawer').open) $('drawer').close();
+			showModal(dlg('Provenance certificate saved',
+				`${Whimsy.doneMarkSvg()}<p>Saved a printable HTML Provenance Certificate. Open it in any browser to view or print to PDF.</p><div class="pathbox">${esc(saved)}</div>`,
+				`<button class="btn" type="button" data-action="reveal-path" data-path="${esc(saved)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	// ----- Key backup & guided key handover ----------------------------------
+
+	async function runKeyBackup() {
+		const dest = await pickSavePath('Back up your signing key', 'oake-id_ed25519-backup.json', [{ name: 'JSON key file', extensions: ['json'] }]);
+		if (!dest) return;
+		try {
+			const saved = await call('export_key_backup', { destination_file: dest });
+			const body = `<button class="settings-back" type="button" data-action="settings-section" data-section="key">${ICON.back}Back to Signing Key</button>
+				<h2 id="modal-title">Signing key backed up</h2>
+				${Whimsy.doneMarkSvg()}<p>Saved a private copy of your Ed25519 signing key with owner-only permissions. Store it somewhere safe and never share it publicly.</p><div class="pathbox">${esc(saved)}</div>`;
+			const foot = `<button class="btn" type="button" data-action="reveal-path" data-path="${esc(saved)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`;
+			showModal(settingsShellHtml('key', '', body, foot), { wide: true });
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	function openKeyHandoverModal({ fromSettings = true } = {}) {
+		state.flow = { kind: 'handover', fromSettings, dir: null, createIfMissing: true, publish: false };
+		showKeyHandoverModal();
+	}
+
+	function showKeyHandoverModal() {
+		const f = state.flow;
+		if (!f || f.kind !== 'handover') return;
+		const backBtn = f.fromSettings
+			? `<button class="settings-back" type="button" data-action="settings-section" data-section="key">${ICON.back}Back to Signing Key</button>`
+			: '';
+		const body = `${backBtn}<div class="settings-subhead"><h2 id="modal-title">Hand over to a new signing key</h2>
+			<p>Moving to a new computer or rotating your key? Both keys sign a timestamped handover (<code>OAKe-succession/v1</code>).</p></div>
+			<div class="field">
+				<span>Folder for the new key</span>
+				${f.dir ? `<div class="pathbox">${esc(f.dir)}</div>` : ''}
+				<div><button class="btn" type="button" data-action="handover-pick">${f.dir ? 'Choose another folder…' : 'Choose folder…'}</button></div>
+			</div>
+			<label class="opt"><input type="checkbox" id="handover-create" ${f.createIfMissing ? 'checked' : ''}> Create a fresh key in that folder if none exists yet</label>
+			<label class="opt"><input type="checkbox" id="handover-publish" ${f.publish ? 'checked' : ''}> Publish handover record to the public ledger</label>`;
+		const foot = `<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="handover-run" ${f.dir ? '' : 'disabled'}>Create signed handover</button>`;
+		if (f.fromSettings) {
+			showModal(settingsShellHtml('key', '', body, foot), { wide: true });
+		} else {
+			showModal(`<div class="dlg">${body}<div class="dlg-foot">${foot}</div></div>`, { wide: false });
+		}
+	}
+
+	async function runKeyHandover() {
+		const f = state.flow;
+		if (!f || f.kind !== 'handover' || !f.dir) return;
+		const wide = Boolean(f.fromSettings);
+		const backBtn = f.fromSettings
+			? `<button class="settings-back" type="button" data-action="settings-section" data-section="key">${ICON.back}Back to Signing Key</button>`
+			: '';
+		const createIfMissing = Boolean($('handover-create')?.checked);
+		const publish = Boolean($('handover-publish')?.checked);
+		state.busyModal = true;
+		showModal(dlg('Creating key handover…', `<div class="progress" role="progressbar"><span></span></div><p>Signing with both keys and requesting timestamps…</p>`, ''), { wide });
+		try {
+			const res = await call('rotate_key_desktop', {
+				successor_dir: f.dir,
+				create_if_missing: createIfMissing,
+				offline: offlineNow(),
+				publish: publish && !offlineNow()
+			});
+			state.busyModal = false;
+			showModal(`<div class="dlg">${backBtn}<h2 id="modal-title">Key handover created</h2>
+				${Whimsy.doneMarkSvg()}<p>Both keys signed the handover${res.tsa_count ? ` and ${plural(res.tsa_count, 'timestamp service')} stamped it` : ''}.</p>
+				<dl class="facts">
+					<dt>From key</dt><dd>${esc(res.from_pubkey)}</dd>
+					<dt>To key</dt><dd>${esc(res.to_pubkey)}</dd>
+					<dt>Handover bundle</dt><dd>${esc(res.bundle_path)}</dd>
+				</dl>
+				<div class="dlg-foot"><button class="btn" type="button" data-action="reveal-path" data-path="${esc(res.bundle_path)}">${isMac ? 'Show in Finder' : 'Show file'}</button><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button></div></div>`, { wide });
+		} catch (err) {
+			state.busyModal = false;
+			showModal(`<div class="dlg">${backBtn}<h2 id="modal-title">Couldn’t create key handover</h2><p role="alert">${esc(err.message)}</p>
+				<div class="dlg-foot"><button class="btn primary" type="button" data-action="close-modal" data-autofocus>Close</button></div></div>`, { wide });
+		}
+	}
+
+	function shortcutsGridHtml() {
+		const mod = isMac ? '⌘' : 'Ctrl';
+		const backKey = isMac ? '⌘ [' : 'Alt ←';
+		return `<div class="kbd-grid">
+			<kbd class="kbd">${esc(mod)} K</kbd><span>Search folders and settings</span>
+			<kbd class="kbd">/</kbd><span>Quick search folders and settings</span>
+			<kbd class="kbd">${esc(mod)} ,</kbd><span>Open Settings</span>
+			<kbd class="kbd">${esc(backKey)}</kbd><span>Go back from folder, replay, or settings submenu</span>
+			<kbd class="kbd">Space</kbd><span>Play / pause in Replay</span>
+			<kbd class="kbd">← / →</kbd><span>Previous / next version in Replay</span>
+			<kbd class="kbd">Home / End</kbd><span>First / last version in Replay</span>
+			<kbd class="kbd">?</kbd><span>Show keyboard shortcuts</span>
+		</div>`;
+	}
+
+	function showShortcutsModal() {
+		showSettings('shortcuts');
+	}
+
+	// ----- Settings (wide menu with live search & submenus with back button) --
+
+	function settingsCategories() {
+		const themeMeta = Themes.themeById(Themes.getResolvedTheme());
+		const themePref = Themes.getPreference();
+		const themeSummary = `${themePref === 'system' ? `System (${themeMeta.name})` : themeMeta.name} · Animations ${Whimsy.isEnabled() ? 'on' : 'off'}`;
+		const scheduleSummary = `${intervalLabel(state.hours)}${state.offline ? ' · Offline mode on' : ''}`;
+		const publishSummary = state.publishDefault ? 'Publish new folders by default' : 'Keep new folders private by default';
+		const bgParts = [];
+		bgParts.push(state.desktopPrefs.keep_in_tray ? (isMac ? 'Menu bar on' : 'Tray on') : 'Close quits');
+		if (state.autostart) bgParts.push('Starts at sign-in');
+		bgParts.push(state.desktopPrefs.notifications_enabled ? 'Notifications on' : 'Notifications off');
+		const keySummary = state.identity?.short_fingerprint
+			? `Key ${state.identity.short_fingerprint} · Backup & handover`
+			: 'Public key fingerprint, backup & handover';
+		const storageSummary = state.storageOverview
+			? `${bytesLabel(state.storageOverview.total_bytes)} across ${plural((state.storageOverview.folders || []).length, 'folder')}`
+			: 'Disk usage, lossless compaction & safe pruning';
+		return [
+			{ id: 'appearance', title: 'Appearance & Animations', sub: themeSummary },
+			{ id: 'schedule', title: 'Proof Schedule & Offline', sub: scheduleSummary },
+			{ id: 'publishing', title: 'Publishing', sub: publishSummary },
+			{ id: 'background', title: 'Background & Notifications', sub: bgParts.join(' · ') },
+			{ id: 'key', title: 'Signing Key & Handover', sub: keySummary },
+			{ id: 'storage', title: 'Storage & Safe Pruning', sub: storageSummary },
+			{ id: 'updates', title: 'Updates', sub: 'Check for and install signed releases' },
+			{ id: 'shortcuts', title: 'Keyboard Shortcuts', sub: 'Navigation and Replay hotkeys' }
+		];
+	}
+
+	function settingsHomeBodyHtml(query) {
+		const trimmed = String(query || '').trim();
+		if (trimmed) {
+			const matches = Search.searchSettings(Search.SETTINGS_CATALOG, trimmed);
+			if (!matches.length) {
+				return `<div class="settings-empty">
+					<strong>No settings match “${esc(trimmed)}”</strong>
+					<p>Try searching for “theme”, “schedule”, “offline”, “tray”, “key”, “storage”, “prune”, or “updates”.</p>
+					<button class="btn small" type="button" data-action="settings-search-clear">Clear search</button>
+				</div>`;
+			}
+			return `<ul class="settings-results" role="list">${matches.map((m) => `<li>
+				<button class="settings-result-btn" type="button" data-action="settings-section" data-section="${esc(m.item.section)}">
+					<span class="settings-cat-icon" aria-hidden="true">${settingsIconFor(m.item.section)}</span>
+					<span class="settings-result-main">
+						<span class="settings-result-title">${renderHighlight(m.item.title, m.titleRanges)}</span>
+						<span class="settings-result-desc">${renderHighlight(m.item.description, m.descRanges)}</span>
+					</span>
+					<span class="pill">${esc(m.item.sectionLabel)}</span>
+					<span class="settings-cat-chev" aria-hidden="true">${ICON.chevron}</span>
+				</button>
+			</li>`).join('')}</ul>`;
+		}
+		const cats = settingsCategories();
+		return `<div class="settings-nav-grid" role="list">${cats.map((c) => `
+			<button class="settings-cat" type="button" data-action="settings-section" data-section="${esc(c.id)}">
+				<span class="settings-cat-icon" aria-hidden="true">${settingsIconFor(c.id)}</span>
+				<span class="settings-cat-text">
+					<span class="settings-cat-title">${esc(c.title)}</span>
+					<span class="settings-cat-sub">${esc(c.sub)}</span>
+				</span>
+				<span class="settings-cat-chev" aria-hidden="true">${ICON.chevron}</span>
+			</button>`).join('')}</div>`;
+	}
+
+	function settingsSubmenuContent(section) {
 		const labels = { 1: 'Every hour', 6: 'Every 6 hours', 12: 'Every 12 hours', 24: 'Every day', 0: 'Off' };
 		const order = [1, 6, 12, 24, 0];
-		state.flow = { kind: 'settings' };
-		showModal(dlg('Settings',
-			`${themeSettingsSectionHtml()}
-			<fieldset><legend>How often to prove new versions</legend>${order.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
-			<p class="small muted">A version is proven to exist by the time of the next proof, so more frequent proofs are more precise. Only a fingerprint of the folder is sent to the timestamp services, never your files.</p>
-			<fieldset><legend>Publishing</legend>
-				<label class="opt"><input type="checkbox" id="set-publish-default" ${state.publishDefault ? 'checked' : ''}> <span>Publish proofs of new folders by default<br><span class="small muted">You can still choose for each folder when you add it.</span></span></label>
-			</fieldset>
-			<label class="opt"><input type="checkbox" id="set-offline" ${state.offline ? 'checked' : ''}> <span>Offline mode<br><span class="small muted">Never connect to the internet. Versions are still saved and proven later.</span></span></label>
-			<label class="opt"><input type="checkbox" id="set-whimsy" ${Whimsy.isEnabled() ? 'checked' : ''}> <span>Oak animations<br><span class="small muted">Swaying oaks, drifting autumn leaves, and motion cues.</span></span></label>
-			<fieldset><legend>Updates</legend>
-				<p id="update-status" role="status">Not checked yet.</p>
-				<pre class="update-notes small" id="update-notes" hidden></pre>
-				<div><button class="btn" type="button" id="btn-check-update" data-action="check-update">Check for updates</button>
-				<button class="btn primary" type="button" id="btn-install-update" data-action="install-update" hidden>Install and restart</button></div>
-				<p class="small muted">Checking contacts GitHub. Nothing is checked or installed unless you ask.</p>
-			</fieldset>`,
-			`<button class="btn primary" type="button" data-action="close-modal" data-autofocus>Done</button>`));
+		switch (section) {
+			case 'appearance':
+				return {
+					title: 'Appearance & Animations',
+					subtitle: 'Choose a color palette and control motion effects.',
+					body: `${themeSettingsSectionHtml()}
+						<fieldset><legend>Animations</legend>
+							<label class="opt"><input type="checkbox" id="set-whimsy" ${Whimsy.isEnabled() ? 'checked' : ''}> <span>Oak animations<br><span class="small muted">Swaying oaks, drifting autumn leaves, and motion cues.</span></span></label>
+						</fieldset>`
+				};
+			case 'schedule':
+				return {
+					title: 'Proof Schedule & Offline',
+					subtitle: 'Control how often OAKe proves new versions and whether it connects online.',
+					body: `<fieldset><legend>How often to prove new versions</legend>${order.map((h) => `<label class="opt"><input type="radio" name="hours" value="${h}" ${state.hours === h ? 'checked' : ''}> ${labels[h]}</label>`).join('')}</fieldset>
+						<p class="small muted">A version is proven to exist by the time of the next proof, so more frequent proofs are more precise. You can also override the schedule per folder from its menu.</p>
+						<fieldset><legend>Network</legend>
+							<label class="opt"><input type="checkbox" id="set-offline" ${state.offline ? 'checked' : ''}> <span>Offline mode<br><span class="small muted">Never connect to the internet. Versions are still saved and proven later.</span></span></label>
+						</fieldset>`
+				};
+			case 'publishing':
+				return {
+					title: 'Publishing',
+					subtitle: 'Choose the default public-record behavior for newly protected folders.',
+					body: `<fieldset><legend>Default for new folders</legend>
+							<label class="opt"><input type="checkbox" id="set-publish-default" ${state.publishDefault ? 'checked' : ''}> <span>Publish proofs of new folders by default<br><span class="small muted">You can still choose for each folder when you add it.</span></span></label>
+						</fieldset>
+						<p class="small muted">${esc(PUBLIC_SENTENCE)}</p>`
+				};
+			case 'background':
+				return {
+					title: 'Background & Notifications',
+					subtitle: 'Keep OAKe watching folders quietly even when the main window is closed.',
+					body: `<fieldset><legend>Background protection</legend>
+							<label class="opt"><input type="checkbox" id="set-keep-tray" ${state.desktopPrefs.keep_in_tray ? 'checked' : ''}> <span>Keep protecting in the ${isMac ? 'menu bar' : 'system tray'} when the window is closed<br><span class="small muted">OAKe stays running quietly in the background to watch folders and prove on schedule.</span></span></label>
+							<label class="opt"><input type="checkbox" id="set-autostart" ${state.autostart ? 'checked' : ''}> <span>Start OAKe when I sign in<br><span class="small muted">Launches quietly in the background after you log in.</span></span></label>
+						</fieldset>
+						<fieldset><legend>Notifications</legend>
+							<label class="opt"><input type="checkbox" id="set-notifications" ${state.desktopPrefs.notifications_enabled ? 'checked' : ''}> <span>Calm desktop notifications<br><span class="small muted">Only for key events like Bitcoin confirmations, missing folders, or repeated timestamp errors.</span></span></label>
+						</fieldset>`
+				};
+			case 'key':
+				return {
+					title: 'Signing Key & Handover',
+					subtitle: 'Manage your local Ed25519 signing identity, private backups, and key handover.',
+					body: `<div id="settings-identity"><p class="small muted">Loading signing key…</p></div>`
+				};
+			case 'storage':
+				return {
+					title: 'Storage & Safe Pruning',
+					subtitle: 'Inspect disk usage across protected folders, compact history, or safely prune unproven saves.',
+					body: `<div id="settings-storage"><p class="small muted">Measuring local history size…</p></div>`
+				};
+			case 'updates':
+				return {
+					title: 'Updates',
+					subtitle: 'Checking contacts GitHub. Nothing is checked or installed unless you ask.',
+					body: `<fieldset><legend>Application updates</legend>
+							<p id="update-status" role="status">Not checked yet.</p>
+							<pre class="update-notes small" id="update-notes" hidden></pre>
+							<div><button class="btn" type="button" id="btn-check-update" data-action="check-update">Check for updates</button>
+							<button class="btn primary" type="button" id="btn-install-update" data-action="install-update" hidden>Install and restart</button></div>
+						</fieldset>`
+				};
+			case 'shortcuts':
+				return {
+					title: 'Keyboard Shortcuts',
+					subtitle: 'Quick navigation across folders, Replay, and Settings.',
+					body: shortcutsGridHtml()
+				};
+			default:
+				return null;
+		}
+	}
+
+	function renderSettingsIdentity(id) {
+		const host = $('settings-identity');
+		if (!host) return;
+		host.innerHTML = `<div class="key-card">
+			<div class="small muted">Public key fingerprint (${esc(id.short_fingerprint)})</div>
+			<div class="key-fp">${esc(id.pubkey)}</div>
+			<div class="small muted" style="margin-top:4px">Stored at ${esc(id.key_path)}</div>
+			<div class="key-actions">
+				<button class="btn small" type="button" data-action="copy" data-text="${esc(id.pubkey)}">Copy public key</button>
+				<button class="btn small" type="button" data-action="key-backup">Back up key…</button>
+				<button class="btn ghost small" type="button" data-action="key-handover">Hand over to new key…</button>
+				<button class="btn ghost small" type="button" data-action="reveal-path" data-path="${esc(id.key_path)}">${isMac ? 'Show in Finder' : 'Show key file'}</button>
+			</div>
+		</div>`;
+	}
+
+	function storageDonutSvg(segments, totalBytes) {
+		const r = 56;
+		const c = 2 * Math.PI * r;
+		const total = Math.max(1, totalBytes || 0);
+		let offset = 0;
+		const arcs = segments
+			.filter((s) => s.bytes > 0)
+			.map((s) => {
+				const frac = s.bytes / total;
+				const len = Math.max(2, frac * c);
+				const dash = `${len.toFixed(2)} ${(c - len).toFixed(2)}`;
+				const el = `<circle class="storage-donut-seg" cx="74" cy="74" r="${r}" stroke="${s.color}" stroke-dasharray="${dash}" stroke-dashoffset="${(-offset).toFixed(2)}"><title>${esc(s.label)}: ${esc(bytesLabel(s.bytes))} (${Math.round(frac * 100)}%)</title></circle>`;
+				offset += len;
+				return el;
+			})
+			.join('');
+		return `<div class="storage-donut-wrap" role="img" aria-label="Storage breakdown chart totaling ${esc(bytesLabel(totalBytes))}">
+			<svg class="storage-donut-svg" viewBox="0 0 148 148" aria-hidden="true">
+				<circle class="storage-donut-track" cx="74" cy="74" r="${r}" />
+				${arcs}
+			</svg>
+			<div class="storage-donut-center">
+				<span class="storage-donut-total">${esc(bytesLabel(totalBytes))}</span>
+				<span class="storage-donut-label">Total used</span>
+			</div>
+		</div>`;
+	}
+
+	function renderSettingsStorage(ov) {
+		const host = $('settings-storage');
+		if (!host) return;
+		const folders = ov.folders || [];
+		const looseBytes = folders.reduce((sum, f) => sum + (f.git_loose_bytes || 0), 0);
+		const packedBytes = Math.max(0, (ov.git_bytes || 0) - looseBytes);
+		const manifestMetaBytes = (ov.manifests_bytes || 0) + (ov.metadata_bytes || 0);
+		const proofsBytes = ov.proofs_bytes || 0;
+		const total = ov.total_bytes || 0;
+		const denom = Math.max(1, total);
+
+		const segments = [
+			{ cls: 'history', label: 'Packed history', bytes: packedBytes, color: 'var(--oak-sage)' },
+			{ cls: 'loose', label: 'Unpacked objects', bytes: looseBytes, color: 'var(--oak-gold)' },
+			{ cls: 'manifests', label: 'Manifests & metadata', bytes: manifestMetaBytes, color: 'var(--accent)' },
+			{ cls: 'proofs', label: 'Proof bundles', bytes: proofsBytes, color: 'var(--oak-bark)' }
+		];
+
+		const breakdownRows = segments.map((s) => {
+			const pct = total > 0 ? Math.round((s.bytes / denom) * 1000) / 10 : 0;
+			return `<li class="storage-breakdown-row">
+				<div class="storage-breakdown-head">
+					<span class="storage-breakdown-name"><span class="storage-swatch storage-seg-${s.cls}"></span>${esc(s.label)}</span>
+					<span class="storage-breakdown-val">${esc(bytesLabel(s.bytes))} (${esc(pct)}%)</span>
+				</div>
+				<div class="storage-mini-track"><div class="storage-mini-fill storage-seg-${s.cls}" style="width:${pct}%"></div></div>
+			</li>`;
+		}).join('');
+
+		const maxFolderBytes = Math.max(1, ...folders.map((f) => f.total_bytes || 0));
+		const folderRows = folders.map((f) => {
+			const relWidth = f.total_bytes > 0 ? Math.max(4, Math.round((f.total_bytes / maxFolderBytes) * 1000) / 10) : 0;
+			const sharePct = total > 0 ? Math.round((f.total_bytes / denom) * 100) : 0;
+			const fDenom = Math.max(1, f.total_bytes || 1);
+			const fSegs = [
+				['history', f.git_pack_bytes || 0],
+				['loose', f.git_loose_bytes || 0],
+				['manifests', (f.manifests_bytes || 0) + (f.metadata_bytes || 0)],
+				['proofs', f.proofs_bytes || 0]
+			].filter(([, v]) => v > 0).map(([cls, v]) => `<span class="storage-seg storage-seg-${cls}" style="width:${(v / fDenom) * 100}%"></span>`).join('');
+			return `<li class="storage-folder-viz">
+				<div class="storage-folder-viz-top">
+					<div class="storage-folder-meta">
+						<div class="storage-folder-name">${esc(f.name)}</div>
+						<div class="storage-folder-sub">${esc(bytesLabel(f.total_bytes))} · ${esc(plural(f.snapshot_count, 'version'))} (${esc(f.proven_count)} proven)${f.prunable_proven_only ? ` · ${esc(f.prunable_proven_only)} prunable` : ''}</div>
+					</div>
+					<button class="btn small" type="button" data-action="storage-open" data-from-settings="true" data-path="${esc(f.path)}" ${f.exists ? '' : 'disabled'}>Manage &amp; prune…</button>
+				</div>
+				<div class="storage-folder-viz-bar-wrap">
+					<div class="storage-folder-viz-track" role="img" aria-label="${esc(f.name)} uses ${esc(bytesLabel(f.total_bytes))} (${esc(sharePct)}% of total)">
+						<div class="storage-folder-viz-fill" style="width:${relWidth}%">${fSegs}</div>
+					</div>
+					<span class="storage-folder-viz-pct">${esc(sharePct)}%</span>
+				</div>
+			</li>`;
+		}).join('');
+
+		host.innerHTML = `<div class="storage-stats" style="margin-top:0">
+				<div class="storage-stat"><strong>${esc(bytesLabel(total))}</strong><span>Total footprint</span></div>
+				<div class="storage-stat"><strong>${esc(ov.total_snapshots)}</strong><span>Total versions</span></div>
+				<div class="storage-stat"><strong>${esc(ov.total_proven)}</strong><span>Proven (protected)</span></div>
+				<div class="storage-stat"><strong>${esc(ov.total_prunable_proven_only)}</strong><span>Prunable saves</span></div>
+			</div>
+			<div class="storage-viz-card">
+				${storageDonutSvg(segments, total)}
+				<ul class="storage-breakdown-list">${breakdownRows}</ul>
+			</div>
+			<h3 style="margin:14px 0 4px;font:600 14px/1.3 var(--head)">Size by folder</h3>
+			${folderRows ? `<ul class="storage-folder-viz-list">${folderRows}</ul>` : '<p class="small muted">No folders protected yet.</p>'}`;
+	}
+
+	function settingsSidebarNavHtml(activeSection, query) {
+		const trimmed = String(query || '').trim();
+		const cats = settingsCategories();
+		const navItems = [
+			{ id: 'home', title: 'All Settings', badge: '' },
+			...cats.map((c) => ({
+				id: c.id,
+				title: c.title,
+				badge: c.id === 'storage' && state.storageOverview ? bytesLabel(state.storageOverview.total_bytes) : ''
+			}))
+		];
+		if (!trimmed) {
+			return navItems.map((item) => {
+				const active = activeSection === item.id;
+				return `<button class="settings-nav-item" type="button" data-action="settings-section" data-section="${esc(item.id)}" ${active ? 'aria-current="page"' : ''}>
+					<span class="settings-nav-ico" aria-hidden="true">${item.id === 'home' ? ICON.gear : settingsIconFor(item.id)}</span>
+					<span class="settings-nav-label">${esc(item.title)}</span>
+					${item.badge ? `<span class="settings-nav-badge">${esc(item.badge)}</span>` : ''}
+				</button>`;
+			}).join('');
+		}
+		const matches = Search.searchSettings(Search.SETTINGS_CATALOG, trimmed);
+		if (!matches.length) {
+			return `<div class="settings-empty" style="padding:14px 8px">
+				<p>No matches for “${esc(trimmed)}”.</p>
+				<button class="btn small" type="button" data-action="settings-search-clear">Clear</button>
+			</div>`;
+		}
+		return matches.map((m) => {
+			const active = activeSection === m.item.section;
+			return `<button class="settings-nav-item" type="button" data-action="settings-section" data-section="${esc(m.item.section)}" ${active ? 'aria-current="page"' : ''}>
+				<span class="settings-nav-ico" aria-hidden="true">${settingsIconFor(m.item.section)}</span>
+				<span class="settings-nav-label">${renderHighlight(m.item.title, m.titleRanges)}</span>
+			</button>`;
+		}).join('');
+	}
+
+	function settingsShellHtml(activeSection, query, paneBodyHtml, footHtml) {
+		const q = String(query || '');
+		return `<div class="settings-layout">
+			<aside class="settings-sidebar" aria-label="Settings menu">
+				<div class="settings-sidebar-head">
+					<h2 id="settings-sidebar-title">Settings</h2>
+				</div>
+				<div class="settings-search-wrap">
+					${ICON.search}
+					<input class="settings-search-input" id="settings-search" type="search" autocomplete="off" spellcheck="false"
+						value="${esc(q)}" placeholder="Search settings…" aria-label="Search settings" />
+					<button class="settings-search-clear" id="settings-search-clear" type="button" data-action="settings-search-clear" aria-label="Clear search" ${q ? '' : 'hidden'}>${ICON.close}</button>
+				</div>
+				<nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
+					${settingsSidebarNavHtml(activeSection, q)}
+				</nav>
+			</aside>
+			<section class="settings-pane" aria-labelledby="modal-title">
+				<div class="settings-pane-scroll" id="settings-pane-scroll">${paneBodyHtml}</div>
+				<div class="settings-pane-foot" id="settings-pane-foot">${footHtml}</div>
+			</section>
+		</div>`;
+	}
+
+	function settingsRightPaneHtml(section, query) {
+		const trimmed = String(query || '').trim();
+		if (section === 'home') {
+			return `<div class="settings-subhead">
+					<h2 id="modal-title">${trimmed ? `Search results for “${esc(trimmed)}”` : 'All Settings'}</h2>
+					<p>${trimmed ? 'Pick a matching setting below to jump straight to its options.' : 'Choose any category from the sidebar or below to configure OAKe Desktop.'}</p>
+				</div>
+				<div id="settings-home-body">${settingsHomeBodyHtml(trimmed)}</div>`;
+		}
+		const sub = settingsSubmenuContent(section);
+		if (!sub) return settingsRightPaneHtml('home', query);
+		return `<button class="settings-back" type="button" data-action="settings-back">${ICON.back}Back to Settings</button>
+			<div class="settings-subhead">
+				<h2 id="modal-title">${esc(sub.title)}</h2>
+				<p>${esc(sub.subtitle)}</p>
+			</div>
+			${sub.body}`;
+	}
+
+	function hydrateSettingsSection(section) {
+		if (!state.identity) {
+			call('get_identity').then((id) => {
+				state.identity = id;
+				if (state.flow?.kind === 'settings') {
+					if (state.flow.section === 'key') renderSettingsIdentity(id);
+					if (state.flow.section === 'home' && !state.flow.query) {
+						const hb = $('settings-home-body');
+						if (hb) hb.innerHTML = settingsHomeBodyHtml('');
+					}
+				}
+			}).catch(() => {
+				if (state.flow?.kind === 'settings' && state.flow.section === 'key' && !state.identity) {
+					const host = $('settings-identity');
+					if (host) host.innerHTML = `<p class="small muted">Couldn’t load signing key details.</p>`;
+				}
+			});
+		} else if (section === 'key') {
+			renderSettingsIdentity(state.identity);
+		}
+
+		if (section === 'storage' && state.storageOverview) {
+			renderSettingsStorage(state.storageOverview);
+		}
+		call('all_storage_info').then((ov) => {
+			state.storageOverview = ov;
+			if (state.flow?.kind !== 'settings') return;
+			const nav = $('settings-nav');
+			if (nav) nav.innerHTML = settingsSidebarNavHtml(state.flow.section, state.flow.query);
+			if (state.flow.section === 'storage') renderSettingsStorage(ov);
+			else if (state.flow.section === 'home' && !state.flow.query) {
+				const hb = $('settings-home-body');
+				if (hb) hb.innerHTML = settingsHomeBodyHtml('');
+			}
+		}).catch(() => {
+			if (state.flow?.kind === 'settings' && state.flow.section === 'storage' && !state.storageOverview) {
+				const host = $('settings-storage');
+				if (host) host.innerHTML = `<p class="small muted">Couldn’t measure storage usage right now.</p>`;
+			}
+		});
+	}
+
+	function showSettings(section = 'appearance', { query = '' } = {}) {
+		if (section === 'key-handover') {
+			openKeyHandoverModal({ fromSettings: true });
+			return;
+		}
+		const nextSection = section || 'appearance';
+		const prevQuery = state.flow?.kind === 'settings' ? state.flow.query : '';
+		const q = query !== '' ? query : (nextSection === 'home' ? prevQuery : '');
+		const sameShell = state.flow?.kind === 'settings' && modal().open && Boolean($('settings-pane-scroll'));
+		state.flow = { kind: 'settings', section: nextSection, query: q };
+
+		const paneHtml = settingsRightPaneHtml(nextSection, q);
+		const footHtml = nextSection === 'home'
+			? `<button class="btn primary" type="button" data-action="close-modal">Done</button>`
+			: `<button class="btn ghost" type="button" data-action="settings-back">Back to Settings</button><button class="btn primary" type="button" data-action="close-modal">Done</button>`;
+
+		if (sameShell) {
+			const nav = $('settings-nav');
+			const scroll = $('settings-pane-scroll');
+			const foot = $('settings-pane-foot');
+			const inp = $('settings-search');
+			const clr = $('settings-search-clear');
+			if (inp && inp.value !== q) inp.value = q;
+			if (clr) clr.hidden = !q.length;
+			if (nav) nav.innerHTML = settingsSidebarNavHtml(nextSection, q);
+			if (scroll) { scroll.innerHTML = paneHtml; scroll.scrollTop = 0; }
+			if (foot) foot.innerHTML = footHtml;
+		} else {
+			showModal(settingsShellHtml(nextSection, q, paneHtml, footHtml), { wide: true, focus: false });
+			$('settings-search')?.focus();
+		}
+
+		hydrateSettingsSection(nextSection);
 	}
 
 	// Updates run only in the installed app, and only when the user asks.
@@ -2576,6 +3812,7 @@
 	function setOffline(on) {
 		state.offline = on;
 		localStorage.setItem(KEY_OFFLINE, String(on));
+		syncNativeShell();
 		render();
 		if (!on) tick();
 	}
@@ -2664,6 +3901,57 @@
 			if (inspEl) inspEl.innerHTML = replayInspectorPaneHtml(state.replay);
 		},
 		'replay-restore-open': startReplayRestore,
+		'replay-restore-file': (el) => startReplayRestoreFile(el.dataset.file),
+		'prove-all': proveAllFolders,
+		'reveal-path': (el) => revealPath(el.dataset.path),
+		'relink-pick': relinkMissingFolder,
+		'storage-open': (el) => { state.menuOpen = false; openStorageModal(el.dataset.path, { fromSettings: el.dataset.fromSettings === 'true' }); },
+		'settings-section': (el) => showSettings(el.dataset.section || 'home'),
+		'settings-back': () => showSettings('home'),
+		'settings-search-clear': () => {
+			const inp = $('settings-search');
+			if (inp) { inp.value = ''; inp.focus(); }
+			const clear = $('settings-search-clear');
+			if (clear) clear.hidden = true;
+			if (state.flow?.kind === 'settings') {
+				state.flow.query = '';
+				const nav = $('settings-nav');
+				if (nav) nav.innerHTML = settingsSidebarNavHtml(state.flow.section, '');
+				const scroll = $('settings-pane-scroll');
+				if (scroll) scroll.innerHTML = settingsRightPaneHtml(state.flow.section, '');
+				hydrateSettingsSection(state.flow.section);
+			}
+		},
+		'storage-compact': () => runStorageAction('compact_only'),
+		'storage-prune': () => state.flow?.policy && runStorageAction(state.flow.policy),
+		'interval-open': () => { state.menuOpen = false; renderFolder(); openIntervalModal(); },
+		'interval-save': saveFolderInterval,
+		'ignore-open': () => { state.menuOpen = false; renderFolder(); openIgnoreModal(); },
+		'ignore-save': saveIgnoreRules,
+		'tl-filter': (el) => {
+			if (!state.folder) return;
+			state.folder.tlFilter = el.dataset.filter || 'all';
+			document.querySelectorAll('.tl-tab').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.filter === state.folder.tlFilter)));
+			renderTimeline(true);
+		},
+		'save-note': (el) => saveSnapshotNote(el.dataset.id, el.dataset.seq),
+		'toggle-pin': (el) => toggleSnapshotPin(el.dataset.id),
+		'export-proof-bundle': (el) => exportProofBundle(el.dataset.id),
+		'export-proof-cert': (el) => exportProofCertificate(el.dataset.id),
+		'verify-pick-original': async () => {
+			const bundlePath = state.flow?.bundlePath;
+			if (!bundlePath) return;
+			const orig = await pickAnyFile('Choose the original file to check against this proof');
+			if (orig) verifyPath(bundlePath, orig);
+		},
+		'key-backup': runKeyBackup,
+		'key-handover': openKeyHandoverModal,
+		'handover-pick': async () => {
+			const dir = await pickFolder('Choose folder for the new signing key');
+			if (dir && state.flow?.kind === 'handover') { state.flow.dir = dir; showKeyHandoverModal(); }
+		},
+		'handover-run': runKeyHandover,
+		'shortcuts-open': showShortcutsModal,
 		'export-open': () => { state.menuOpen = false; renderFolder(); openExport(); },
 		'publish-on': () => { state.menuOpen = false; renderFolder(); askPublishOn(); },
 		'publish-off': () => { state.menuOpen = false; renderFolder(); askPublishOff(); },
@@ -2746,6 +4034,32 @@
 		else if (t.id === 'set-offline') setOffline(t.checked);
 		else if (t.id === 'set-whimsy') { Whimsy.setEnabled(t.checked); if (t.checked) Whimsy.burstLeaves(t, { count: 6, acorns: 1 }); }
 		else if (t.id === 'set-publish-default') { state.publishDefault = t.checked; localStorage.setItem(KEY_PUBLISH_DEFAULT, String(t.checked)); }
+		else if (t.id === 'set-keep-tray') {
+			state.desktopPrefs.keep_in_tray = t.checked;
+			call('set_desktop_prefs', { keep_in_tray: t.checked }).catch((err) => toast(err.message, 'error'));
+		}
+		else if (t.id === 'set-notifications') {
+			state.desktopPrefs.notifications_enabled = t.checked;
+			call('set_desktop_prefs', { notifications_enabled: t.checked }).catch((err) => toast(err.message, 'error'));
+		}
+		else if (t.id === 'set-autostart') {
+			call('set_autostart', { enabled: t.checked })
+				.then((val) => { state.autostart = Boolean(val); toast(val ? 'OAKe will start automatically when you sign in.' : 'OAKe will no longer start at sign-in.'); })
+				.catch((err) => { t.checked = state.autostart; toast(err.message, 'error'); });
+		}
+		else if (t.id === 'home-sort') {
+			state.homeSort = t.value;
+			localStorage.setItem(KEY_HOME_SORT, t.value);
+			if (state.view === 'home') renderHome();
+		}
+		else if (t.id === 'rp-compare' && state.replay) {
+			state.replay.compareSeq = t.value ? Number(t.value) : null;
+			const seq = state.replay.frames[state.replay.index]?.sequence;
+			if (seq != null) loadReplayState(seq);
+		}
+		else if (t.name === 'prune-policy' && state.flow?.kind === 'storage') {
+			updateStoragePolicy(t.value);
+		}
 		else if (t.name === 'range' && state.flow?.kind === 'export') { state.flow.range = t.value; showExport(); }
 		else if (t.id === 'ex-from') state.flow.from = t.value;
 		else if (t.id === 'ex-to') state.flow.to = t.value;
@@ -2760,6 +4074,29 @@
 			state.spotlight.query = t.value;
 			state.spotlight.activeIndex = 0;
 			renderSpotlightResults();
+		} else if (t.id === 'tl-search' && state.folder) {
+			state.folder.tlQuery = t.value;
+			renderTimeline();
+		} else if (t.id === 'settings-search') {
+			const q = t.value;
+			if (state.flow?.kind !== 'settings') {
+				state.flow = { kind: 'settings', section: 'home', query: q };
+			} else {
+				state.flow.query = q;
+			}
+			const clear = $('settings-search-clear');
+			if (clear) clear.hidden = !q.length;
+			const nav = $('settings-nav');
+			if (nav) nav.innerHTML = settingsSidebarNavHtml(q.trim() ? 'home' : state.flow.section, q);
+			const scroll = $('settings-pane-scroll');
+			if (scroll) {
+				if (q.trim()) {
+					scroll.innerHTML = settingsRightPaneHtml('home', q);
+				} else {
+					scroll.innerHTML = settingsRightPaneHtml(state.flow.section, '');
+					hydrateSettingsSection(state.flow.section);
+				}
+			}
 		}
 	});
 
@@ -2770,6 +4107,42 @@
 			if ($('spotlight')?.open) closeSpotlight();
 			else openSpotlight();
 			return;
+		}
+		if (mod && !ev.altKey && !ev.shiftKey && ev.key === ',') {
+			ev.preventDefault();
+			if (!state.busyModal) ACTIONS.settings();
+			return;
+		}
+		if ((isMac && ev.metaKey && ev.key === '[') || (!isMac && ev.altKey && ev.key === 'ArrowLeft')) {
+			if (modal().open && !state.busyModal) {
+				if (state.flow?.kind === 'settings' && state.flow.section !== 'home') {
+					ev.preventDefault();
+					showSettings('home');
+					return;
+				}
+				if (state.flow?.kind === 'handover' && state.flow.fromSettings) {
+					ev.preventDefault();
+					showSettings('key');
+					return;
+				}
+				if (state.flow?.kind === 'storage' && state.flow.fromSettings) {
+					ev.preventDefault();
+					showSettings('storage');
+					return;
+				}
+			}
+			if (!modal().open && !$('drawer').open && !$('spotlight')?.open) {
+				if (state.view === 'replay') { ev.preventDefault(); leaveReplay(); return; }
+				if (state.view === 'folder') { ev.preventDefault(); ACTIONS.home($('main')); return; }
+			}
+		}
+		if (ev.key === '?' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !modal().open && !$('drawer').open && !$('spotlight')?.open) {
+			const tag = document.activeElement?.tagName;
+			if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+				ev.preventDefault();
+				showShortcutsModal();
+				return;
+			}
 		}
 		if ($('spotlight')?.open) {
 			if (ev.key === 'ArrowDown' || (ev.ctrlKey && ev.key.toLowerCase() === 'n')) {
@@ -2836,7 +4209,7 @@
 		d.addEventListener('cancel', (ev) => { if (id === 'modal' && state.busyModal) ev.preventDefault(); });
 		d.addEventListener('click', (ev) => { if (ev.target === d && !(id === 'modal' && state.busyModal)) d.close(); });
 		d.addEventListener('close', () => {
-			if (id === 'modal') state.flow = null;
+			if (id === 'modal') { state.flow = null; d.classList.remove('modal-wide'); }
 			if (id === 'drawer') { state.proofDrawerSnapId = null; ensureCooldownTicker(); }
 			if (id === 'spotlight') { state.spotlight.query = ''; state.spotlight.results = []; state.spotlight.activeIndex = 0; }
 		});
@@ -2848,10 +4221,29 @@
 
 	function handleDroppedPaths(paths) {
 		hideDrop();
-		const p = paths && paths[0];
-		if (!p) return;
-		if (CHECK_EXT.test(p)) verifyPath(p);
-		else offerProtect(p);
+		const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+		if (!list.length) return;
+		// Pair drop: a .oake.zip proof bundle + an original file dropped together checks the file against the proof!
+		if (list.length === 2) {
+			const proof = list.find((p) => isProofFile(p));
+			const other = list.find((p) => p !== proof && !CHECK_EXT.test(p));
+			if (proof && other) {
+				verifyPath(proof, other);
+				return;
+			}
+		}
+		const first = list[0];
+		if (CHECK_EXT.test(first)) {
+			verifyPath(first);
+			return;
+		}
+		if (list.length === 1) {
+			offerProtect(first);
+			return;
+		}
+		// Multiple folders dropped: protect the first via dialog and inform the user about remaining ones.
+		offerProtect(first);
+		toast(`Dropped ${list.length} items — review the first folder, then drop any others if needed.`);
 	}
 
 	function showDrop() { $('drop-overlay').hidden = false; }
@@ -2905,6 +4297,29 @@
 	// Keep relative times and "next proof around" fresh.
 	setInterval(() => { if (state.view === 'folder') refreshHead(); }, 30_000);
 
+	async function setupNativeEvents() {
+		if (!isTauri) return;
+		const listen = async (event, cb) => {
+			const handler = window.__TAURI_INTERNALS__.transformCallback(cb);
+			await window.__TAURI_INTERNALS__.invoke('plugin:event|listen', { event, target: { kind: 'Any' }, handler });
+		};
+		try {
+			await listen('oake://folder-changed', (e) => {
+				const p = e?.payload?.path;
+				if (p) saveQuiet(p);
+			});
+			await listen('oake://tray-prove-all', () => proveAllFolders());
+			await listen('oake://tray-toggle-offline', () => {
+				setOffline(!state.offline);
+				toast(state.offline ? 'Offline mode enabled.' : 'Offline mode disabled.');
+			});
+			await listen('oake://open-path', (e) => {
+				const p = e?.payload?.path;
+				if (p) handleDroppedPaths([p]);
+			});
+		} catch { /* optional native shell events */ }
+	}
+
 	(async function boot() {
 		Themes.init();
 		Themes.onChange(refreshThemeUI);
@@ -2918,7 +4333,14 @@
 		if (dropSlot) dropSlot.innerHTML = Whimsy.dropOakSvg();
 		render();
 		await setupDragDrop();
+		await setupNativeEvents();
+		rawInvoke('get_desktop_prefs').then((p) => { if (p) state.desktopPrefs = { ...state.desktopPrefs, ...p }; }).catch(() => {});
+		rawInvoke('get_autostart').then((v) => { state.autostart = Boolean(v); }).catch(() => {});
+		rawInvoke('get_identity').then((id) => { if (id) state.identity = id; }).catch(() => {});
 		await loadFolders();
+		rawInvoke('get_pending_open_paths').then((paths) => {
+			if (Array.isArray(paths) && paths.length) handleDroppedPaths(paths);
+		}).catch(() => {});
 		tick();
 	})();
 })();

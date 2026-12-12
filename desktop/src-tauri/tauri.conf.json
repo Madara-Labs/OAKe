@@ -52,6 +52,22 @@
     "macOS": {
       "signingIdentity": "-"
     },
+    "fileAssociations": [
+      {
+        "ext": ["oake-replay"],
+        "name": "OAKe Replay File",
+        "description": "OAKe verifiable version history replay archive",
+        "role": "Viewer",
+        "mimeType": "application/x-oake-replay"
+      },
+      {
+        "ext": ["oake"],
+        "name": "OAKe Proof File",
+        "description": "OAKe cryptographic provenance proof",
+        "role": "Viewer",
+        "mimeType": "application/x-oake-proof"
+      }
+    ],
     "category": "DeveloperTool",
     "shortDescription": "Local-first cryptographic provenance for research and code",
     "longDescription": "OAKe Desktop watches research directories, hashes artifacts locally, and anchors priority proofs to independent RFC 3161 TSAs and Bitcoin OpenTimestamps."
