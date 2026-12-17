@@ -48,6 +48,8 @@
     "desktop:build:linux": "node scripts/build-desktop.mjs --platform linux",
     "export-repo": "node scripts/build-desktop.mjs --export-repo",
     "version:set": "node scripts/set-version.mjs",
-    "test": "node --test \"tests/*.test.ts\""
+    "test": "node --test \"tests/*.test.ts\"",
+    "video:preview": "npm --prefix video run video:preview",
+    "video:render": "npm --prefix video run video:render"
   }
 }
