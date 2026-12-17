@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en" data-theme="light" class="whimsy-off">
+<head>
+	<meta charset="UTF-8" />
+	<meta name="viewport" content="width=1920, height=1080" />
+	<title>OAKe Desktop explainer</title>
+	<style>
+		@font-face { font-family: 'Space Grotesk'; font-weight: 400; src: url('assets/fonts/space-grotesk-latin-400-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Space Grotesk'; font-weight: 500; src: url('assets/fonts/space-grotesk-latin-500-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Space Grotesk'; font-weight: 600; src: url('assets/fonts/space-grotesk-latin-600-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Space Grotesk'; font-weight: 700; src: url('assets/fonts/space-grotesk-latin-700-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Manrope'; font-weight: 400; src: url('assets/fonts/manrope-latin-400-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Manrope'; font-weight: 500; src: url('assets/fonts/manrope-latin-500-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Manrope'; font-weight: 600; src: url('assets/fonts/manrope-latin-600-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Manrope'; font-weight: 700; src: url('assets/fonts/manrope-latin-700-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'Manrope'; font-weight: 800; src: url('assets/fonts/manrope-latin-800-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'JetBrains Mono'; font-weight: 400; src: url('assets/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+		@font-face { font-family: 'JetBrains Mono'; font-weight: 500; src: url('assets/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+	</style>
+	<!-- The real app stylesheet (copied from desktop/ui by scripts/sync-assets.mjs). -->
+	<link rel="stylesheet" href="assets/app/styles.css" />
+	<link rel="stylesheet" href="assets/app/themes-scoped.css" />
+	<link rel="stylesheet" href="assets/film/stage.css" />
+	<script src="assets/vendor/gsap.min.js"></script>
+	<script src="assets/app/whimsy.js"></script>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="80" data-width="1920" data-height="1080">
+	<div id="bg"></div>
+
+	<!-- Music bed slot: silent by default. Replace assets/audio/music.mp3 with real music. -->
+	<audio id="music" class="clip" src="assets/audio/music.mp3" data-start="0" data-duration="80" data-volume="1" data-track-index="9"></audio>
+
+	<div id="viewport">
+		<div id="stage">
+			<div id="cam">
+
+				<!-- 1. Hook: an editor, someone writing. -->
+				<div id="hook-editor" class="clip mac" data-start="0" data-duration="6" data-track-index="1">
+					<div class="mac-inner" id="hook-inner">
+						<div class="mac-bar"><span class="lights"><i></i><i></i><i></i></span><span class="mac-title">chapter-3.md · thesis-draft</span></div>
+						<div class="ed-body">
+							<div class="ed-gutter">1<br>2<br>3<br>4<br>5<br>6</div>
+							<div class="ed-text">
+								<p class="ed-h"># Chapter 3: Results</p>
+								<p>&nbsp;</p>
+								<p>We ran the survey across three cohorts between March and May.</p>
+								<p>Response rates were consistent, so we pooled the data.</p>
+								<p><span class="type" id="hook-type" data-type="The effect holds in every cohort, including the smallest."></span><span class="caret" id="hook-caret"></span></p>
+							</div>
+						</div>
+						<div class="ed-status"><span>Markdown · UTF-8</span><span class="stack"><span id="hook-edited">Edited</span><span id="hook-saved">Saved</span></span></div>
+					</div>
+				</div>
+
+				<!-- The OAKe window (real markup and classes from desktop/ui). -->
+				<div id="win" class="clip mac win" data-start="4.6" data-duration="72.4" data-track-index="2">
+					<div class="mac-inner" id="win-inner">
+						<div class="mac-bar"><span class="lights"><i></i><i></i><i></i></span><span class="mac-title">OAKe</span></div>
+						<div class="app-clip">
+							<div class="app-viewport skin theme-light" id="app1">
+								<div data-slot="topbar"></div>
+								<div class="screens">
+									<!-- Empty home -->
+									<main class="screen" id="scr-empty">
+										<div class="page wide">
+											<section class="dropzone">
+												<span class="oak-trigger" data-oak="hero"></span>
+												<h1>Prove when you made your work</h1>
+												<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>
+												<button class="btn primary large" type="button">Add a folder</button>
+												<p class="small muted">or drop one here</p>
+											</section>
+										</div>
+									</main>
+
+									<!-- Home with the new folder card -->
+									<main class="screen" id="scr-home" data-slot="home"></main>
+
+									<!-- Folder view -->
+									<main class="screen" id="scr-folder">
+										<div class="page">
+											<button class="back" type="button"><i data-icon="back"></i>All folders</button>
+											<div class="fv-head">
+												<div class="fv-title">
+													<div class="fv-title-row">
+														<span class="fv-oak-btn" data-oak="stage:sapling:lg"></span>
+														<div class="fv-title-text">
+															<h1>thesis-draft</h1>
+															<div class="fv-path-row"><p class="fv-path">~/Documents/thesis-draft</p><button class="link small" type="button">Show in Finder</button></div>
+														</div>
+													</div>
+												</div>
+												<div class="fv-actions">
+													<button class="btn" type="button" id="btn-replay"><i data-icon="play"></i>Replay</button>
+													<button class="icon-btn" type="button"><i data-icon="more"></i></button>
+												</div>
+											</div>
+											<div id="fv-status">
+												<div class="fv-status-row">
+													<div class="fv-status-main">
+														<p class="status tone-ok"><span class="dot"></span><span class="stack">
+															<span id="st-saved">Saved, proof coming soon</span>
+															<span id="st-getting">Getting proof of time…</span>
+															<span id="st-proven">Proven Dec 17, 2:18 PM · Waiting for Bitcoin</span>
+															<span id="st-confirmed">Proven Dec 17, 2:18 PM · Confirmed on Bitcoin</span>
+														</span></p>
+														<p class="status-sub" id="st-link"><button class="link" type="button" id="btn-record">See the public record ↗</button></p>
+													</div>
+													<div class="fv-prove">
+														<button class="btn" type="button" id="btn-prove">Prove now</button>
+														<p class="prove-note">Gets proof of time for the folder as it is now, and publishes its public record.</p>
+													</div>
+												</div>
+											</div>
+											<h2 class="section">Versions</h2>
+											<p class="small muted intro">OAKe watches this folder and saves a version whenever files change. Pin or add notes to milestones so they stand out and are never pruned.</p>
+											<div class="tl-bar">
+												<div class="tl-tabs"><button class="tl-tab" type="button" aria-pressed="true">All</button><button class="tl-tab" type="button" aria-pressed="false">Proven</button><button class="tl-tab" type="button" aria-pressed="false">Pinned</button></div>
+												<span class="tl-search fake-input">Filter by note, date, or changed file…</span>
+											</div>
+											<div class="timeline">
+												<section>
+													<h3 class="day">Today</h3>
+													<div class="snaps-mask">
+														<ul class="snaps" id="snaps">
+															<li class="snap" id="r4">
+																<span class="node-stack"><span class="node node-saved" id="r4-n-saved"></span><span class="node node-timestamped" id="r4-n-proven"></span><span class="node node-confirmed" id="r4-n-confirmed"><i data-icon="check"></i></span></span>
+																<span class="snap-head" id="r4-head"><span class="snap-time">2:17 PM</span><span class="snap-summary">2 files changed</span>
+																	<span class="stack chip-stack"><span class="chip chip-saved" id="r4-c-saved">Saved</span><span class="chip chip-timestamped" id="r4-c-proven"><i data-icon="check"></i>Proven</span><span class="chip chip-confirmed" id="r4-c-confirmed"><i data-icon="check"></i>Confirmed on Bitcoin</span></span><i data-icon="chevron"></i></span>
+															</li>
+															<li class="snap" id="r3"><span class="node node-saved"></span><span class="snap-head"><span class="snap-time">2:16 PM</span><span class="snap-summary">1 file changed</span><span class="chip chip-saved">Saved</span><i data-icon="chevron"></i></span></li>
+															<li class="snap" id="r2"><span class="node node-saved"></span><span class="snap-head"><span class="snap-time">2:15 PM</span><span class="snap-summary">1 file changed</span><span class="chip chip-saved">Saved</span><i data-icon="chevron"></i></span></li>
+															<li class="snap" id="r1"><span class="node node-saved"></span><span class="snap-head"><span class="snap-time">2:14 PM</span><span class="snap-summary">3 files added</span><span class="chip chip-saved">Saved</span><i data-icon="chevron"></i></span></li>
+														</ul>
+													</div>
+												</section>
+											</div>
+										</div>
+									</main>
+
+									<!-- Replay -->
+									<main class="screen" id="scr-replay">
+										<div class="page replay-page">
+											<button class="back" type="button"><i data-icon="back"></i>Back to thesis-draft</button>
+											<div class="rp-head">
+												<div class="rp-title">
+													<h1>thesis-draft</h1>
+													<div class="rp-title-meta"><span class="pill">Protected folder</span><span class="chip chip-timestamped"><i data-icon="check"></i>All versions verified</span><span class="small muted">~/Documents/thesis-draft</span></div>
+												</div>
+												<div class="rp-actions"><button class="btn" type="button"><i data-icon="rehash"></i>Rehash &amp; verify all</button><button class="btn primary" type="button" id="btn-restore">Restore this version</button></div>
+											</div>
+											<div class="rp-banner"><div class="rp-banner-main"><span class="rp-banner-title">All 4 versions rehashed and verified. 1 is covered by a proof.</span><span class="rp-banner-sub">Rehashed 12 files (58.4 KB) across 4 versions in 9 ms.</span></div></div>
+											<section class="rp-player">
+												<div class="rp-transport">
+													<div class="rp-controls"><button class="icon-btn" type="button"><i data-icon="first"></i></button><button class="icon-btn" type="button"><i data-icon="prev"></i></button><button class="btn primary rp-play-btn" type="button"><i data-icon="play"></i>Play</button><button class="icon-btn" type="button"><i data-icon="next"></i></button><button class="icon-btn" type="button"><i data-icon="last"></i></button></div>
+													<div class="rp-speeds"><span class="rp-speed">0.5×</span><span class="rp-speed" aria-pressed="true">1×</span><span class="rp-speed">2×</span><span class="rp-speed">4×</span></div>
+												</div>
+												<div class="rp-scrubber">
+													<div class="v-track" id="rp-track"><div class="v-fill" id="rp-fill"></div><div class="v-thumb" id="rp-thumb"></div></div>
+													<div class="rp-ticks"><span class="rp-tick active"></span><span class="rp-tick"></span><span class="rp-tick"></span><span class="rp-tick confirmed"></span></div>
+												</div>
+												<div class="rp-frame-bar">
+													<div class="rp-frame-info">
+														<span class="stack"><span class="rp-frame-num" id="fn-1">Version #1 (1 of 4)</span><span class="rp-frame-num" id="fn-2">Version #2 (2 of 4)</span><span class="rp-frame-num" id="fn-3">Version #3 (3 of 4)</span><span class="rp-frame-num" id="fn-4">Version #4 (4 of 4)</span></span>
+														<span class="stack"><span class="rp-frame-time" id="ft-1">Dec 17, 02:14 PM</span><span class="rp-frame-time" id="ft-2">Dec 17, 02:15 PM</span><span class="rp-frame-time" id="ft-3">Dec 17, 02:16 PM</span><span class="rp-frame-time" id="ft-4">Dec 17, 02:17 PM</span></span>
+														<span class="stack"><span class="rp-frame-delta" id="fd-1">First version, 3 files · 14.2 KB</span><span class="rp-frame-delta" id="fd-2">~1 changed · 14.3 KB</span><span class="rp-frame-delta" id="fd-3">~1 changed · 14.4 KB</span><span class="rp-frame-delta" id="fd-4">~2 changed · 14.6 KB</span></span>
+													</div>
+													<span class="stack chip-stack"><span class="chip chip-saved" id="fc-saved">Saved</span><span class="chip chip-confirmed" id="fc-confirmed"><i data-icon="check"></i>Confirmed on Bitcoin</span></span>
+												</div>
+											</section>
+											<section class="rp-checks-card">
+												<div class="rp-checks-top">
+													<div class="rp-checks">
+														<span class="rp-check ok" id="ck-files"><i data-icon="check"></i>All 3 files rehashed</span>
+														<span class="rp-check ok" id="ck-fp"><i data-icon="check"></i>Fingerprint matches</span>
+														<span class="stack"><span class="rp-check ok" id="ck-chain-1"><i data-icon="check"></i>Chain start</span><span class="rp-check ok" id="ck-chain-2"><i data-icon="check"></i>Linked to Version 1</span><span class="rp-check ok" id="ck-chain-3"><i data-icon="check"></i>Linked to Version 2</span><span class="rp-check ok" id="ck-chain-4"><i data-icon="check"></i>Linked to Version 3</span></span>
+														<span class="stack"><span class="rp-check" id="ck-saved">Saved (not proven yet)</span><span class="rp-check ok" id="ck-btc"><i data-icon="check"></i>Confirmed on Bitcoin</span></span>
+													</div>
+													<button class="btn" type="button"><i data-icon="rehash"></i>Rehash this version</button>
+												</div>
+											</section>
+											<section class="rp-split">
+												<div class="rp-pane">
+													<div class="rp-pane-head"><div class="rp-tabs"><button class="rp-tab" type="button" aria-selected="false">Changed</button><button class="rp-tab" type="button" aria-selected="true">All (3)</button></div><span class="small muted">3 ms</span></div>
+													<ul class="rp-filelist">
+														<li><span class="rp-file-btn" aria-current="true"><span class="stack"><span class="rp-fstat rp-fstat-added fs-a">+</span><span class="rp-fstat rp-fstat-modified fs-m">~</span></span><span class="rp-fpath">chapter-3.md</span><span class="rp-fhash" id="fh-0"><i data-icon="check"></i></span></span></li>
+														<li><span class="rp-file-btn"><span class="stack"><span class="rp-fstat rp-fstat-added fs-a">+</span><span class="rp-fstat rp-fstat-unchanged fs-u">=</span><span class="rp-fstat rp-fstat-modified fs-m4">~</span></span><span class="rp-fpath">refs.bib</span><span class="rp-fhash" id="fh-1"><i data-icon="check"></i></span></span></li>
+														<li><span class="rp-file-btn"><span class="stack"><span class="rp-fstat rp-fstat-added fs-a">+</span><span class="rp-fstat rp-fstat-unchanged fs-u">=</span></span><span class="rp-fpath">figures/fig-2.svg</span><span class="rp-fhash" id="fh-2"><i data-icon="check"></i></span></span></li>
+													</ul>
+												</div>
+												<div class="rp-pane">
+													<div class="rp-pane-head"><div class="rp-inspector-title"><span class="rp-inspector-path">chapter-3.md</span><span class="stack"><span class="rp-diff-stats" id="ds-1"><span class="rp-stat-add">+5</span><span class="rp-stat-del">−0</span></span><span class="rp-diff-stats" id="ds-2"><span class="rp-stat-add">+1</span><span class="rp-stat-del">−0</span></span><span class="rp-diff-stats" id="ds-3"><span class="rp-stat-add">+1</span><span class="rp-stat-del">−0</span></span><span class="rp-diff-stats" id="ds-4"><span class="rp-stat-add">+1</span><span class="rp-stat-del">−1</span></span></span></div></div>
+													<div class="rp-hashbar">Recomputed SHA-256 matches manifest · <span class="rp-hashcode">sha256:0fake0c4f…e9d1</span></div>
+													<div class="rp-code-wrap stack diff-stack">
+														<table class="rp-diff-table" id="df-1"><tbody>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">1</td><td class="rp-sign">+</td><td># Chapter 3: Results</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">3</td><td class="rp-sign">+</td><td>We ran the survey across three cohorts between March and May.</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">4</td><td class="rp-sign">+</td><td>Response rates were consistent, so we pooled the data.</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">5</td><td class="rp-sign">+</td><td>The effect holds in every cohort, including the smallest.</td></tr>
+														</tbody></table>
+														<table class="rp-diff-table" id="df-2"><tbody>
+															<tr class="rp-line-hunk"><td class="rp-ln"></td><td class="rp-ln"></td><td class="rp-sign"></td><td>@@ -4,2 +4,3 @@</td></tr>
+															<tr><td class="rp-ln">4</td><td class="rp-ln">4</td><td class="rp-sign"></td><td>Response rates were consistent, so we pooled the data.</td></tr>
+															<tr><td class="rp-ln">5</td><td class="rp-ln">5</td><td class="rp-sign"></td><td>The effect holds in every cohort, including the smallest.</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">6</td><td class="rp-sign">+</td><td>Figure 2 shows the pooled estimate.</td></tr>
+														</tbody></table>
+														<table class="rp-diff-table" id="df-3"><tbody>
+															<tr class="rp-line-hunk"><td class="rp-ln"></td><td class="rp-ln"></td><td class="rp-sign"></td><td>@@ -5,2 +5,3 @@</td></tr>
+															<tr><td class="rp-ln">5</td><td class="rp-ln">5</td><td class="rp-sign"></td><td>The effect holds in every cohort, including the smallest.</td></tr>
+															<tr><td class="rp-ln">6</td><td class="rp-ln">6</td><td class="rp-sign"></td><td>Figure 2 shows the pooled estimate.</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">7</td><td class="rp-sign">+</td><td>Next: robustness checks.</td></tr>
+														</tbody></table>
+														<table class="rp-diff-table" id="df-4"><tbody>
+															<tr class="rp-line-hunk"><td class="rp-ln"></td><td class="rp-ln"></td><td class="rp-sign"></td><td>@@ -5,3 +5,3 @@</td></tr>
+															<tr><td class="rp-ln">5</td><td class="rp-ln">5</td><td class="rp-sign"></td><td>The effect holds in every cohort, including the smallest.</td></tr>
+															<tr class="rp-line-del"><td class="rp-ln">6</td><td class="rp-ln"></td><td class="rp-sign">−</td><td>Figure 2 shows the pooled estimate.</td></tr>
+															<tr class="rp-line-add"><td class="rp-ln"></td><td class="rp-ln">6</td><td class="rp-sign">+</td><td>Figure 2 shows the pooled estimate with 95% intervals.</td></tr>
+															<tr><td class="rp-ln">7</td><td class="rp-ln">7</td><td class="rp-sign"></td><td>Next: robustness checks.</td></tr>
+														</tbody></table>
+													</div>
+												</div>
+											</section>
+										</div>
+									</main>
+								</div>
+
+								<!-- "Drop it anywhere" overlay (real copy) -->
+								<div class="drop-overlay v-layer" id="drop1"><div class="drop-card"><span data-oak="drop"></span><h2>Drop it anywhere</h2><p>Drop a folder to protect it, or a file someone sent you to check it.</p></div></div>
+
+								<!-- Add-folder dialog -->
+								<div class="v-modal v-layer" id="m-protect"><div class="v-backdrop"></div><div class="v-dialog modal" id="m-protect-box"><div class="dlg">
+									<h2>Protect “thesis-draft”?</h2>
+									<div class="pathbox">~/Documents/thesis-draft</div>
+									<p>OAKe will keep every version of this folder and prove when each one existed. Your files stay on this computer.</p>
+									<p>A public record of each proof is published at madaralabs.cc. It shows a fingerprint and the time, never your files or the folder’s name, and it can’t be deleted.</p>
+									<label class="opt" id="opt-publish"><span class="v-check"><span class="v-check-off"></span><span class="v-check-on" id="chk-on"><i data-icon="check"></i></span></span> Publish proofs publicly for this folder</label>
+									<div class="dlg-foot"><button class="btn" type="button">Cancel</button><button class="btn primary" type="button" id="btn-protect">Protect folder</button></div>
+								</div></div></div>
+
+								<!-- Restore dialog -->
+								<div class="v-modal v-layer" id="m-restore"><div class="v-backdrop"></div><div class="v-dialog modal" id="m-restore-box"><div class="dlg">
+									<h2 class="stack"><span id="rs-title-a">Restore this version</span><span id="rs-title-b">Version restored</span></h2>
+									<div class="stack">
+										<p id="rs-body-a">OAKe will put a copy of <strong>thesis-draft</strong> as it was on <strong>Dec 17, 02:17 PM</strong> into a new folder. Your current folder is never changed.</p>
+										<div id="rs-body-b" class="rs-done"><span data-oak="done"></span><p>3 files restored to a new folder.</p></div>
+									</div>
+									<div class="pathbox">~/Documents/thesis-draft (restored Dec 17, 02.17 PM)</div>
+									<div class="dlg-foot stack"><span class="foot-row" id="rs-foot-a"><button class="btn" type="button">Cancel</button><button class="btn ghost" type="button">Choose another place</button><button class="btn primary" type="button" id="btn-restore-run">Restore</button></span><span class="foot-row" id="rs-foot-b"><button class="btn" type="button">Show in Finder</button><button class="btn primary" type="button">Done</button></span></div>
+								</div></div></div>
+
+								<!-- Proof drawer -->
+								<div class="v-modal v-layer" id="d-proof"><div class="v-backdrop"></div><div class="v-dialog drawer" id="d-proof-box"><div class="dlg">
+									<span data-oak="seal:confirmed"></span>
+									<h2>Proof for the Dec 17, 2:17 PM version</h2>
+									<span class="chip chip-confirmed"><i data-icon="check"></i>Confirmed on Bitcoin</span>
+									<p class="proof-sentence">Proven to exist by Dec 17, 2026, 13:18 UTC, by two independent timestamp services, and confirmed on Bitcoin.</p>
+									<div class="drawer-actions"><button class="btn" type="button" id="btn-save-proof">Save proof file (.oake.zip)</button><button class="btn ghost" type="button" id="btn-save-cert">Export certificate (HTML)</button></div>
+									<details><summary>Technical details</summary></details>
+								</div></div></div>
+
+								<!-- Certificate saved -->
+								<div class="v-modal v-layer" id="m-cert"><div class="v-backdrop"></div><div class="v-dialog modal" id="m-cert-box"><div class="dlg">
+									<h2>Provenance certificate saved</h2>
+									<span data-oak="done"></span>
+									<p>Saved a printable HTML Provenance Certificate. Open it in any browser to view or print to PDF.</p>
+									<div class="pathbox">~/Desktop/thesis-draft certificate.html</div>
+									<div class="dlg-foot"><button class="btn" type="button">Show in Finder</button><button class="btn primary" type="button">Done</button></div>
+								</div></div></div>
+
+								<!-- Themes: five themed copies of Home, revealed one by one -->
+								<div class="v-layer" id="skins"></div>
+							</div>
+						</div>
+					</div>
+				</div>
+
+				<!-- A folder icon dragged in from the desktop. -->
+				<div id="drag-folder" class="clip" data-start="5.8" data-duration="3.2" data-track-index="3">
+					<div class="drag-inner" id="drag-folder-inner"><span class="folder-glyph"><i data-icon="bigfolder"></i></span><span class="folder-label">thesis-draft</span></div>
+				</div>
+
+				<!-- A small editor in the corner while versions save. -->
+				<div id="mini-editor" class="clip mac" data-start="16" data-duration="10" data-track-index="3">
+					<div class="mac-inner" id="mini-inner">
+						<div class="mac-bar"><span class="lights"><i></i><i></i><i></i></span><span class="mac-title">chapter-3.md</span></div>
+						<div class="ed-text mini-text">
+							<p>The effect holds in every cohort, including the smallest.</p>
+							<p><span class="type" id="mini-1" data-type="Figure 2 shows the pooled estimate."></span></p>
+							<p><span class="type" id="mini-2" data-type="Next: robustness checks."></span></p>
+							<p class="dim" id="mini-3">refs.bib · 2 entries added</p>
+						</div>
+					</div>
+				</div>
+
+				<!-- Proof file that leaves the window and travels to someone else. -->
+				<div id="zip-chip" class="clip" data-start="65.6" data-duration="5.2" data-track-index="4">
+					<div class="zip-inner" id="zip-inner"><i data-icon="zip"></i><span>thesis-draft-v4.oake.zip</span></div>
+				</div>
+
+				<!-- Printable certificate -->
+				<div id="cert-paper" class="clip" data-start="67.8" data-duration="1.6" data-track-index="4">
+					<div class="paper" id="cert-inner">
+						<div class="paper-head"><img src="assets/app/logo.png" alt="" /><span>Provenance Certificate</span></div>
+						<div class="paper-row"><b>Folder</b><span>thesis-draft · version #4</span></div>
+						<div class="paper-row"><b>Fingerprint</b><span class="mono">sha256:0fake0c4f…e9d1</span></div>
+						<div class="paper-row"><b>Proven by</b><span>Dec 17, 2026, 13:18 UTC</span></div>
+						<div class="paper-row"><b>Timestamps</b><span>EU and US authorities</span></div>
+						<div class="paper-row"><b>Bitcoin</b><span>Confirmed</span></div>
+						<span class="paper-seal" data-oak="seal:confirmed"></span>
+					</div>
+				</div>
+
+				<!-- Someone else's computer -->
+				<div id="win2" class="clip mac win" data-start="68.4" data-duration="5.8" data-track-index="2">
+					<div class="mac-inner" id="win2-inner">
+						<div class="mac-bar"><span class="lights"><i></i><i></i><i></i></span><span class="mac-title">OAKe</span></div>
+						<div class="app-clip">
+							<div class="app-viewport skin theme-light" id="app2">
+								<div data-slot="topbar"></div>
+								<div class="screens">
+									<main class="screen" style="opacity:1">
+										<div class="page wide">
+											<section class="dropzone">
+												<span class="oak-trigger" data-oak="hero"></span>
+												<h1>Prove when you made your work</h1>
+												<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>
+												<button class="btn primary large" type="button">Add a folder</button>
+											</section>
+										</div>
+									</main>
+								</div>
+								<div class="drop-overlay v-layer" id="drop2"><div class="drop-card"><span data-oak="drop"></span><h2>Drop it anywhere</h2><p>Drop a folder to protect it, or a file someone sent you to check it.</p></div></div>
+								<div class="v-modal v-layer" id="m-verify"><div class="v-backdrop"></div><div class="v-dialog modal" id="m-verify-box"><div class="dlg">
+									<h2>thesis-draft-v4.oake.zip</h2>
+									<p class="verdict">This proof checks out: its signature and timestamps are valid.</p>
+									<ul class="vlist"><li><span class="vmark" id="vmark"><i data-icon="check"></i></span><div class="grow">Proof, made Dec 17, 2:18 PM</div><span class="chip chip-timestamped"><i data-icon="check"></i>Proven</span></li></ul>
+									<details><summary>Technical details</summary></details>
+									<div class="dlg-foot"><button class="btn primary" type="button">Done</button></div>
+									<span class="v-ripple" id="v-ripple"></span>
+								</div></div></div>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div id="win2-label" class="clip" data-start="68.8" data-duration="5.4" data-track-index="4"><span class="where-pill" id="win2-label-inner">Someone else’s computer</span></div>
+
+				<!-- Cursor (tip at its origin). -->
+				<div id="cursor" class="clip" data-start="5.6" data-duration="71.4" data-track-index="8">
+					<div id="cursor-inner"><span class="click-ring" id="click-ring"></span><i data-icon="cursor"></i></div>
+				</div>
+			</div>
+
+			<!-- Menu bar with the OAKe tray icon. -->
+			<div id="menubar" class="clip" data-start="16" data-duration="28.4" data-track-index="5">
+				<div class="menubar-inner" id="menubar-inner">
+					<span class="mb-right"><span class="mb-tray" id="mb-tray"><img src="assets/app/logo.png" alt="" /></span><span>Thu Dec 17</span><span class="stack"><span id="mb-time-a">2:16 PM</span><span id="mb-time-b">6:42 PM</span></span></span>
+					<span class="mb-tip" id="mb-tip">OAKe · 1 folder protected</span>
+					<div class="notif" id="notif"><img src="assets/app/logo.png" alt="" /><div><b>Confirmed on Bitcoin</b><span>thesis-draft (version #4) is now confirmed on Bitcoin block #123456.</span></div></div>
+				</div>
+			</div>
+
+			<!-- 4. Proof of time: the pipeline. -->
+			<div id="pipeline" class="clip" data-start="27.2" data-duration="15.6" data-track-index="6">
+				<div class="pl-inner skin theme-light" id="pl-inner">
+					<div class="pl-status"><span class="stack">
+						<span class="pl-st" id="pl-st-getting"><p class="status"><span class="dot"></span><span>Getting proof of time…</span></p></span>
+						<span class="pl-st" id="pl-st-proven"><span class="chip chip-timestamped"><i data-icon="check"></i>Proven</span></span>
+						<span class="pl-st" id="pl-st-confirmed"><span class="chip chip-confirmed"><i data-icon="check"></i>Confirmed on Bitcoin</span></span>
+					</span></div>
+					<div class="pl-root" id="pl-root"></div>
+					<div class="pl-files" id="pl-files"><span class="pl-file" id="pf-0">chapter-3.md</span><span class="pl-file" id="pf-1">refs.bib</span><span class="pl-file" id="pf-2">figures/fig-2.svg</span></div>
+					<div class="pl-tsa" id="tsa-eu"><b>EU</b><span>Certum</span></div>
+					<div class="pl-tsa" id="tsa-us"><b>US</b><span>DigiCert</span></div>
+					<span class="pl-token" id="tok-eu-out"></span><span class="pl-token" id="tok-us-out"></span>
+					<span class="pl-token back" id="tok-eu-in"></span><span class="pl-token back" id="tok-us-in"></span>
+					<div class="pl-node" id="pn-1"><span class="pl-disc"><i data-icon="rings"></i></span><span class="pl-lit"><i data-icon="rings"></i></span><b>Fingerprint</b><small>SHA-256 of every file</small></div>
+					<div class="pl-node" id="pn-2"><span class="pl-disc"><i data-icon="key"></i></span><span class="pl-lit"><i data-icon="key"></i></span><b>Signature</b><small>your Ed25519 key</small></div>
+					<div class="pl-node" id="pn-3"><span class="pl-disc"><i data-icon="stamp"></i></span><span class="pl-lit"><i data-icon="stamp"></i></span><b>Timestamps</b><small>two independent authorities</small></div>
+					<div class="pl-node" id="pn-4"><span class="pl-disc"><i data-icon="merkle"></i></span><span class="pl-lit"><i data-icon="merkle"></i></span><b>OpenTimestamps</b><small>batched in a Merkle tree</small></div>
+					<div class="pl-node" id="pn-5"><span class="pl-disc"><i data-icon="block"></i></span><span class="pl-lit"><i data-icon="block"></i></span><b>Bitcoin</b><small>anchored in a block</small></div>
+					<div class="pl-readout">
+						<span class="pl-hex mono" id="pl-hex">sha256:0000000000000000000000000000000000000000</span>
+						<span class="pl-sig mono" id="pl-sig">signed · ed25519:FAKEk3y…7Qx</span>
+						<span class="pl-sealed" id="pl-sealed">Only a sealed digest goes out, never your files.</span>
+					</div>
+					<div class="pl-skip" id="pl-skip"><span class="clock"><span class="hand h" id="hand-h"></span><span class="hand m" id="hand-m"></span></span><span><b>A few hours later…</b><small>Bitcoin confirmation isn’t instant.</small></span></div>
+				</div>
+			</div>
+
+			<!-- 5. Private by design. -->
+			<div id="privacy" class="clip" data-start="44" data-duration="8.4" data-track-index="6">
+				<div class="pv-inner" id="pv-inner">
+					<div class="pv-device"><span class="pv-label">This computer</span></div>
+					<div class="pv-file" id="pv-f0"><i data-icon="doc"></i><span>chapter-3.md</span></div>
+					<div class="pv-file" id="pv-f1"><i data-icon="doc"></i><span>refs.bib</span></div>
+					<div class="pv-file" id="pv-f2"><i data-icon="doc"></i><span>fig-2.svg</span></div>
+					<div class="pv-wall" id="pv-wall"></div>
+					<span class="pv-hash" id="pv-hash">0fake0c4f…</span>
+					<span class="pv-hash small" id="pv-h1">0fake…</span><span class="pv-hash small" id="pv-h2">0fake…</span><span class="pv-hash small" id="pv-h3">0fake…</span>
+					<div class="pv-dest" id="pv-d1"><b>Timestamp authorities</b><span>EU and US</span></div>
+					<div class="pv-dest" id="pv-d2"><b>Bitcoin calendar</b><span>OpenTimestamps</span></div>
+					<div class="pv-dest" id="pv-d3"><b>Public record</b><span>only if you chose it</span></div>
+				</div>
+			</div>
+
+			<!-- 8. Platforms -->
+			<div id="badges" class="clip" data-start="75.7" data-duration="1.3" data-track-index="5">
+				<div class="badges-inner"><span class="badge" id="bd-0">macOS</span><span class="badge" id="bd-1">Windows</span><span class="badge" id="bd-2">Linux</span></div>
+			</div>
+
+			<!-- Cut cover between scenes. -->
+			<div id="flash" class="clip" data-start="73.6" data-duration="0.9" data-track-index="7"><div id="flash-inner"></div></div>
+		</div>
+	</div>
+
+	<!-- 9. Outro (77–80 s) -->
+	<div id="outro" class="clip" data-start="77" data-duration="3" data-track-index="6">
+		<div class="outro-inner" id="outro-inner">
+			<div class="outro-mark"><span class="outro-acorn" id="outro-acorn" data-oak="acorn"></span><span class="outro-oak" id="outro-oak" data-oak="hero"></span></div>
+			<div class="outro-word" id="outro-word"><img src="assets/app/logo.png" alt="" /><span>OAKe Desktop</span></div>
+			<p class="outro-tag" id="outro-tag">Prove when you made your work.</p>
+			<p class="outro-sub" id="outro-sub">Madara Labs · Open source, Apache-2.0</p>
+		</div>
+	</div>
+
+	<!-- Burned-in captions -->
+	<div id="captions" data-track-kind="captions">
+		<div class="cap clip" id="cap-1" data-start="2" data-duration="4" data-track-index="10"><span class="cap-in" id="cap-1-in"><span class="type" id="cap-1-type" data-type="Can you prove when you made this?"></span></span></div>
+		<div class="cap clip" id="cap-2" data-start="6.4" data-duration="9.4" data-track-index="10"><span class="cap-in" id="cap-2-in">Drop in a folder. That’s the setup.</span></div>
+		<div class="cap clip" id="cap-3" data-start="16.4" data-duration="9.4" data-track-index="10"><span class="cap-in" id="cap-3-in">Every change, saved on your computer.</span></div>
+		<div class="cap clip" id="cap-4" data-start="27.6" data-duration="16.2" data-track-index="10"><span class="cap-in" id="cap-4-in">Fingerprint → signature → two timestamp authorities → Bitcoin.</span></div>
+		<div class="cap clip" id="cap-5" data-start="44.4" data-duration="7.6" data-track-index="10"><span class="cap-in" id="cap-5-in">“Your files never leave this computer.”</span></div>
+		<div class="cap clip" id="cap-6" data-start="52.4" data-duration="11.4" data-track-index="10"><span class="cap-in" id="cap-6-in">Scrub back through every version, each one rechecked.</span></div>
+		<div class="cap clip" id="cap-7" data-start="64.2" data-duration="9.6" data-track-index="10"><span class="cap-in" id="cap-7-in">Send the proof. Anyone can check it.</span></div>
+		<div class="cap clip" id="cap-8" data-start="74.2" data-duration="2.8" data-track-index="10"><span class="cap-in" id="cap-8-in">Five themes. macOS, Windows, Linux.</span></div>
+	</div>
+
+	<!-- Vertical cut only: brand line under the stage. -->
+	<div id="vbrand"><img src="assets/app/logo.png" alt="" /><span>OAKe Desktop</span></div>
+</div>
+
+<!-- Reused markup: the top bar and Home, cloned into the window and the five theme copies. -->
+<template id="tpl-topbar">
+	<header class="topbar">
+		<span class="brand"><img src="assets/app/logo.png" alt="" width="24" height="24" /><span>OAKe</span></span>
+		<div class="topbar-end">
+			<span class="search-trigger"><i data-icon="search"></i><span class="search-trigger-label">Search folders &amp; settings</span><kbd class="kbd">⌘K</kbd></span>
+			<button class="btn ghost" type="button">Check a file</button>
+			<button class="icon-btn theme-btn" type="button"><i data-icon="palette"></i></button>
+			<button class="icon-btn" type="button"><i data-icon="gear"></i></button>
+		</div>
+	</header>
+</template>
+<template id="tpl-home">
+	<div class="page wide">
+		<section class="dropzone compact">
+			<span class="oak-trigger oak-trigger-compact" data-oak="hero:compact"></span>
+			<h1>Protect another folder</h1>
+			<button class="btn primary large" type="button">Add a folder</button>
+			<p class="small muted">or drop one here</p>
+		</section>
+		<div class="home-bar"><div><h2 class="section" style="display:inline">Your folders</h2><span class="home-summary">1 folder</span></div></div>
+		<ul class="cards"><li class="card-slot">
+			<span class="card">
+				<span class="card-head"><span class="card-meta"><span class="card-name">thesis-draft</span><span class="card-path">~/Documents/thesis-draft</span></span><span class="card-oak" data-oak="stage:sapling"></span></span>
+				<span class="card-status"><p class="status tone-ok"><span class="dot"></span><span class="stack"><span class="cs-saved">Saved, proof coming soon</span><span class="cs-confirmed">Proven Dec 17, 2:18 PM · Confirmed on Bitcoin</span></span></p></span>
+			</span>
+		</li></ul>
+	</div>
+</template>
+<template id="tpl-themepop">
+	<div class="theme-popover v-pop">
+		<div class="theme-popover-title">Theme</div>
+		<span class="theme-pop-item" data-t="light"><span class="theme-dots" style="background:#f8fafc"><span style="background:#ffffff"></span><span style="background:#e04528"></span></span><span class="theme-pop-meta"><span>Light</span><span class="theme-pop-sub">Crisp slate and ember</span></span><span class="theme-pop-check"><i data-icon="check"></i></span></span>
+		<span class="theme-pop-item" data-t="dark"><span class="theme-dots" style="background:#0a0c10"><span style="background:#11141b"></span><span style="background:#ff5533"></span></span><span class="theme-pop-meta"><span>Dark</span><span class="theme-pop-sub">Deep obsidian and ember</span></span><span class="theme-pop-check"><i data-icon="check"></i></span></span>
+		<span class="theme-pop-item" data-t="parchment"><span class="theme-dots" style="background:#f6f1e7"><span style="background:#fdfaf3"></span><span style="background:#b9581c"></span></span><span class="theme-pop-meta"><span>Parchment</span><span class="theme-pop-sub">Warm archival vellum and copper</span></span><span class="theme-pop-check"><i data-icon="check"></i></span></span>
+		<span class="theme-pop-item" data-t="forest"><span class="theme-dots" style="background:#0c1411"><span style="background:#121e19"></span><span style="background:#34b378"></span></span><span class="theme-pop-meta"><span>Forest</span><span class="theme-pop-sub">Deep oak woodland and lichen</span></span><span class="theme-pop-check"><i data-icon="check"></i></span></span>
+		<span class="theme-pop-item" data-t="midnight"><span class="theme-dots" style="background:#0d1021"><span style="background:#141933"></span><span style="background:#7c6cff"></span></span><span class="theme-pop-meta"><span>Midnight</span><span class="theme-pop-sub">Nocturnal indigo and violet</span></span><span class="theme-pop-check"><i data-icon="check"></i></span></span>
+	</div>
+</template>
+
+<script>const COMP_ID = 'main';</script>
+<script src="assets/film/film.js"></script>
+</body>
+</html>

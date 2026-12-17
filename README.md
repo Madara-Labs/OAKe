@@ -1,5 +1,9 @@
 # OAKe — Open Attestation Kernel
 
+<!-- Explainer video: replace this comment with the github.com/user-attachments/assets/... link
+     GitHub gives you when you drag video/out/oake-desktop-explainer-1080p.mp4 into the README editor.
+     Put the bare URL on its own line so it renders as an inline player. -->
+
 **Local-First Cryptographic Provenance CLI & Cross-Platform Desktop App**  
 Licensed under the **Apache License, Version 2.0** (`Copyright 2026 Madara Labs`).
 
