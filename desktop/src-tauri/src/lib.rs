@@ -423,6 +423,97 @@ fn open_in_browser(url: &str) -> Result<(), String> {
         .map_err(|e| format!("Couldn't open the browser: {}", e))
 }
 
+// ---------------------------------------------------------------------------
+// Google Drive: sign-in, folder browsing, mirrors, uploads. All network work runs in
+// `oake_core::drive` on a worker thread; the page never talks to Google.
+// ---------------------------------------------------------------------------
+
+use oake_core::drive::{self, api::DriveItem, mirror::MirrorResult, tokens, upload::UploadResult};
+
+fn drive_token() -> Result<String, String> {
+    tokens::current_access_token(&tokens::KeychainStore)
+}
+
+fn drive_account() -> String {
+    tokens::status(&tokens::KeychainStore)
+        .email
+        .unwrap_or_else(|| "account".to_string())
+}
+
+#[tauri::command]
+async fn drive_status() -> Result<tokens::DriveStatus, String> {
+    run_on_worker_thread(|| Ok(tokens::status(&tokens::KeychainStore))).await
+}
+
+#[tauri::command]
+async fn drive_sign_in() -> Result<tokens::DriveStatus, String> {
+    run_on_worker_thread(|| {
+        let t = drive::auth::sign_in(&open_in_browser)?;
+        tokens::save_sign_in(&tokens::KeychainStore, &t)?;
+        tokens::remember_sign_in(&t);
+        Ok(tokens::status(&tokens::KeychainStore))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_sign_out() -> Result<(), String> {
+    run_on_worker_thread(|| tokens::disconnect(&tokens::KeychainStore)).await
+}
+
+#[tauri::command]
+async fn drive_list_folders(
+    parent_id: Option<String>,
+    offline: bool,
+) -> Result<Vec<DriveItem>, String> {
+    run_on_worker_thread(move || {
+        drive::require_online(offline)?;
+        drive::api::list_folders(&drive_token()?, parent_id.as_deref())
+    })
+    .await
+}
+
+/// Mirror a Drive folder locally and protect the mirror like any other folder.
+#[tauri::command]
+async fn drive_add_folder(
+    folder_id: String,
+    folder_name: String,
+    export_native: bool,
+    offline: bool,
+) -> Result<MirrorResult, String> {
+    run_on_worker_thread(move || {
+        drive::require_online(offline)?;
+        let result = drive::mirror::mirror_folder(
+            &drive_token()?,
+            &drive_account(),
+            &folder_id,
+            &folder_name,
+            export_native,
+        )?;
+        oake_core::add_workspace(result.path.clone())?;
+        Ok(result)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_resync(path: String, offline: bool) -> Result<MirrorResult, String> {
+    run_on_worker_thread(move || {
+        drive::require_online(offline)?;
+        drive::mirror::resync(&drive_token()?, std::path::Path::new(&path))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_upload_folder(path: String, offline: bool) -> Result<UploadResult, String> {
+    run_on_worker_thread(move || {
+        drive::require_online(offline)?;
+        drive::upload::upload_folder(&drive_token()?, std::path::Path::new(&path))
+    })
+    .await
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -570,6 +661,13 @@ pub fn run() {
             get_pending_open_paths,
             set_tray_status,
             open_public_record,
+            drive_status,
+            drive_sign_in,
+            drive_sign_out,
+            drive_list_folders,
+            drive_add_folder,
+            drive_resync,
+            drive_upload_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OAKe Desktop");
