@@ -1,3 +1,4 @@
+pub mod drive;
 pub mod ignore;
 pub mod oake_core;
 pub mod snapshot;
