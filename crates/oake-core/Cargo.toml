@@ -23,6 +23,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 dirs = "5"
 flate2 = "1"
 url = "2"
+md-5 = "0.10"
 base64 = "0.22"
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 
