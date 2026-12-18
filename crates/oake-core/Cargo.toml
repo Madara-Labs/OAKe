@@ -26,6 +26,15 @@ url = "2"
 base64 = "0.22"
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
