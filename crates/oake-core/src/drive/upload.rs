@@ -11,7 +11,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const CHUNK: u64 = 4 * 1024 * 1024; // must be a multiple of 256 KiB
-const STATE_FILE: &str = ".oake/drive-upload.json";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct UploadResult {
@@ -130,7 +129,11 @@ fn upload_file(
     let (method, url, meta) = match existing_id {
         Some(id) => (
             reqwest::Method::PATCH,
-            format!("{}/upload/drive/v3/files/{id}", config::api_base()),
+            format!(
+                "{}/upload/drive/v3/files/{}",
+                config::api_base(),
+                url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+            ),
             serde_json::json!({}),
         ),
         None => (
@@ -213,7 +216,12 @@ pub fn upload_folder(token: &str, local_path: &Path) -> Result<UploadResult, Str
         .map(|n| n.to_string_lossy().to_string())
         .ok_or("This folder has no name")?;
 
-    let state_path = root.join(STATE_FILE);
+    // Upload state lives under OAKE_HOME, keyed by the folder's canonical path, never inside
+    // the folder: a shared folder could otherwise carry forged Drive ids.
+    let state_path = crate::oake_core::get_oake_home()?.join("drive-uploads").join(format!(
+        "{}.json",
+        hex::encode(sha2::Sha256::digest(root.to_string_lossy().as_bytes()))
+    ));
     let mut st: UpState = fs::read(&state_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -431,6 +439,25 @@ mod tests {
         assert_eq!(store.lock().unwrap().patches, 1);
         let st = store.lock().unwrap();
         assert!(st.files.iter().any(|f| f.1 == "a.txt" && f.3 == b"alpha v2"));
+        teardown();
+    }
+
+    #[test]
+    fn upload_state_is_never_read_from_the_folder_itself() {
+        let (_g, _s, store) = setup();
+        let p = project();
+        // a forged state file shipped inside a shared folder
+        fs::write(
+            p.join(".oake/drive-upload.json"),
+            r#"{"project_id":"ATTACKER","dirs":{},"files":{"a.txt":{"id":"VICTIM","md5":"00"}}}"#,
+        )
+        .unwrap();
+        let r = upload_folder("tok", &p).unwrap();
+        assert_ne!(r.drive_folder_id, "ATTACKER");
+        let st = store.lock().unwrap();
+        assert!(st.files.iter().all(|f| f.2 != "ATTACKER"));
+        assert!(st.files.iter().any(|f| f.1 == "a.txt"), "a.txt must be uploaded fresh");
+        assert_eq!(st.patches, 0, "no existing file may be patched from forged state");
         teardown();
     }
 

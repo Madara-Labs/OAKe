@@ -500,7 +500,8 @@ async fn drive_add_folder(
 async fn drive_resync(path: String, offline: bool) -> Result<MirrorResult, String> {
     run_on_worker_thread(move || {
         drive::require_online(offline)?;
-        drive::mirror::resync(&drive_token()?, std::path::Path::new(&path))
+        let path = drive::require_registered_workspace(&path)?;
+        drive::mirror::resync(&drive_token()?, &path)
     })
     .await
 }
@@ -509,7 +510,8 @@ async fn drive_resync(path: String, offline: bool) -> Result<MirrorResult, Strin
 async fn drive_upload_folder(path: String, offline: bool) -> Result<UploadResult, String> {
     run_on_worker_thread(move || {
         drive::require_online(offline)?;
-        drive::upload::upload_folder(&drive_token()?, std::path::Path::new(&path))
+        let path = drive::require_registered_workspace(&path)?;
+        drive::upload::upload_folder(&drive_token()?, &path)
     })
     .await
 }

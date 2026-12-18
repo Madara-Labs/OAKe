@@ -114,10 +114,29 @@ impl State {
     fn load(root: &Path) -> Result<State, String> {
         let raw = fs::read(root.join(STATE_FILE))
             .map_err(|_| "This folder is not a Google Drive mirror".to_string())?;
-        let mut st: State = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let mut st: State = serde_json::from_slice(&raw)
+            .map_err(|_| "This folder is not a Google Drive mirror".to_string())?;
+        // The state file lives in a folder a user could have copied from anywhere; never trust
+        // its paths. Every path must be a plain relative path of safe components.
+        let all_valid = st.dirs.values().chain(st.files.values().map(|f| &f.path)).all(|p| valid_rel(p));
+        if !all_valid {
+            return Err("The Google Drive mirror's saved state is damaged; add the folder again".to_string());
+        }
         st.rebuild_taken();
         Ok(st)
     }
+}
+
+/// A relative path made only of components `safe_component` could have produced.
+fn valid_rel(p: &str) -> bool {
+    !p.is_empty()
+        && p.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && safe_component(c) == c
+                && !c.contains(['/', '\\', ':'])
+        })
 }
 
 fn abs(root: &Path, rel: &str) -> PathBuf {
@@ -219,6 +238,15 @@ pub fn mirror_folder(
 }
 
 pub fn resync(token: &str, mirror_path: &Path) -> Result<MirrorResult, String> {
+    // Only folders OAKe itself created under <OAKE_HOME>/drive may be resynced.
+    let not_a_mirror = || "This folder is not a Google Drive mirror".to_string();
+    let drive_root = fs::canonicalize(crate::oake_core::get_oake_home()?.join("drive"))
+        .map_err(|_| not_a_mirror())?;
+    let canonical = fs::canonicalize(mirror_path).map_err(|_| not_a_mirror())?;
+    if !canonical.starts_with(&drive_root) || canonical == drive_root {
+        return Err(not_a_mirror());
+    }
+    let mirror_path = canonical.as_path();
     let mut st = State::load(mirror_path)?;
     // Fetch first: a revoked token fails here, before anything on disk is touched.
     let cs = api::changes(token, &st.start_page_token)?;
@@ -527,6 +555,47 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "fresh");
         assert!(!root.join("gone.txt").exists());
         assert_eq!(r2.files, 2);
+        teardown();
+    }
+
+    #[test]
+    fn resync_refuses_folders_outside_the_drive_directory() {
+        let (_g, env) = setup(vec![]);
+        let outside = env.home.join("not-a-mirror");
+        fs::create_dir_all(outside.join(".oake")).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        fs::write(
+            outside.join(".oake/drive-mirror.json"),
+            r#"{"folder_id":"ROOT","start_page_token":"s1","export_native":false,"dirs":{},"files":{"x":{"path":"keep.txt","md5":null}}}"#,
+        )
+        .unwrap();
+        *env.drive.changes.lock().unwrap() =
+            (200, r#"{"newStartPageToken":"s2","changes":[{"fileId":"x","removed":true}]}"#.into());
+        let e = resync("tok", &outside).unwrap_err();
+        assert!(e.contains("not a Google Drive mirror"), "{e}");
+        assert!(outside.join("keep.txt").exists());
+        teardown();
+    }
+
+    #[test]
+    fn resync_rejects_forged_state_paths() {
+        let (_g, env) = setup(vec![file("f1", "a.txt", "ROOT", "alpha")]);
+        let r = mirror_folder("tok", "me", "ROOT", "T", false).unwrap();
+        let root = Path::new(&r.path);
+        let victim = env.home.join("victim.txt");
+        fs::write(&victim, "precious").unwrap();
+        for bad in ["../../../../victim.txt", "/etc/hosts", ".oake/drive-mirror.json", "a//b", ""] {
+            let state = format!(
+                r#"{{"folder_id":"ROOT","start_page_token":"s1","export_native":false,"dirs":{{}},"files":{{"x":{{"path":{},"md5":null}}}}}}"#,
+                serde_json::to_string(bad).unwrap()
+            );
+            fs::write(root.join(".oake/drive-mirror.json"), state).unwrap();
+            *env.drive.changes.lock().unwrap() =
+                (200, r#"{"newStartPageToken":"s2","changes":[{"fileId":"x","removed":true}]}"#.into());
+            assert!(resync("tok", root).is_err(), "accepted forged path {bad:?}");
+            assert!(victim.exists());
+            assert!(Path::new("/etc/hosts").exists());
+        }
         teardown();
     }
 
