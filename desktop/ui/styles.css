@@ -1593,3 +1593,9 @@ dialog.spotlight {
 	.settings-nav-grid { grid-template-columns: 1fr; }
 	.storage-viz-card { grid-template-columns: 1fr; }
 }
+
+/* Google Drive folder browser */
+.drive-list { list-style: none; margin: 8px 0; padding: 0; max-height: 46vh; overflow: auto; border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 8px; }
+.drive-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; }
+.drive-row + .drive-row { border-top: 1px solid var(--line, rgba(127,127,127,.2)); }
+.drive-name { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

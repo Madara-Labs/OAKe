@@ -62,7 +62,8 @@
 		saving: new Set(), // folders with a snapshot scan currently in flight
 		busyModal: false,
 		flow: null, // the dialog currently open: { kind, ... }
-		proofDrawerSnapId: null
+		proofDrawerSnapId: null,
+		drive: { status: null } // Google Drive: { configured, connected, email }
 	};
 
 	function readJson(key, fallback) {
@@ -703,7 +704,7 @@
 			<h1 id="dz-title">${compact ? 'Protect another folder' : 'Prove when you made your work'}</h1>
 			${compact ? '' : '<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>'}
 			<button class="btn primary large" type="button" data-action="choose-folder">Add a folder</button>
-			<p class="small muted">or drop one here</p>
+			<p class="small muted">or drop one here, or <button class="link" type="button" data-action="drive-add">add one from Google Drive</button></p>
 			${compact ? '' : '<p class="small"><button class="link" type="button" data-action="check-pick">Got a file someone sent you? Check it</button></p>'}
 		</section>`;
 	}
@@ -891,6 +892,7 @@
 			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}"${pn.cooldownUntil ? ` title="${esc(pn.note)}"` : ''} ${pn.disabled ? 'disabled' : ''}>Prove now</button>
 			<button role="menuitem" type="button" data-action="replay-folder" ${state.folder?.snaps?.length ? '' : 'disabled'}>Replay &amp; verify versions</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
+			${driveMenuItem(path)}
 			${publishItem}
 			<hr />
 			<button role="menuitem" type="button" data-action="storage-open" data-path="${esc(path)}">Storage &amp; safe pruning…</button>
@@ -2729,6 +2731,7 @@
 			key: ICON.key,
 			'key-handover': ICON.key,
 			storage: ICON.disk,
+			drive: ICON.disk,
 			updates: ICON.update,
 			shortcuts: ICON.keyboard
 		};
@@ -3363,6 +3366,7 @@
 			{ id: 'background', title: 'Background & Notifications', sub: bgParts.join(' · ') },
 			{ id: 'key', title: 'Signing Key & Handover', sub: keySummary },
 			{ id: 'storage', title: 'Storage & Safe Pruning', sub: storageSummary },
+			{ id: 'drive', title: 'Google Drive', sub: driveSummary() },
 			{ id: 'updates', title: 'Updates', sub: 'Check for and install signed releases' },
 			{ id: 'shortcuts', title: 'Keyboard Shortcuts', sub: 'Navigation and Replay hotkeys' }
 		];
@@ -3458,6 +3462,12 @@
 					title: 'Storage & Safe Pruning',
 					subtitle: 'Inspect disk usage across protected folders, compact history, or safely prune unproven saves.',
 					body: `<div id="settings-storage"><p class="small muted">Measuring local history size…</p></div>`
+				};
+			case 'drive':
+				return {
+					title: 'Google Drive',
+					subtitle: 'Add folders from Drive, or upload OAKe folders and their proofs to it.',
+					body: `<div id="settings-drive"><p class="small muted">Checking Google Drive…</p></div>`
 				};
 			case 'updates':
 				return {
@@ -3677,6 +3687,7 @@
 	}
 
 	function hydrateSettingsSection(section) {
+		if (section === 'drive') refreshSettingsDrive();
 		if (!state.identity) {
 			call('get_identity').then((id) => {
 				state.identity = id;
@@ -3818,6 +3829,259 @@
 	}
 
 	// ========================================================================
+	// Google Drive
+	// ========================================================================
+	// All Google traffic happens in Rust. This page only calls the drive_* commands.
+
+	const KEY_DRIVE_MIRRORS = 'oake.driveMirrors';
+	const driveMirrors = new Set(readJson(KEY_DRIVE_MIRRORS, []));
+	const isDriveMirror = (path) => driveMirrors.has(path);
+	function rememberDriveMirror(path) {
+		driveMirrors.add(path);
+		try { localStorage.setItem(KEY_DRIVE_MIRRORS, JSON.stringify([...driveMirrors])); } catch { /* storage full: the backend still refuses uploads of mirrors */ }
+	}
+
+	function driveSummary() {
+		const st = state.drive.status;
+		if (!st) return 'Add Drive folders, upload folders and proofs';
+		if (!st.configured) return 'Not set up in this build';
+		return st.connected ? `Connected as ${st.email || 'your Google account'}` : 'Not connected';
+	}
+
+	async function driveCall(cmd, args = {}) {
+		try {
+			return await rawInvoke(cmd, args);
+		} catch (err) {
+			const raw = String(err?.message || err);
+			if (raw === 'reconnect_google') {
+				state.drive.status = { ...(state.drive.status || { configured: true }), connected: false };
+				throw new Error('Your Google sign-in expired. Connect Google Drive again.');
+			}
+			throw new Error(raw.length < 200 ? raw : 'Google Drive could not finish that. Try again in a moment.');
+		}
+	}
+
+	async function loadDriveStatus() {
+		try { state.drive.status = await rawInvoke('drive_status'); } catch { state.drive.status = { configured: false, connected: false, email: null }; }
+		return state.drive.status;
+	}
+
+	function driveMenuItem(path) {
+		return isDriveMirror(path)
+			? '<button role="menuitem" type="button" data-action="drive-resync-open">Update from Google Drive</button>'
+			: '<button role="menuitem" type="button" data-action="drive-upload-open">Upload to Google Drive…</button>';
+	}
+
+	/** Returns true when Drive can be used now; otherwise explains why or starts sign-in, then continues with `next`. */
+	async function ensureDrive(next) {
+		if (offlineNow()) { toast('Google Drive needs an internet connection.'); return false; }
+		const st = await loadDriveStatus();
+		if (!st.configured) { toast('Google Drive is not set up in this build of OAKe.'); return false; }
+		if (st.connected) return true;
+		showDriveConnect(next);
+		return false;
+	}
+
+	function showDriveConnect(next) {
+		state.flow = { kind: 'drive-connect', next };
+		showModal(dlg('Connect Google Drive',
+			`<p>OAKe will open your browser so you can sign in with Google.</p>
+			<p class="small muted">It asks to read your Drive files, so it can copy a folder you choose, and to create the files it uploads. It never changes or deletes anything you already have in Drive. You can disconnect at any time in Settings.</p>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="drive-connect-run" data-autofocus>Continue in browser</button>`));
+	}
+
+	async function driveConnectRun() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-connect' || state.busyModal) return;
+		state.busyModal = true;
+		const btn = modal().querySelector('[data-action="drive-connect-run"]');
+		if (btn) { btn.disabled = true; btn.textContent = 'Waiting for Google…'; }
+		try {
+			state.drive.status = await driveCall('drive_sign_in');
+		} catch (err) {
+			state.busyModal = false;
+			if (btn) { btn.disabled = false; btn.textContent = 'Continue in browser'; }
+			toast(err.message, 'error');
+			return;
+		}
+		const next = f.next;
+		closeModal();
+		toast(`Connected to Google Drive${state.drive.status.email ? ` as ${state.drive.status.email}` : ''}.`);
+		if (next?.kind === 'add') openDriveBrowser();
+		else if (next?.kind === 'upload') openDriveUpload(next.path);
+		else if (next?.kind === 'settings') showSettings('drive');
+	}
+
+	async function startDriveAdd() {
+		if (await ensureDrive({ kind: 'add' })) openDriveBrowser();
+	}
+
+	function openDriveBrowser() {
+		state.flow = { kind: 'drive-browse', stack: [{ id: null, name: 'My Drive' }], items: null, error: null, busy: null };
+		renderDriveBrowser();
+		loadDriveFolders();
+	}
+
+	async function loadDriveFolders() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-browse') return;
+		const here = f.stack[f.stack.length - 1];
+		f.items = null; f.error = null;
+		renderDriveBrowser();
+		try {
+			const items = await driveCall('drive_list_folders', { parent_id: here.id, offline: offlineNow() });
+			if (state.flow !== f) return;
+			f.items = items;
+		} catch (err) {
+			if (state.flow !== f) return;
+			f.error = err.message;
+		}
+		renderDriveBrowser();
+	}
+
+	function renderDriveBrowser() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-browse') return;
+		const path = f.stack.map((s) => s.name).join(' / ');
+		let list;
+		if (f.busy) list = `<p role="status">Copying “${esc(f.busy)}” from Google Drive. Large folders can take a while. Keep OAKe open.</p>`;
+		else if (f.error) list = `<p class="small" role="alert">${esc(f.error)}</p>`;
+		else if (!f.items) list = '<p class="small muted" role="status">Loading folders…</p>';
+		else if (!f.items.length) list = '<p class="small muted">No folders here.</p>';
+		else list = `<ul class="drive-list">${f.items.map((it, i) => `<li class="drive-row">
+				<button class="link drive-name" type="button" data-action="drive-open" data-idx="${i}">${esc(it.name)}</button>
+				<button class="btn small" type="button" data-action="drive-pick" data-idx="${i}">Add</button></li>`).join('')}</ul>`;
+		const exportBox = f.busy ? '' : `<label class="opt"><input type="checkbox" id="drive-export"${f.exportNative ? ' checked' : ''}> <span>Also save Google Docs, Sheets and Slides once, as Word, Excel and PowerPoint copies<br><span class="small muted">These are exports, labeled “exported copy”. Without this they are left out, because Google stores them as live documents with no fixed file.</span></span></label>`;
+		showModal(dlg('Add a folder from Google Drive',
+			`<p class="small muted">${esc(path)}</p>${list}${exportBox}<p class="small muted">OAKe copies the folder to this computer and protects the copy. Changes made in Drive can be pulled in later with “Update from Google Drive”.</p>`,
+			`${f.stack.length > 1 && !f.busy ? '<button class="btn" type="button" data-action="drive-back">Back</button>' : ''}<button class="btn" type="button" data-action="close-modal"${f.busy ? ' disabled' : ''}>${f.busy ? 'Working…' : 'Close'}</button>`), { wide: true, focus: !f.busy });
+	}
+
+	async function driveBrowseOpen(el) {
+		const f = state.flow;
+		const it = f?.items?.[Number(el.dataset.idx)];
+		if (!it || f.busy) return;
+		f.exportNative = Boolean($('drive-export')?.checked);
+		f.stack.push({ id: it.id, name: it.name });
+		loadDriveFolders();
+	}
+
+	function driveBrowseBack() {
+		const f = state.flow;
+		if (!f || f.busy || f.stack.length < 2) return;
+		f.exportNative = Boolean($('drive-export')?.checked);
+		f.stack.pop();
+		loadDriveFolders();
+	}
+
+	async function driveBrowsePick(el) {
+		const f = state.flow;
+		const it = f?.items?.[Number(el.dataset.idx)];
+		if (!it || f.busy) return;
+		f.exportNative = Boolean($('drive-export')?.checked);
+		f.busy = it.name;
+		state.busyModal = true;
+		renderDriveBrowser();
+		let res;
+		try {
+			res = await driveCall('drive_add_folder', { folder_id: it.id, folder_name: it.name, export_native: f.exportNative, offline: offlineNow() });
+		} catch (err) {
+			if (state.flow === f) { f.busy = null; f.error = err.message; state.busyModal = false; renderDriveBrowser(); }
+			else toast(err.message, 'error');
+			return;
+		}
+		rememberDriveMirror(res.path);
+		if (res.skipped_native?.length) toast(`${plural(res.skipped_native.length, 'Google document')} left out, because they have no fixed file.`);
+		await protectFolder(res.path, state.publishDefault);
+	}
+
+	async function openDriveUpload(path) {
+		const name = baseName(path);
+		state.flow = { kind: 'drive-upload', path };
+		showModal(dlg(`Upload “${name}” to Google Drive?`,
+			`<p>OAKe copies this folder’s files and its proofs into a folder called <strong>OAKe / ${esc(name)}</strong> in your Google Drive. Excluded files stay out. Files already uploaded and unchanged are skipped.</p>
+			<p class="small muted">This sends your files to Google. Nothing is uploaded unless you do this.</p>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="drive-upload-run" data-autofocus>Upload</button>`));
+	}
+
+	async function driveUploadOpen() {
+		const path = state.folder?.path;
+		if (!path) return;
+		state.menuOpen = false;
+		renderFolder();
+		if (await ensureDrive({ kind: 'upload', path })) openDriveUpload(path);
+	}
+
+	async function driveUploadRun() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-upload' || state.busyModal) return;
+		state.busyModal = true;
+		const btn = modal().querySelector('[data-action="drive-upload-run"]');
+		if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
+		try {
+			const r = await driveCall('drive_upload_folder', { path: f.path, offline: offlineNow() });
+			closeModal();
+			toast(r.uploaded
+				? `Uploaded ${plural(r.uploaded, 'file')} to OAKe / ${baseName(f.path)} in Google Drive.`
+				: 'Everything is already in Google Drive.');
+		} catch (err) {
+			state.busyModal = false;
+			if (btn) { btn.disabled = false; btn.textContent = 'Upload'; }
+			toast(err.message, 'error');
+		}
+	}
+
+	async function driveResyncOpen() {
+		const path = state.folder?.path;
+		if (!path) return;
+		state.menuOpen = false;
+		renderFolder();
+		if (!(await ensureDrive({ kind: 'settings' }))) return;
+		toast('Checking Google Drive for changes…');
+		try {
+			const r = await driveCall('drive_resync', { path, offline: offlineNow() });
+			await saveQuiet(path, { showPhase: true });
+			toast(`Updated from Google Drive. ${plural(r.files, 'file')} in this folder.`);
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function refreshSettingsDrive() {
+		await loadDriveStatus();
+		renderSettingsDrive();
+	}
+
+	function renderSettingsDrive() {
+		const host = $('settings-drive');
+		if (!host) return;
+		const st = state.drive.status || {};
+		if (!st.configured) {
+			host.innerHTML = '<p class="small muted">Google Drive is not set up in this build of OAKe.</p>';
+		} else if (st.connected) {
+			host.innerHTML = `<fieldset><legend>Account</legend>
+				<p>Connected as <strong>${esc(st.email || 'your Google account')}</strong>.</p>
+				<p class="small muted">Use “Add a folder from Google Drive” on the home screen, or “Upload to Google Drive” in a folder’s menu. OAKe only reads Drive when you ask, and only creates files it uploads.</p>
+				<button class="btn" type="button" data-action="drive-disconnect">Disconnect</button></fieldset>`;
+		} else {
+			host.innerHTML = `<fieldset><legend>Account</legend>
+				<p>Not connected.</p>
+				<button class="btn primary" type="button" data-action="drive-settings-connect">Connect Google Drive</button></fieldset>`;
+		}
+	}
+
+	async function driveDisconnect() {
+		try {
+			await driveCall('drive_sign_out');
+			state.drive.status = { ...(state.drive.status || {}), connected: false, email: null };
+			renderSettingsDrive();
+			toast('Disconnected from Google Drive.');
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	// ========================================================================
 	// Events
 	// ========================================================================
 
@@ -3830,6 +4094,16 @@
 		'rustle-oak': (el) => Whimsy.rustle(el, { count: 8, acorns: 1 }),
 		breeze: (el) => { Whimsy.rustle(el, { count: 4, acorns: 0 }); Whimsy.breezeShower(11); },
 		'choose-folder': chooseFolder,
+		'drive-add': startDriveAdd,
+		'drive-connect-run': driveConnectRun,
+		'drive-open': driveBrowseOpen,
+		'drive-back': driveBrowseBack,
+		'drive-pick': driveBrowsePick,
+		'drive-upload-open': driveUploadOpen,
+		'drive-upload-run': driveUploadRun,
+		'drive-resync-open': driveResyncOpen,
+		'drive-disconnect': driveDisconnect,
+		'drive-settings-connect': () => showDriveConnect({ kind: 'settings' }),
 		'reload-folders': loadFolders,
 		'open-folder': (el) => openFolder(el.dataset.path),
 		'open-missing': (el) => {
