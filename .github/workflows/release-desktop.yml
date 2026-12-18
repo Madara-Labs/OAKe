@@ -113,7 +113,8 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
-            libssl-dev
+            libssl-dev \
+            libdbus-1-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -181,6 +182,9 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Baked into the app at build time. A Google "Desktop app" client secret is not confidential.
+          OAKE_GOOGLE_CLIENT_ID: ${{ secrets.OAKE_GOOGLE_CLIENT_ID }}
+          OAKE_GOOGLE_CLIENT_SECRET: ${{ secrets.OAKE_GOOGLE_CLIENT_SECRET }}
         with:
           projectPath: desktop/src-tauri
           releaseId: ${{ needs.draft-release.outputs.id }}
@@ -192,6 +196,9 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Baked into the app at build time. A Google "Desktop app" client secret is not confidential.
+          OAKE_GOOGLE_CLIENT_ID: ${{ secrets.OAKE_GOOGLE_CLIENT_ID }}
+          OAKE_GOOGLE_CLIENT_SECRET: ${{ secrets.OAKE_GOOGLE_CLIENT_SECRET }}
         with:
           projectPath: desktop/src-tauri
           args: --target ${{ matrix.target }}
