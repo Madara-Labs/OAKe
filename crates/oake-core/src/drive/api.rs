@@ -34,20 +34,30 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::time::Duration;
 
+trait JsonBody {
+    fn json_body(self, v: &Value) -> Self;
+}
+impl JsonBody for RequestBuilder {
+    /// The `reqwest` `json` feature is not enabled in this crate, so set the body by hand.
+    fn json_body(self, v: &Value) -> Self {
+        self.header("Content-Type", "application/json").body(v.to_string())
+    }
+}
+
 const FILE_FIELDS: &str = "id,name,mimeType,md5Checksum,size,parents,trashed";
 
 fn escape_q(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-fn get(client: &Client, token: &str, path: &str) -> RequestBuilder {
+pub(crate) fn get(client: &Client, token: &str, path: &str) -> RequestBuilder {
     client
         .get(format!("{}{}", config::api_base(), path))
         .bearer_auth(token)
 }
 
 /// Send with retries on rate limiting (HTTP 429, or 403 with a rate-limit reason).
-fn send(build: impl Fn() -> RequestBuilder) -> Result<Response, String> {
+pub(crate) fn send(build: impl Fn() -> RequestBuilder) -> Result<Response, String> {
     let base = RETRY_BASE_MS.load(Ordering::Relaxed);
     for attempt in 0..=3u32 {
         let resp = build()
@@ -227,6 +237,33 @@ pub fn export(token: &str, id: &str, native_mime: &str, dest: &Path) -> Result<&
     let bytes = resp.bytes().map_err(|e| format!("Download interrupted: {e}"))?;
     std::fs::write(dest, &bytes).map_err(|e| e.to_string())?;
     Ok(ext)
+}
+
+/// A folder named `name` directly inside `parent_id` (`root` for My Drive), if one exists.
+pub fn find_folder(token: &str, name: &str, parent_id: &str) -> Result<Option<String>, String> {
+    let q = format!(
+        "name='{}' and '{}' in parents and trashed=false and mimeType='{FOLDER_MIME}'",
+        escape_q(name),
+        escape_q(parent_id)
+    );
+    Ok(list_query(token, &q)?.into_iter().next().map(|i| i.id))
+}
+
+pub fn create_folder(token: &str, name: &str, parent_id: &str) -> Result<String, String> {
+    let client = Client::new();
+    let body = serde_json::json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent_id] });
+    let resp = send(|| {
+        client
+            .post(format!("{}/drive/v3/files", config::api_base()))
+            .bearer_auth(token)
+            .query(&[("fields", "id")])
+            .json_body(&body)
+    })?;
+    json_of(resp)?
+        .get("id")
+        .and_then(|i| i.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Google Drive did not return a folder id".to_string())
 }
 
 pub fn start_page_token(token: &str) -> Result<String, String> {

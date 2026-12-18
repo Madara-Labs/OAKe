@@ -36,6 +36,20 @@ struct State {
 
 const STATE_FILE: &str = ".oake/drive-mirror.json";
 
+fn is_ignorable(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164
+        | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xE0000..=0xE0FFF)
+}
+
+/// The key file systems effectively compare names by: default-ignorable code points removed,
+/// NFKC-normalised, case-folded. Used for reserved-name checks and collision detection.
+fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.chars().filter(|c| !is_ignorable(*c)).nfkc().collect::<String>().to_lowercase()
+}
+
 /// Make a Drive name safe as one path component: no separators, no reserved characters,
 /// never empty, `.` or `..`, and never colliding with OAKe's internal `.oake` / `.git` names.
 pub fn safe_component(name: &str) -> String {
@@ -53,7 +67,7 @@ pub fn safe_component(name: &str) -> String {
     if s.is_empty() {
         return "_".to_string();
     }
-    let lower = s.to_ascii_lowercase();
+    let lower = fold(&s);
     if matches!(lower.as_str(), ".git" | ".hg" | ".svn") || lower.starts_with(".oake") {
         s = format!("_{s}");
     }
@@ -66,7 +80,7 @@ impl State {
             .dirs
             .values()
             .chain(self.files.values().map(|f| &f.path))
-            .map(|p| p.to_lowercase())
+            .map(|p| fold(p))
             .collect();
     }
 
@@ -76,7 +90,7 @@ impl State {
         let join = |n: &str| if rel_dir.is_empty() { n.to_string() } else { format!("{rel_dir}/{n}") };
         let mut candidate = join(&base);
         let mut n = 2;
-        while self.taken.contains(&candidate.to_lowercase()) {
+        while self.taken.contains(&fold(&candidate)) {
             let (stem, ext) = match base.rfind('.') {
                 Some(i) if i > 0 => (&base[..i], &base[i..]),
                 _ => (base.as_str(), ""),
@@ -84,7 +98,7 @@ impl State {
             candidate = join(&format!("{stem} ({n}){ext}"));
             n += 1;
         }
-        self.taken.insert(candidate.to_lowercase());
+        self.taken.insert(fold(&candidate));
         candidate
     }
 
@@ -287,10 +301,10 @@ fn apply_changes(
             continue;
         }
         let old = st.files.get(&item.id).cloned();
-        let desired = safe_component(&item.name).to_lowercase();
+        let desired = fold(&safe_component(&item.name));
         let in_place = old.as_ref().is_some_and(|o| {
             let (od, on) = o.path.rsplit_once('/').unwrap_or(("", o.path.as_str()));
-            od == dir && on.to_lowercase() == desired
+            od == dir && fold(on) == desired
         });
         if in_place && old.as_ref().unwrap().md5 == item.md5 && item.md5.is_some() {
             continue;
@@ -417,6 +431,38 @@ mod tests {
         assert!(!env.home.join("evil").exists());
         assert_ne!(safe_component(".oake"), ".oake");
         assert_ne!(safe_component(".GIT"), ".GIT");
+        teardown();
+    }
+
+    #[test]
+    fn reserved_names_cannot_be_disguised_with_unicode() {
+        for evil in [
+            ".g\u{200b}it",        // zero-width space inside
+            ".O\u{200d}AKE",       // zero-width joiner, upper case
+            ".\u{ff47}it",         // fullwidth g (NFKC folds to g)
+            ".oa\u{feff}ke",       // BOM
+            ".git\u{00ad}",        // soft hyphen
+            ".OAKE",
+        ] {
+            let got = safe_component(evil);
+            assert!(got.starts_with('_'), "{evil:?} -> {got:?}");
+        }
+        assert_eq!(safe_component("report.docx"), "report.docx");
+        assert_eq!(safe_component(".hidden"), ".hidden");
+    }
+
+    #[test]
+    fn canonically_equivalent_names_are_both_kept() {
+        let (_g, _env) = setup(vec![
+            file("f1", "caf\u{e9}.txt", "ROOT", "composed"),
+            file("f2", "cafe\u{301}.txt", "ROOT", "decomposed"),
+        ]);
+        let r = mirror_folder("tok", "me", "ROOT", "T", false).unwrap();
+        let n = fs::read_dir(&r.path)
+            .unwrap()
+            .filter(|e| !e.as_ref().unwrap().file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(n, 2);
         teardown();
     }
 

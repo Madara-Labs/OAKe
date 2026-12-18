@@ -6,6 +6,7 @@ pub mod auth;
 pub mod config;
 pub mod mirror;
 pub mod tokens;
+pub mod upload;
 
 #[cfg(test)]
 pub(crate) mod testutil;
