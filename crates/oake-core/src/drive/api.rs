@@ -188,6 +188,47 @@ pub fn download(
     result
 }
 
+/// Export format for a Google-native file type: `(extension, export mime type)`.
+pub fn export_format(native_mime: &str) -> Option<(&'static str, &'static str)> {
+    match native_mime {
+        "application/vnd.google-apps.document" => Some((
+            "docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )),
+        "application/vnd.google-apps.spreadsheet" => Some((
+            "xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )),
+        "application/vnd.google-apps.presentation" => Some((
+            "pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )),
+        "application/vnd.google-apps.drawing" => Some(("pdf", "application/pdf")),
+        _ => None,
+    }
+}
+
+/// Export a Google-native file once to `dest`. Returns the extension used.
+pub fn export(token: &str, id: &str, native_mime: &str, dest: &Path) -> Result<&'static str, String> {
+    let (ext, mime) = export_format(native_mime)
+        .ok_or_else(|| "This Google file type cannot be exported".to_string())?;
+    let client = Client::new();
+    let resp = send(|| {
+        get(
+            &client,
+            token,
+            &format!(
+                "/drive/v3/files/{}/export",
+                url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+            ),
+        )
+        .query(&[("mimeType", mime)])
+    })?;
+    let bytes = resp.bytes().map_err(|e| format!("Download interrupted: {e}"))?;
+    std::fs::write(dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(ext)
+}
+
 pub fn start_page_token(token: &str) -> Result<String, String> {
     let client = Client::new();
     let v = json_of(send(|| get(&client, token, "/drive/v3/changes/startPageToken"))?)?;

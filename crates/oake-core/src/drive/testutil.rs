@@ -8,8 +8,16 @@ use std::sync::{Arc, Mutex};
 
 pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Holds both our env lock and the crate-wide `OAKE_HOME` lock used by the other tests.
+pub struct EnvGuard {
+    _env: std::sync::MutexGuard<'static, ()>,
+    _home: std::sync::MutexGuard<'static, ()>,
+}
+
+pub fn env_guard() -> EnvGuard {
+    let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::oake_core::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    EnvGuard { _env: env, _home: home }
 }
 
 #[derive(Clone, Debug)]
@@ -129,4 +137,105 @@ where
         }
     });
     FakeServer { base, requests }
+}
+
+// ---------------------------------------------------------------------------
+// A small in-memory Drive for mirror/upload tests.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct FakeNode {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub parent: String,
+    pub content: Vec<u8>,
+    /// Report a wrong md5Checksum so downloads fail verification.
+    pub corrupt: bool,
+}
+
+pub fn file(id: &str, name: &str, parent: &str, content: &str) -> FakeNode {
+    FakeNode {
+        id: id.into(),
+        name: name.into(),
+        mime: "text/plain".into(),
+        parent: parent.into(),
+        content: content.as_bytes().to_vec(),
+        corrupt: false,
+    }
+}
+
+pub fn folder(id: &str, name: &str, parent: &str) -> FakeNode {
+    FakeNode {
+        id: id.into(),
+        name: name.into(),
+        mime: "application/vnd.google-apps.folder".into(),
+        parent: parent.into(),
+        content: vec![],
+        corrupt: false,
+    }
+}
+
+pub struct FakeDrive {
+    pub nodes: Arc<Mutex<Vec<FakeNode>>>,
+    /// (status, body) returned by GET /drive/v3/changes.
+    pub changes: Arc<Mutex<(u16, String)>>,
+}
+
+pub fn md5_hex(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    hex::encode(Md5::digest(bytes))
+}
+
+pub fn fake_drive(nodes: Vec<FakeNode>) -> (FakeServer, FakeDrive) {
+    let nodes = Arc::new(Mutex::new(nodes));
+    let changes = Arc::new(Mutex::new((200u16, r#"{"newStartPageToken":"s2","changes":[]}"#.to_string())));
+    let (n2, c2) = (nodes.clone(), changes.clone());
+    let server = serve(move |r| {
+        let nodes = n2.lock().unwrap();
+        let p = r.path.as_str();
+        if p == "/drive/v3/files" {
+            let q = r.query.get("q").cloned().unwrap_or_default();
+            let parent = q.split('\'').nth(1).unwrap_or("").to_string();
+            let files: Vec<String> = nodes
+                .iter()
+                .filter(|n| n.parent == parent)
+                .map(|n| {
+                    let md5 = if n.corrupt { "0".repeat(32) } else { md5_hex(&n.content) };
+                    let is_dir = n.mime == "application/vnd.google-apps.folder";
+                    let md5_field = if is_dir || n.mime.starts_with("application/vnd.google-apps.") {
+                        String::new()
+                    } else {
+                        format!(r#","md5Checksum":"{md5}","size":"{}""#, n.content.len())
+                    };
+                    format!(
+                        r#"{{"id":"{}","name":{},"mimeType":"{}","parents":["{}"]{md5_field}}}"#,
+                        n.id,
+                        serde_json::to_string(&n.name).unwrap(),
+                        n.mime,
+                        n.parent
+                    )
+                })
+                .collect();
+            return Resp::json(200, &format!(r#"{{"files":[{}]}}"#, files.join(",")));
+        }
+        if p == "/drive/v3/changes/startPageToken" {
+            return Resp::json(200, r#"{"startPageToken":"s1"}"#);
+        }
+        if p == "/drive/v3/changes" {
+            let c = c2.lock().unwrap();
+            return Resp::json(c.0, &c.1);
+        }
+        if let Some(rest) = p.strip_prefix("/drive/v3/files/") {
+            if let Some(id) = rest.strip_suffix("/export") {
+                let _ = id;
+                return Resp::bytes(200, b"EXPORTED");
+            }
+            if let Some(n) = nodes.iter().find(|n| n.id == rest) {
+                return Resp::bytes(200, &n.content);
+            }
+        }
+        Resp::json(404, "{}")
+    });
+    (server, FakeDrive { nodes, changes })
 }
