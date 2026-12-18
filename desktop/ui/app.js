@@ -3905,11 +3905,13 @@
 			return;
 		}
 		const next = f.next;
-		closeModal();
+		state.busyModal = false;
 		toast(`Connected to Google Drive${state.drive.status.email ? ` as ${state.drive.status.email}` : ''}.`);
+		// Swap the dialog in place: closing first would fire an async 'close' event that clears the next flow.
 		if (next?.kind === 'add') openDriveBrowser();
 		else if (next?.kind === 'upload') openDriveUpload(next.path);
 		else if (next?.kind === 'settings') showSettings('drive');
+		else closeModal();
 	}
 
 	async function startDriveAdd() {
