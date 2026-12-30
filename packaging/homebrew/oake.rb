@@ -4,7 +4,7 @@
 class Oake < Formula
   desc "Local-first cryptographic provenance CLI (Ed25519 + RFC 3161 + OpenTimestamps)"
   homepage "https://github.com/Madara-Labs/OAKe"
-  url "https://github.com/Madara-Labs/OAKe/archive/refs/tags/v0.1.5.tar.gz"
+  url "https://github.com/Madara-Labs/OAKe/archive/refs/tags/v0.1.6.tar.gz"
   # Replace with `shasum -a 256 v0.1.2.tar.gz` when cutting the release tag
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "Apache-2.0"

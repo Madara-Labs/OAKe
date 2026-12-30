@@ -2747,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "oake-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "oake-core",
  "serde",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "oake-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "oake-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "dirs 5.0.1",
  "oake-core",
