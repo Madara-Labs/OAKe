@@ -938,6 +938,8 @@ mod tests {
                 (200, r#"{"newStartPageToken":"s2","changes":[{"fileId":"x","removed":true}]}"#.into());
             assert!(resync("tok", root).is_err(), "accepted forged path {bad:?}");
             assert!(victim.exists());
+            // Windows has no /etc/hosts to lose.
+            #[cfg(unix)]
             assert!(Path::new("/etc/hosts").exists());
         }
         teardown();
