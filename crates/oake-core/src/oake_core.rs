@@ -2829,6 +2829,29 @@ fn parse_single_branch(
     }
 }
 
+/// Parses a whole timestamp tree on a thread with room for `MAX_OTS_TREE_DEPTH` levels of
+/// recursion. The main thread on Windows has 1 MB of stack, which a long proof overflows.
+fn parse_timestamp_tree_on_own_stack(
+    buf: &[u8],
+    offset: usize,
+    current: &[u8],
+) -> OtsTreeParseResult {
+    let failed = || OtsTreeParseResult {
+        next_offset: offset,
+        pending: Vec::new(),
+        bitcoin: Vec::new(),
+        error: Some("Could not check the OTS proof".to_string()),
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || parse_timestamp_tree(buf, offset, current, 0, 0))
+            .ok()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_else(failed)
+    })
+}
+
 fn parse_timestamp_tree(
     buf: &[u8],
     offset: usize,
@@ -2879,7 +2902,7 @@ fn extract_pending_from_continuation(
     calendar_digest32: &[u8; 32],
     continuation_bytes: &[u8],
 ) -> Vec<OtsPendingAttestation> {
-    let tree = parse_timestamp_tree(continuation_bytes, 0, calendar_digest32, 0, 0);
+    let tree = parse_timestamp_tree_on_own_stack(continuation_bytes, 0, calendar_digest32);
     if tree.error.is_some() || tree.next_offset != continuation_bytes.len() {
         return Vec::new();
     }
@@ -2955,7 +2978,7 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         .to_ascii_lowercase();
     let digest_matches = hex::encode(initial_digest) == expected_hex;
 
-    let tree = parse_timestamp_tree(ots_bytes, digest_start + 32, initial_digest, 0, 0);
+    let tree = parse_timestamp_tree_on_own_stack(ots_bytes, digest_start + 32, initial_digest);
     let well_formed = tree.error.is_none()
         && tree.next_offset == ots_bytes.len()
         && !(tree.pending.is_empty() && tree.bitcoin.is_empty());

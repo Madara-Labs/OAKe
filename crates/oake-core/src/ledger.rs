@@ -350,7 +350,7 @@ pub(crate) fn poll_calendar(client: &Client, oake_home: &Path, base_url: &str, c
             state.last_status = Some(200);
             let bytes = read_limited(resp, MAX_OTS_BYTES).unwrap_or_default();
             let commitment = hex::decode(&key).unwrap_or_default();
-            let tree = parse_timestamp_tree(&bytes, 0, &commitment, 0, 0);
+            let tree = parse_timestamp_tree_on_own_stack(&bytes, 0, &commitment);
             if tree.error.is_none() && tree.next_offset == bytes.len() && !tree.bitcoin.is_empty() {
                 PollOutcome::Upgraded(bytes)
             } else {
@@ -384,7 +384,7 @@ pub(crate) fn splice_upgrade(ots: &[u8], commitment_hex: &str, upgrade: &[u8]) -
         return Err("The .ots file is too short".to_string());
     }
     let start = OTS_MAGIC.len() + 2;
-    let tree = parse_timestamp_tree(ots, start + 32, &ots[start..start + 32], 0, 0);
+    let tree = parse_timestamp_tree_on_own_stack(ots, start + 32, &ots[start..start + 32]);
     if tree.error.is_some() {
         return Err("The .ots file is damaged".to_string());
     }

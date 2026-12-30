@@ -218,7 +218,8 @@ describe('GitHub App requirements', () => {
 		assert.match(report.output.summary, /total/);
 	});
 
-	it('answers other requests while it fingerprints a file, and only the formats OAKe has', async () => {
+	// The stand-in for OAKe is a shell script.
+	it('answers other requests while it fingerprints a file, and only the formats OAKe has', { skip: process.platform === 'win32' }, async () => {
 		const log = path.join(root, 'hash.log');
 		const cliPath = path.join(root, 'slow-oake');
 		fs.writeFileSync(cliPath, `#!/bin/sh\necho "$4" >> "${log}"\nsleep 0.3\necho "sha256:$4"\n`, { mode: 0o755 });
