@@ -328,6 +328,13 @@ describe('OAKe GitHub App with many proofs', () => {
 		assert.match(posted.output.summary, /p0004/);
 	});
 
+	it('fails, not neutral, when trusted keys are required and proofs were left unchecked', () => {
+		const requirements = { trustedKeys: 1, coveredFiles: 0, uncovered: [] };
+		for (const options of [{ unchecked: 1 }, { listIncomplete: true }]) {
+			assert.equal(formatCheckRunReport([], { ...options, requirements }).conclusion, 'failure');
+		}
+	});
+
 	it('never passes when GitHub cut the file list short', async () => {
 		for (const listed of [names(2), []]) {
 			const { report, posted } = await check(listed, { treeTruncated: true });

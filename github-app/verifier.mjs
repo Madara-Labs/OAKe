@@ -144,9 +144,9 @@ const fingerprint = (canon, hash) => `${canon} ${String(hash).toLowerCase()}`;
 /** If these bytes are a Git LFS pointer, the SHA-256 of the file it stands for. */
 function lfsPointerOid(bytes) {
 	if (bytes.length > 1024) return null;
-	const text = bytes.toString('utf8');
-	if (!text.startsWith('version https://git-lfs.github.com/spec/v1\n')) return null;
-	return text.match(/^oid sha256:([0-9a-f]{64})$/m)?.[1] ?? null;
+	// The whole file has to be the pointer, so it can't carry anything else.
+	const pointer = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:([0-9a-f]{64})\nsize \d+\n$/;
+	return bytes.toString('utf8').match(pointer)?.[1] ?? null;
 }
 
 /** What a raw proof of these bytes, or of the Git LFS file they point to, has to name. */
@@ -239,7 +239,8 @@ export function applyRequirements(results, { trustedKeys = [], coveredFiles = []
 /**
  * Aggregates individual bundle verification results into a GitHub Check Run payload.
  * `unchecked` counts proofs that were found but not checked. `listIncomplete` means GitHub
- * didn't list every file, so there may be more. With either, the check never passes.
+ * didn't list every file, so there may be more. With either, the check never passes, and it
+ * fails when trusted keys are required, because GitHub lets a neutral check through.
  * `requirements` comes from `applyRequirements`. `settingsError` says why they can't be read.
  */
 export function formatCheckRunReport(
@@ -262,6 +263,7 @@ export function formatCheckRunReport(
 			conclusion = 'failure';
 			title = `${counts.failed} failed, ${counts.verified} verified, ${counts.incomplete} incomplete`;
 		} else if (partial) {
+			if (requirements?.trustedKeys) conclusion = 'failure';
 			title = `Not every proof was checked: ${counts.verified} verified, ${counts.incomplete} incomplete, ${unchecked || 'some'} unchecked`;
 		} else if (counts.incomplete > 0) {
 			conclusion = 'neutral';

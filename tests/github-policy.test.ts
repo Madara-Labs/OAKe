@@ -202,6 +202,13 @@ describe('GitHub App requirements', () => {
 		assert.match(other.output.summary, /Git LFS/);
 	});
 
+	it('does not count a file that only starts like a Git LFS pointer', async () => {
+		const oid = crypto.createHash('sha256').update('first  \n').digest('hex');
+		const disguised = `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 8\nanything else\n`;
+		const report = await check(JSON.stringify({ covered_files: ['paper.tex'] }), { 'paper.tex': disguised });
+		assert.equal(report.conclusion, 'failure');
+	});
+
 	it('stops downloading covered files at a total size', async () => {
 		const files = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`f${i}.bin`, `${i}`]));
 		blobReads = 0;

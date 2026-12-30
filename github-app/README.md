@@ -14,7 +14,7 @@ Zero-dependency Node.js (>= 22) GitHub App that automatically verifies `.oake/pr
 4. The app posts an **OAKe Provenance** Check Run:
    - `success` — All bundles verified (valid Ed25519 signature + at least one verified RFC 3161 timestamp).
    - `neutral` — No bundles found, one or more bundles are `INCOMPLETE` (e.g. offline/unsigned), or not every bundle was checked (more than 200, or more files than GitHub lists at once). The GitHub Action has no such limit.
-   - `failure` — One or more bundles failed cryptographic verification, or a requirement below isn't met.
+   - `failure` — One or more bundles failed cryptographic verification, a requirement below isn't met, or trusted keys are required and not every bundle was checked.
 
 ### Requiring trusted keys and covered files
 
