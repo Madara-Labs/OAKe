@@ -15,31 +15,66 @@ pub trait SecretStore {
 
 pub struct KeychainStore;
 
-impl KeychainStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new("cc.madaralabs.oake", "google-drive").map_err(|e| e.to_string())
+/// One item in the system keychain, by its account name.
+struct KeychainItem(&'static str);
+
+impl KeychainItem {
+    fn entry(&self) -> Result<keyring::Entry, String> {
+        keyring::Entry::new("cc.madaralabs.oake", self.0).map_err(|e| e.to_string())
     }
 }
 
-impl SecretStore for KeychainStore {
+const SIGN_IN: KeychainItem = KeychainItem("google-drive");
+
+impl SecretStore for KeychainItem {
     fn get(&self) -> Result<Option<String>, String> {
-        match Self::entry()?.get_password() {
+        match self.entry()?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(format!("Could not read the system keychain: {e}")),
         }
     }
     fn set(&self, value: &str) -> Result<(), String> {
-        Self::entry()?
+        self.entry()?
             .set_password(value)
             .map_err(|e| format!("Could not write to the system keychain: {e}"))
     }
     fn delete(&self) -> Result<(), String> {
-        match Self::entry()?.delete_credential() {
+        match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(format!("Could not clear the system keychain entry: {e}")),
         }
     }
+}
+
+impl SecretStore for KeychainStore {
+    fn get(&self) -> Result<Option<String>, String> {
+        SIGN_IN.get()
+    }
+    fn set(&self, value: &str) -> Result<(), String> {
+        replace_secret(&SIGN_IN, &KeychainItem("google-drive-new"), value)
+    }
+    fn delete(&self) -> Result<(), String> {
+        SIGN_IN.delete()
+    }
+}
+
+/// Writes `value` to `item`. An item left by another build of the app (a different code
+/// signature) cannot be updated in place, so it is deleted and written again, but only once
+/// writing to `spare` shows that the keychain takes writes at all.
+fn replace_secret(item: &dyn SecretStore, spare: &dyn SecretStore, value: &str) -> Result<(), String> {
+    let Err(first) = item.set(value) else { return Ok(()) };
+    if spare.set(value).is_err() {
+        return Err(first);
+    }
+    let old = item.get().ok().flatten();
+    let _ = item.delete();
+    let replaced = item.set(value);
+    let _ = spare.delete();
+    if let (Err(_), Some(old)) = (&replaced, old) {
+        let _ = item.set(&old);
+    }
+    replaced.map_err(|_| first)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -242,6 +277,44 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(String::from_utf8(seen[0].body.clone()).unwrap().contains("token=RT1"));
         std::env::remove_var("OAKE_GOOGLE_REVOKE_URL");
+    }
+
+    /// A keychain item that refuses the first `refusals` writes.
+    struct Refusing(MemStore, RefCell<usize>);
+    impl SecretStore for Refusing {
+        fn get(&self) -> Result<Option<String>, String> {
+            self.0.get()
+        }
+        fn set(&self, v: &str) -> Result<(), String> {
+            if *self.1.borrow() > 0 {
+                *self.1.borrow_mut() -= 1;
+                return Err("refused".into());
+            }
+            self.0.set(v)
+        }
+        fn delete(&self) -> Result<(), String> {
+            self.0.delete()
+        }
+    }
+
+    #[test]
+    fn a_failed_write_never_loses_the_saved_sign_in() {
+        let item = |refusals| Refusing(MemStore(RefCell::new(Some("old".into()))), RefCell::new(refusals));
+        let spare = |refusals| Refusing(MemStore(RefCell::new(None)), RefCell::new(refusals));
+        let left = |s: &Refusing| s.get().unwrap();
+
+        // Only this item refuses, as one from another build does: it is replaced.
+        let (i, p) = (item(1), spare(0));
+        replace_secret(&i, &p, "new").unwrap();
+        assert_eq!((left(&i), left(&p)), (Some("new".into()), None));
+        // The keychain takes no writes at all: nothing is deleted.
+        let (i, p) = (item(9), spare(9));
+        assert_eq!(replace_secret(&i, &p, "new").unwrap_err(), "refused");
+        assert_eq!(left(&i), Some("old".into()));
+        // The replacement fails after the delete: the old one is put back.
+        let (i, p) = (item(2), spare(0));
+        assert!(replace_secret(&i, &p, "new").is_err());
+        assert_eq!((left(&i), left(&p)), (Some("old".into()), None));
     }
 
     #[test]

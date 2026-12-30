@@ -403,17 +403,13 @@ fn measure_folder_storage_locked(path: &str, name_hint: Option<&str>) -> Result<
 }
 
 pub fn folder_storage_info(path: String) -> Result<FolderStorageInfo, String> {
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     measure_folder_storage_locked(&path, None)
 }
 
 pub fn all_storage_info() -> Result<StorageOverview, String> {
     let workspaces = crate::oake_core::list_workspaces()?;
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let mut folders = Vec::with_capacity(workspaces.len());
     let mut total_bytes = 0u64;
     let mut git_bytes = 0u64;
@@ -456,9 +452,7 @@ pub fn all_storage_info() -> Result<StorageOverview, String> {
 
 pub fn preview_prune_storage(path: String, policy: String) -> Result<PrunePreview, String> {
     let pol = PrunePolicy::parse(&policy)?;
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -604,9 +598,7 @@ pub fn compact_folder_storage(path: String) -> Result<PruneResult, String> {
 
 pub fn prune_folder_storage(path: String, policy: String) -> Result<PruneResult, String> {
     let pol = PrunePolicy::parse(&policy)?;
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let before_info = measure_folder_storage_locked(&path, None)?;
@@ -661,10 +653,9 @@ pub fn prune_folder_storage(path: String, policy: String) -> Result<PruneResult,
         let mut seen_blobs = HashSet::new();
         let mut new_rows: Vec<SnapshotRow> = Vec::with_capacity(kept_old_rows.len());
         let mut prev_commit_oid: Option<Oid> = None;
-        let mut prev_manifest: Option<Manifest> = None;
         let sig = Signature::now("OAKe", "snapshots@oake.local").map_err(ge)?;
 
-        for old_row in &kept_old_rows {
+        for (i, old_row) in kept_old_rows.iter().enumerate() {
             let tree_oid = Oid::from_str(&old_row.tree_id).map_err(ge)?;
             copy_tree_objects(&store.repo, &staging_repo, tree_oid, &mut seen_trees, &mut seen_blobs)?;
             let tree = staging_repo.find_tree(tree_oid).map_err(ge)?;
@@ -682,8 +673,9 @@ pub fn prune_folder_storage(path: String, policy: String) -> Result<PruneResult,
                 .map_err(ge)?;
 
             let cur_manifest = load_manifest(&store, old_row.sequence)?;
+            let prev_manifest = comparable_manifest(&store, &kept_old_rows[..i], &cur_manifest.skipped)?;
             let (added, modified, removed) =
-                diff_manifests(prev_manifest.as_ref(), &cur_manifest.files);
+                diff_manifests(prev_manifest.as_ref(), &cur_manifest.files, &cur_manifest.skipped);
 
             new_rows.push(SnapshotRow {
                 sequence: old_row.sequence,
@@ -700,7 +692,6 @@ pub fn prune_folder_storage(path: String, policy: String) -> Result<PruneResult,
             });
 
             prev_commit_oid = Some(commit_oid);
-            prev_manifest = Some(cur_manifest);
         }
 
         let head_oid = prev_commit_oid.ok_or("No kept snapshots to pack.")?;

@@ -228,8 +228,12 @@ pub fn fake_drive(nodes: Vec<FakeNode>) -> (FakeServer, FakeDrive) {
         }
         if let Some(rest) = p.strip_prefix("/drive/v3/files/") {
             if let Some(id) = rest.strip_suffix("/export") {
-                let _ = id;
-                return Resp::bytes(200, b"EXPORTED");
+                let node = nodes.iter().find(|n| n.id == id);
+                if node.is_some_and(|n| n.corrupt) {
+                    return Resp::json(403, r#"{"error":{"errors":[{"reason":"exportSizeLimitExceeded"}],"code":403}}"#);
+                }
+                let content = node.map(|n| n.content.clone()).unwrap_or_default();
+                return Resp::bytes(200, if content.is_empty() { b"EXPORTED" } else { &content });
             }
             if let Some(n) = nodes.iter().find(|n| n.id == rest) {
                 return Resp::bytes(200, &n.content);

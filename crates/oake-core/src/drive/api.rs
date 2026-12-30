@@ -57,6 +57,9 @@ pub(crate) fn get(client: &Client, token: &str, path: &str) -> RequestBuilder {
 }
 
 /// Send with retries on rate limiting (HTTP 429, or 403 with a rate-limit reason).
+/// Google exports documents up to 10 MB only.
+pub(crate) const TOO_LARGE_TO_EXPORT: &str = "This Google document is too large to export";
+
 pub(crate) fn send(build: impl Fn() -> RequestBuilder) -> Result<Response, String> {
     let base = RETRY_BASE_MS.load(Ordering::Relaxed);
     for attempt in 0..=3u32 {
@@ -76,6 +79,9 @@ pub(crate) fn send(build: impl Fn() -> RequestBuilder) -> Result<Response, Strin
         if limited && attempt < 3 {
             std::thread::sleep(Duration::from_millis(base << attempt));
             continue;
+        }
+        if body.contains("exportSizeLimitExceeded") {
+            return Err(TOO_LARGE_TO_EXPORT.to_string());
         }
         return Err(format!("Google Drive error (HTTP {})", status.as_u16()));
     }

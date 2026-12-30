@@ -7,7 +7,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CLI_PATH, formatCheckRunReport, verifyBundleFile } from './verifier.mjs';
+import {
+	DEFAULT_CLI_PATH,
+	applyRequirements,
+	fingerprintFileSync,
+	formatCheckRunReport,
+	parseTrustedKeys,
+	verifyBundleFile
+} from './verifier.mjs';
 
 function appendGithubOutput(outputs) {
 	const outPath = process.env.GITHUB_OUTPUT;
@@ -61,6 +68,8 @@ export function runAction({
 	offline = String(process.env.INPUT_OFFLINE || 'false').toLowerCase() === 'true',
 	failOnIncomplete = String(process.env.INPUT_FAIL_ON_INCOMPLETE || 'false').toLowerCase() === 'true',
 	caFile = process.env.INPUT_CA_FILE || '',
+	trustedKeys = process.env.INPUT_TRUSTED_KEYS || '',
+	coveredFiles = process.env.INPUT_COVERED_FILES || '',
 	cwd = process.cwd(),
 	cliPath = DEFAULT_CLI_PATH,
 	explicitFiles = []
@@ -101,13 +110,18 @@ export function runAction({
 		const defaultDir = path.join(cwd, '.oake', 'proofs');
 		const searchRoot = targetPath ? path.resolve(cwd, targetPath) : defaultDir;
 		bundles = discoverProofBundles(searchRoot);
+		// A mistyped path must not pass for a check.
+		if (targetPath && bundles.length === 0) {
+			throw new Error(`No proof bundles (.oake.zip) found at the given path: ${targetPath}`);
+		}
 	}
 
 	if (originalFile && bundles.length > 1) {
 		throw new Error('The `file` input can only be used when verifying a single proof bundle.');
 	}
 
-	const results = bundles.map((bundlePath) =>
+	const keys = parseTrustedKeys(trustedKeys.split(/[\s,]+/).filter(Boolean));
+	const verified = bundles.map((bundlePath) =>
 		verifyBundleFile(bundlePath, {
 			displayPath: path.relative(cwd, bundlePath) || path.basename(bundlePath),
 			cliPath,
@@ -116,12 +130,27 @@ export function runAction({
 		})
 	);
 
-	const report = formatCheckRunReport(results, { headSha: process.env.GITHUB_SHA || '' });
+	const { results, requirements } = applyRequirements(verified, {
+		trustedKeys: keys,
+		coveredFiles: coveredFiles
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.map((file) => {
+				try {
+					return { path: file, ...fingerprintFileSync(fs.readFileSync(path.resolve(cwd, file)), { cliPath }) };
+				} catch {
+					return { path: file, problem: 'is missing or cannot be read' };
+				}
+			})
+	});
+
+	const report = formatCheckRunReport(results, { headSha: process.env.GITHUB_SHA || '', requirements });
 	const overallVerdict =
-		results.length === 0
-			? 'NONE'
-			: report.counts.failed > 0
-				? 'FAILED'
+		report.conclusion === 'failure'
+			? 'FAILED'
+			: results.length === 0
+				? 'NONE'
 				: report.counts.incomplete > 0
 					? 'INCOMPLETE'
 					: 'VERIFIED';
@@ -136,7 +165,7 @@ export function runAction({
 	});
 
 	let exitCode = 0;
-	if (report.counts.failed > 0) exitCode = 1;
+	if (report.conclusion === 'failure') exitCode = 1;
 	else if (failOnIncomplete && report.counts.incomplete > 0) exitCode = 2;
 
 	return { exitCode, verdict: overallVerdict, report };

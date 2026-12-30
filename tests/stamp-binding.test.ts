@@ -40,7 +40,8 @@ async function workspace(tsaOptions = {}) {
 		...process.env,
 		OAKE_HOME: path.join(dir, 'home'),
 		OAKE_TEST_TSA_URL: net.tsaUrl,
-		OAKE_TEST_OTS_URL: net.otsUrl
+		OAKE_TEST_OTS_URL: net.otsUrl,
+		OAKE_TEST_TSA_ROOTS: tsa.rootFile
 	};
 	const run = (...args: string[]) => spawnSync(getOakeBin(), args, { cwd: dir, env, encoding: 'utf8' });
 	const capture = (name: string, text: string, ...flags: string[]) => {

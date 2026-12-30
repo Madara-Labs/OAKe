@@ -166,6 +166,11 @@ fn cmd_init(args: &ParsedArgs) -> Result<i32, String> {
     println!("  Public key : {}", res.pubkey);
     println!("  Key file   : {} (0600)", res.key_path);
     println!("  Config file: {}", res.config_path);
+    if let Some(old) = res.old_key_path {
+        println!("  Old key    : {}", old);
+        println!("Proofs you already made stay valid under the old key. To link the two keys, copy the old key into");
+        println!("a folder of its own as id_ed25519.json, then run: OAKE_HOME=<that folder> oake rotate-key --to <folder of the new key>");
+    }
     Ok(0)
 }
 
@@ -188,9 +193,17 @@ fn cmd_capture(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
         None if args.has("commit") => ".",
         None => return Err("Usage: oake capture <file_or_dir> [options]".to_string()),
     };
+    let commit = match args.str("commit").map(str::trim) {
+        Some(rev) if !rev.is_empty() => Some(rev.to_string()),
+        _ if args.has("commit") => {
+            return Err("--commit needs a commit, for example: oake capture --commit HEAD".to_string())
+        }
+        _ => None,
+    };
     let target = resolve_dir(Some(target_str), cwd);
     let opts = CaptureOptions {
         target,
+        commit,
         canon_override: args.str("canon").map(String::from),
         capture_source: args.str("source").unwrap_or("cli").to_string(),
         repo_name: args.str("repo").map(String::from),
@@ -212,7 +225,11 @@ fn cmd_capture(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
         CaptureOutcome::DryRun {
             payloads,
             empty_files,
+            warnings,
         } => {
+            for w in warnings {
+                eprintln!("Warning: {}", w);
+            }
             for name in empty_files {
                 eprintln!(
                     "Warning: {} is empty. Its proof shows nothing about your work.",
@@ -226,7 +243,10 @@ fn cmd_capture(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
             };
             println!("{}", out);
         }
-        CaptureOutcome::RemoteOnly { items, empty_files } => {
+        CaptureOutcome::RemoteOnly { items, empty_files, warnings } => {
+            for w in warnings {
+                eprintln!("Warning: {}", w);
+            }
             for name in empty_files {
                 eprintln!(
                     "Warning: {} is empty. Its proof shows nothing about your work.",
@@ -248,6 +268,7 @@ fn cmd_capture(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
             empty_files,
             warnings,
             ots_rate_limited_secs,
+            publish_error,
         } => {
             for name in empty_files {
                 eprintln!(
@@ -280,6 +301,10 @@ fn cmd_capture(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
                     pub_suffix
                 );
             }
+            if let Some(err) = publish_error {
+                eprintln!("oake error: {}", one_line(&err));
+                return Ok(1);
+            }
         }
     }
     Ok(0)
@@ -297,16 +322,17 @@ fn cmd_log(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     }
     println!(
         "OAKe Local Provenance Log ({}/.oake/index.jsonl):",
-        res.project_root
+        one_line(&res.project_root)
     );
+    // The log can come with a folder from someone else.
     for row in &res.entries {
-        let published = row.published_to.as_deref().unwrap_or("local-only");
+        let published = one_line(row.published_to.as_deref().unwrap_or("local-only"));
         println!(
             "  #{}  {}  {}  ots={}  tsas={}  published_to={}",
             row.sequence,
-            row.entry_id,
-            row.artifact_hash,
-            row.ots_status,
+            one_line(&row.entry_id),
+            one_line(&row.artifact_hash),
+            one_line(&row.ots_status),
             row.tsa_count,
             published
         );
@@ -335,11 +361,11 @@ fn cmd_push(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     }
     for item in &summary.results {
         if let Some(ref err) = item.error {
-            eprintln!("Failed to push {}: {}", item.entry_id, err);
+            eprintln!("Failed to push {}: {}", one_line(&item.entry_id), one_line(err));
         } else {
             println!(
                 "Pushed {} -> {}/v1/witness (witnessed={}, deduplicated={})",
-                item.entry_id, summary.endpoint, item.witnessed, item.deduplicated
+                one_line(&item.entry_id), summary.endpoint, item.witnessed, item.deduplicated
             );
         }
     }
@@ -357,9 +383,12 @@ fn cmd_upgrade(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     let project_dir = args.str("dir").map(PathBuf::from);
     let res = cli_ops::upgrade_target(target.as_deref(), project_dir.as_deref(), cwd)?;
     for msg in res.messages {
-        println!("{}", msg);
+        println!("{}", one_line(&msg));
     }
-    Ok(0)
+    for failure in &res.failures {
+        eprintln!("{}", one_line(failure));
+    }
+    Ok(if res.failures.is_empty() { 0 } else { 1 })
 }
 
 fn cmd_proof(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
@@ -441,6 +470,8 @@ fn print_succession_verify(res: &succession::SuccessionVerifyResult, json_mode: 
                 json!({
                     "valid_header": res.ots_valid_header,
                     "digest_matches": res.ots_digest_matches,
+                    "well_formed": res.ots_well_formed,
+                    "too_long": res.ots_too_long,
                 })
             } else {
                 Value::Null
@@ -500,10 +531,14 @@ fn print_succession_verify(res: &succession::SuccessionVerifyResult, json_mode: 
     } else if res.ots_valid_header {
         format!(
             "header OK, digest {}",
-            if res.ots_digest_matches {
-                "OK"
-            } else {
+            if !res.ots_digest_matches {
                 "MISMATCH"
+            } else if res.ots_too_long {
+                "OK, too long to check"
+            } else if !res.ots_well_formed {
+                "OK, contents DAMAGED"
+            } else {
+                "OK"
             }
         )
     } else {
@@ -665,6 +700,8 @@ fn cmd_verify(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
                     "present": res.ots_present,
                     "valid_header": res.ots_header_valid,
                     "digest_matches": res.ots_digest_matches,
+                    "well_formed": res.ots_well_formed,
+                    "too_long": res.ots_too_long,
                     "steps": res.ots_steps,
                     "status": ots_status_label,
                     "btc_block": res.ots_btc_block,
@@ -739,10 +776,14 @@ fn cmd_verify(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
         } else if res.ots_header_valid {
             format!(
                 "header OK, digest {}, steps={}",
-                if res.ots_digest_matches {
-                    "OK"
-                } else {
+                if !res.ots_digest_matches {
                     "MISMATCH"
+                } else if res.ots_too_long {
+                    "OK, too long to check"
+                } else if !res.ots_well_formed {
+                    "OK, contents DAMAGED"
+                } else {
+                    "OK"
                 },
                 res.ots_steps
             )
@@ -970,6 +1011,15 @@ fn cmd_status(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
+const HOOK_CAPTURE: &str = "capture --source git-hook --commit";
+const HOOK_EXE_PREFIX: &str = "  OAKE_BIN=\"";
+
+/// A hook without the line that says where OAKe was when it was installed, so OAKe
+/// recognises its own hook after it has moved.
+fn without_exe_line(hook: &str) -> Vec<&str> {
+    hook.lines().filter(|l| !l.starts_with(HOOK_EXE_PREFIX)).collect()
+}
+
 fn cmd_install(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     if !args.has("git") {
         return Err("Usage: oake install --git [--dir <repo_dir>]".to_string());
@@ -990,17 +1040,41 @@ fn cmd_install(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "oake".to_string());
 
+    let commands = format!(
+        "OAKE_BIN=\"oake\"\n\
+if ! command -v oake >/dev/null 2>&1; then\n\
+{HOOK_EXE_PREFIX}{exe_path}\"\n\
+fi\n\
+(\"$OAKE_BIN\" {HOOK_CAPTURE} \"$(git rev-parse HEAD)\" \\\n\
+             --repo \"$(basename \"$(git rev-parse --show-toplevel)\")\" >/dev/null 2>&1 &)\n"
+    );
     let hook_content = format!(
         "#!/usr/bin/env bash\n\
 # OAKe post-commit hook (installed by: oake install --git)\n\
 # Hash tracked files at this commit locally; anchor standalone.\n\
-OAKE_BIN=\"oake\"\n\
-if ! command -v oake >/dev/null 2>&1; then\n\
-  OAKE_BIN=\"{exe_path}\"\n\
-fi\n\
-(\"$OAKE_BIN\" capture --source git-hook --commit \"$(git rev-parse HEAD)\" \\\n\
-             --repo \"$(basename \"$(git rev-parse --show-toplevel)\")\" >/dev/null 2>&1 &)\n"
+{commands}"
     );
+
+    // Another tool's hook, or one the user changed, is never overwritten.
+    if fs::symlink_metadata(&hook_path).is_ok() {
+        let existing = fs::read(&hook_path).unwrap_or_default();
+        let existing = String::from_utf8_lossy(&existing);
+        if without_exe_line(&existing) != without_exe_line(&hook_content) {
+            if existing.contains(HOOK_CAPTURE) {
+                println!(
+                    "The post-commit hook already runs OAKe and has other changes, so it was left as it is: {}",
+                    hook_path.display()
+                );
+                return Ok(0);
+            }
+            return Err(format!(
+                "There is already a post-commit hook, so nothing was changed: {}\n\
+If it is a shell script, add these lines to it, before any `exit` or `exec`:\n\n{}",
+                hook_path.display(),
+                commands
+            ));
+        }
+    }
 
     fs::write(&hook_path, hook_content)
         .map_err(|e| format!("Failed to write {}: {}", hook_path.display(), e))?;
@@ -1014,6 +1088,10 @@ fi\n\
         "Installed non-blocking OAKe post-commit hook at {}",
         hook_path.display()
     );
+    // The hook runs unseen, so say now if it can't work here.
+    if let Err(e) = cli_ops::check_commit_access(&repo_dir) {
+        eprintln!("Warning: the hook can't capture commits in this repository. {}", one_line(&e));
+    }
     Ok(0)
 }
 
@@ -1024,6 +1102,9 @@ fi\n\
 fn cmd_snapshot(args: &ParsedArgs, cwd: &Path) -> Result<i32, String> {
     let dir = resolve_dir(args.positionals.first().map(String::as_str).or_else(|| args.str("dir")), cwd);
     let res = snapshot::snapshot_workspace(dir.to_string_lossy().to_string())?;
+    for path in &res.unreadable {
+        eprintln!("Warning: {} couldn't be read, so this version doesn't include it.", one_line(path));
+    }
     if args.has("json") {
         println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
     } else if let Some(snap) = res.snapshot {

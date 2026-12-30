@@ -14,7 +14,7 @@
 use crate::ignore::IgnoreMatcher;
 use crate::oake_core::ledger::{self, LedgerProblem, LedgerRecord, UpgradeResult};
 use crate::oake_core::{
-    anchor_prepared, clean_path_string, ensure_real_dir, expand_user_path, format_iso_millis, generate_ulid_at,
+    anchor_prepared, clean_path_string, ensure_real_dir, expand_user_path, format_iso_millis, generate_ulid_at, lock_home_file,
     get_oake_home, load_or_create_identity_internal, normalize_rel_path, now_iso, now_ms, one_line,
     read_existing_pubkey, read_limited, serialize_canonical_json, sha256_prefixed,
     sign_artifact_payload, verify_bundle, write_atomic, PreparedFilePayload,
@@ -45,6 +45,8 @@ const REPLAY_VERSION: &str = "oake-replay/v1";
 const GENESIS: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 /// Files larger than this are listed in the manifest as skipped, not stored.
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Why a file or folder is in the manifest's `skipped` list: it is there but couldn't be read.
+const UNREADABLE: &str = "unreadable";
 /// A file changed this recently is always re-read, so the stat cache cannot miss an edit.
 const CACHE_TRUST_AFTER_NS: u64 = 2_000_000_000;
 const MAX_TREE_DEPTH: usize = 64;
@@ -53,6 +55,22 @@ const MAX_PACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_PROOF_BYTES: u64 = 24 * 1024 * 1024;
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+struct StoreGuard {
+    // Fields drop in this order: other processes may go on before this one's other threads.
+    _file: fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Only one thread of one OAKe process at a time may use the snapshot stores. Two at once
+/// would both read the same last version and save the next one under the same number.
+fn lock_store() -> Result<StoreGuard, String> {
+    // The lock guards files, not memory, so a thread that crashed holding it left nothing
+    // half-changed here that later callers must be kept from.
+    let thread = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = lock_home_file(&get_oake_home()?, "store.lock")?;
+    Ok(StoreGuard { _file: file, _thread: thread })
+}
 static GIT_ISOLATION: Once = Once::new();
 
 // ============================================================================
@@ -177,6 +195,9 @@ pub struct FolderIgnoreInfo {
 pub struct SnapshotResult {
     pub created: bool,
     pub snapshot: Option<SnapshotSummary>,
+    /// Files and folders that couldn't be read, so this version doesn't include them.
+    #[serde(default)]
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +336,8 @@ struct Manifest {
 struct CacheEntry {
     size: u64,
     mtime_ns: u64,
+    #[serde(default)]
+    ctime_ns: i64,
     sha256: String,
     oid: String,
 }
@@ -818,6 +841,21 @@ fn mtime_ns(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+/// When the file was last changed in any way. Unlike the modified time, programs can't set
+/// it, so it shows an edit that put the old modified time back. Windows doesn't offer it here.
+fn ctime_ns(meta: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
 fn load_cache(store: &Store) -> HashMap<String, CacheEntry> {
     fs::read(store.dir.join("statcache.json"))
         .ok()
@@ -836,6 +874,7 @@ struct PendingFile {
     rel: String,
     size: u64,
     mtime: u64,
+    ctime: i64,
 }
 
 fn ingest_pending_file(
@@ -849,7 +888,7 @@ fn ingest_pending_file(
             return Ok(Err(SkippedFile {
                 path: pending.rel.clone(),
                 size: pending.size,
-                reason: "unreadable".into(),
+                reason: UNREADABLE.into(),
             }));
         }
     };
@@ -859,6 +898,7 @@ fn ingest_pending_file(
     let entry = CacheEntry {
         size: byte_len,
         mtime_ns: pending.mtime,
+        ctime_ns: pending.ctime,
         sha256: sha.clone(),
         oid: oid.to_string(),
     };
@@ -869,6 +909,14 @@ fn ingest_pending_file(
         oid,
     };
     Ok(Ok((file, entry)))
+}
+
+fn unreadable(root: &Path, path: &Path) -> SkippedFile {
+    SkippedFile {
+        path: normalize_rel_path(path.strip_prefix(root).unwrap_or(path)),
+        size: 0,
+        reason: UNREADABLE.into(),
+    }
 }
 
 fn scan_folder(
@@ -890,12 +938,27 @@ fn scan_folder(
     while let Some((dir, ancestor_ignored)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => continue,
+            // Going on would record every file as removed.
+            Err(e) if dir == root => return Err(format!("Failed to read {}: {}", root.display(), e)),
+            Err(_) => {
+                skipped.push(unreadable(root, &dir));
+                continue;
+            }
         };
-        for entry in entries.filter_map(|e| e.ok()) {
-            let Ok(file_type) = entry.file_type() else { continue };
-            let name = entry.file_name().to_string_lossy().to_string();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                if dir == root {
+                    return Err(format!("Failed to read all of {}", root.display()));
+                }
+                skipped.push(unreadable(root, &dir));
+                continue;
+            };
             let abs = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                skipped.push(unreadable(root, &abs));
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
             let rel = normalize_rel_path(abs.strip_prefix(root).unwrap_or(&abs));
             if file_type.is_dir() {
                 let dir_ignored = matcher.is_ignored(&rel, &name, true, ancestor_ignored);
@@ -910,7 +973,7 @@ fn scan_folder(
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
-                skipped.push(SkippedFile { path: rel, size: 0, reason: "unreadable".into() });
+                skipped.push(SkippedFile { path: rel, size: 0, reason: UNREADABLE.into() });
                 continue;
             };
             let size = meta.len();
@@ -919,9 +982,11 @@ fn scan_folder(
                 continue;
             }
             let mtime = mtime_ns(&meta);
+            let ctime = ctime_ns(&meta);
             if let Some(hit) = cache.remove(&rel) {
-                let trusted = mtime != 0 && mtime + CACHE_TRUST_AFTER_NS < now_ns;
-                if trusted && hit.size == size && hit.mtime_ns == mtime {
+                let still = |t: u64| t.saturating_add(CACHE_TRUST_AFTER_NS) < now_ns;
+                let trusted = mtime != 0 && still(mtime) && still(ctime.max(0) as u64);
+                if trusted && hit.size == size && hit.mtime_ns == mtime && hit.ctime_ns == ctime {
                     if let Ok(oid) = Oid::from_str(&hit.oid) {
                         if odb.exists(oid) {
                             files.push(ScannedFile {
@@ -936,7 +1001,7 @@ fn scan_folder(
                     }
                 }
             }
-            pending.push(PendingFile { abs, rel, size, mtime });
+            pending.push(PendingFile { abs, rel, size, mtime, ctime });
         }
     }
 
@@ -1028,7 +1093,13 @@ fn scan_folder(
         save_cache(store, &fresh_cache);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    // What was deleted while the folder was being read isn't unreadable, just gone.
+    skipped.retain(|s| {
+        s.reason != UNREADABLE
+            || !matches!(fs::symlink_metadata(root.join(&s.path)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    });
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.dedup_by(|a, b| a.path == b.path);
     Ok((files, skipped))
 }
 
@@ -1250,15 +1321,21 @@ fn saved_proof() -> ProofInfo {
 // ============================================================================
 
 pub fn snapshot_workspace(path: String) -> Result<SnapshotResult, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     snapshot_locked(&path)
 }
 
-fn diff_manifests(prev: Option<&Manifest>, now: &[ManifestFile]) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// `skipped` are the files and folders the newer version has but couldn't include. What
+/// they held isn't known to be removed.
+fn diff_manifests(prev: Option<&Manifest>, now: &[ManifestFile], skipped: &[SkippedFile]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let before: HashMap<&str, &str> = prev
         .map(|m| m.files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())).collect())
         .unwrap_or_default();
     let after: HashMap<&str, &str> = now.iter().map(|f| (f.path.as_str(), f.sha256.as_str())).collect();
+    let skipped: HashSet<&str> = skipped.iter().map(|s| s.path.as_str()).collect();
+    let was_skipped = |p: &str| {
+        skipped.contains(p) || p.match_indices('/').any(|(i, _)| skipped.contains(&p[..i]))
+    };
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut removed = Vec::new();
@@ -1270,7 +1347,7 @@ fn diff_manifests(prev: Option<&Manifest>, now: &[ManifestFile]) -> (Vec<String>
         }
     }
     for p in before.keys() {
-        if !after.contains_key(p) {
+        if !after.contains_key(p) && !was_skipped(p) {
             removed.push((*p).to_string());
         }
     }
@@ -1280,6 +1357,61 @@ fn diff_manifests(prev: Option<&Manifest>, now: &[ManifestFile]) -> (Vec<String>
     (added, modified, removed)
 }
 
+/// `prev` with the last known content of what it skipped but `skipped` doesn't, so that what was
+/// deleted while it couldn't be read is noticed. `earlier` are the versions before it, newest first.
+fn with_last_known(prev: Manifest, skipped: &[SkippedFile], mut earlier: impl Iterator<Item = Manifest>) -> Manifest {
+    fn holds(outer: &str, p: &str) -> bool {
+        p == outer || outer.is_empty() || p.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+    }
+    let again: Vec<&SkippedFile> =
+        prev.skipped.iter().filter(|s| !skipped.iter().any(|now| holds(&now.path, &s.path))).collect();
+    let mut unknown: Vec<String> = again.iter().map(|s| s.path.clone()).collect();
+    let mut known: BTreeMap<String, ManifestFile> = BTreeMap::new();
+    while !unknown.is_empty() {
+        let Some(m) = earlier.next() else { break };
+        for f in m.files {
+            if unknown.iter().any(|u| holds(u, &f.path)) {
+                known.entry(f.path.clone()).or_insert(f);
+            }
+        }
+        // What that version skipped too is looked for further back.
+        unknown = m
+            .skipped
+            .iter()
+            .flat_map(|s| {
+                unknown.iter().filter_map(|u| {
+                    if holds(u, &s.path) {
+                        Some(s.path.clone())
+                    } else {
+                        holds(&s.path, u).then(|| u.clone())
+                    }
+                })
+            })
+            .collect();
+    }
+    // A file that was always too large was still there.
+    for s in again.iter().filter(|s| s.reason != UNREADABLE) {
+        known
+            .entry(s.path.clone())
+            .or_insert_with(|| ManifestFile { path: s.path.clone(), sha256: String::new(), size: s.size });
+    }
+    let mut prev = prev;
+    let listed: HashSet<String> = prev.files.iter().map(|f| f.path.clone()).collect();
+    prev.files.extend(known.into_values().filter(|f| !listed.contains(&f.path)));
+    prev
+}
+
+/// The version at `rows`' end as the next one is compared with it.
+fn comparable_manifest<R: std::borrow::Borrow<SnapshotRow>>(
+    store: &Store,
+    rows: &[R],
+    skipped: &[SkippedFile],
+) -> Result<Option<Manifest>, String> {
+    let Some((last, before)) = rows.split_last() else { return Ok(None) };
+    let earlier = before.iter().rev().map_while(|r| load_manifest(store, r.borrow().sequence).ok());
+    Ok(Some(with_last_known(load_manifest(store, last.borrow().sequence)?, skipped, earlier)))
+}
+
 fn snapshot_locked(path: &str) -> Result<SnapshotResult, String> {
     let root = workspace_root(path)?;
     let store = open_store(&root)?;
@@ -1287,26 +1419,23 @@ fn snapshot_locked(path: &str) -> Result<SnapshotResult, String> {
     let prev = rows.last();
 
     let (files, skipped) = scan_folder(&store, &root)?;
+    let unreadable: Vec<String> =
+        skipped.iter().filter(|s| s.reason == UNREADABLE).map(|s| s.path.clone()).collect();
     if files.is_empty() && prev.is_none() {
-        return Ok(SnapshotResult { created: false, snapshot: None });
+        return Ok(SnapshotResult { created: false, snapshot: None, unreadable });
     }
     let tree_oid = build_tree(&store.repo, &files)?;
-    if let Some(p) = prev {
-        if p.tree_id == tree_oid.to_string() {
-            return Ok(SnapshotResult { created: false, snapshot: None });
-        }
-    }
-
     let sequence = prev.map(|p| p.sequence + 1).unwrap_or(1);
     let manifest_files: Vec<ManifestFile> = files
         .iter()
         .map(|f| ManifestFile { path: f.path.clone(), sha256: f.sha256.clone(), size: f.size })
         .collect();
-    let prev_manifest = match prev {
-        Some(p) => Some(load_manifest(&store, p.sequence)?),
-        None => None,
-    };
-    let (added, modified, removed) = diff_manifests(prev_manifest.as_ref(), &manifest_files);
+    let prev_manifest = comparable_manifest(&store, &rows, &skipped)?;
+    let (added, modified, removed) = diff_manifests(prev_manifest.as_ref(), &manifest_files, &skipped);
+    // The same files as before can still mean that others, unreadable until now, are gone.
+    if prev.is_some_and(|p| p.tree_id == tree_oid.to_string()) && removed.is_empty() {
+        return Ok(SnapshotResult { created: false, snapshot: None, unreadable });
+    }
     let manifest = Manifest {
         v: MANIFEST_VERSION.to_string(),
         parent: prev.map(|p| p.manifest_hash.clone()).unwrap_or_else(|| GENESIS.to_string()),
@@ -1347,11 +1476,11 @@ fn snapshot_locked(path: &str) -> Result<SnapshotResult, String> {
         total_bytes: manifest.files.iter().map(|f| f.size).sum(),
     };
     append_row(&store, &row)?;
-    Ok(SnapshotResult { created: true, snapshot: Some(summarize(&row, saved_proof(), None)) })
+    Ok(SnapshotResult { created: true, snapshot: Some(summarize(&row, saved_proof(), None)), unreadable })
 }
 
 pub fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -1370,7 +1499,7 @@ pub fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
 }
 
 pub fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotChanges, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -1380,17 +1509,17 @@ pub fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotCha
         .position(|r| r.id == row.id)
         .ok_or_else(|| format!("Snapshot not found: {}", snapshot_id))?;
     let manifest = load_manifest(&store, row.sequence)?;
-    let prev = if idx > 0 {
-        Some(load_manifest(&store, rows[idx - 1].sequence)?)
-    } else {
-        None
-    };
-    let (added, modified, removed) = diff_manifests(prev.as_ref(), &manifest.files);
+    let prev = comparable_manifest(&store, &rows[..idx], &manifest.skipped)?;
+    let (added, modified, removed) = diff_manifests(prev.as_ref(), &manifest.files, &manifest.skipped);
     Ok(SnapshotChanges { added, modified, removed })
 }
 
 pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorResult, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    // Timestamp servers can be slow, so while they are asked only this folder is held, and only
+    // against being timestamped twice.
+    let folder = sha256_prefixed(workspace_root(&path)?.to_string_lossy().as_bytes()).replace(':', "-");
+    let _folder = lock_home_file(&get_oake_home()?.join("anchor-locks"), &format!("{folder}.lock"))?;
+    let guard = lock_store()?;
     // Anchor the folder as it is now, not as it was at the last timer tick.
     snapshot_locked(&path)?;
     let root = workspace_root(&path)?;
@@ -1402,8 +1531,9 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     let anchors = read_trusted_anchors(&store)?;
     let anchored_already = |hash: &str| anchors.get(&hash.to_ascii_lowercase()).map(has_tokens);
     // A save that got no timestamp is retried, unless the user chose offline mode.
+    let head_anchor = anchors.get(&head.manifest_hash.to_ascii_lowercase());
     let head_done = match anchored_already(&head.manifest_hash) {
-        Some(true) => true,
+        Some(true) => offline || !head_anchor.is_some_and(|a| all_tokens_refused(&root, a)),
         Some(false) => offline,
         None => false,
     };
@@ -1444,6 +1574,8 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
     };
     let repo_name = root.file_name().map(|s| s.to_string_lossy().to_string());
     let note = format!("snapshot #{} ({})", head.sequence, &head.id[..12.min(head.id.len())]);
+    drop(store);
+    drop(guard);
     let batch = anchor_prepared(&root, clean_path_string(&root), repo_name, vec![payload], Some(note), offline)?;
     let entry = batch.entries.first();
     if let Some(e) = entry {
@@ -1461,7 +1593,8 @@ pub fn anchor_workspace(path: String, offline: bool) -> Result<SnapshotAnchorRes
             ots_error: if is_provisional { batch.ots_error.clone() } else { None },
         };
         anchor.tsa_checked = Some(checked_tokens(&root, &anchor));
-        append_trusted_anchor(&store, &anchor)?;
+        let _guard = lock_store()?;
+        append_trusted_anchor(&open_store(&root)?, &anchor)?;
     }
     Ok(SnapshotAnchorResult {
         anchored: entry.is_some(),
@@ -1487,19 +1620,26 @@ fn anchor_bundle(root: &Path, a: &TrustedAnchor) -> Option<(PathBuf, ledger::Bun
     parts.is_proof_of(&a.entry_id, &a.manifest_hash, MANIFEST_CANON).then_some((path, parts))
 }
 
+/// Whether every timestamp of an anchor fails its check, so it needs a new one. Older versions
+/// saved such timestamps. One that this computer can't check isn't refused.
+fn all_tokens_refused(root: &Path, a: &TrustedAnchor) -> bool {
+    a.tsa_checked == Some(0)
+        && anchor_bundle(root, a).is_some_and(|(_, parts)| ledger::all_tokens_refused(&parts))
+}
+
 /// Tokens in an anchor's proof file whose signature checks out. 0 if the file isn't its proof.
 fn checked_tokens(root: &Path, a: &TrustedAnchor) -> usize {
     anchor_bundle(root, a).map(|(_, parts)| ledger::checked_token_count(&parts)).unwrap_or(0)
 }
 
 pub fn folder_settings(path: String) -> Result<FolderSettings, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let store = open_store(&workspace_root(&path)?)?;
     Ok(read_settings(&store))
 }
 
 pub fn set_folder_publish(path: String, publish: bool) -> Result<FolderSettings, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let store = open_store(&workspace_root(&path)?)?;
     let mut settings = read_settings(&store);
     settings.publish = Some(publish);
@@ -1514,7 +1654,7 @@ pub fn set_folder_respect_gitignore(
     path: String,
     respect_gitignore: bool,
 ) -> Result<FolderSettings, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let store = open_store(&workspace_root(&path)?)?;
     let mut settings = read_settings(&store);
     settings.respect_gitignore = respect_gitignore;
@@ -1560,7 +1700,7 @@ pub fn inspect_folder_proofs(path: String) -> Result<FolderPriorProofs, String> 
 
     // Read current store's known anchor entry IDs (read-only, under STORE_LOCK briefly).
     let (has_local_store, current_entry_ids) = {
-        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        let _guard = lock_store()?;
         if let Some(store_dir) = existing_store_dir(&root) {
             let has_snaps = store_dir.join("snapshots.jsonl").is_file();
             let mut ids = HashSet::new();
@@ -1756,7 +1896,7 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
     let endpoint = ledger::ledger_endpoint()?;
     let root = workspace_root(&path)?;
     let (anchors, mut published, settings) = {
-        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        let _guard = lock_store()?;
         let store = open_store(&root)?;
         (read_trusted_anchors(&store)?, read_published(&store, &endpoint), read_settings(&store))
     };
@@ -1943,7 +2083,7 @@ pub fn sync_proofs(path: String, offline: bool) -> Result<SyncResult, String> {
         .count();
 
     if !new_anchor_lines.is_empty() || !new_published.is_empty() {
-        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        let _guard = lock_store()?;
         let store = open_store(&root)?;
         for a in &new_anchor_lines {
             append_trusted_anchor(&store, a)?;
@@ -2013,7 +2153,7 @@ pub fn restore_snapshot(
     snapshot_id: String,
     destination: String,
 ) -> Result<RestoreResult, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -2063,7 +2203,7 @@ pub fn export_replay(
     to_snapshot_id: Option<String>,
     destination_file: String,
 ) -> Result<ReplayExportResult, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -2489,7 +2629,7 @@ pub fn set_folder_interval(path: String, hours: Option<u32>) -> Result<FolderSet
             return Err("Proof interval must be off (0) or 1, 6, 12, or 24 hours.".to_string());
         }
     }
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let store = open_store(&workspace_root(&path)?)?;
     let mut settings = read_settings(&store);
     settings.proof_interval_hours = hours;
@@ -2507,7 +2647,7 @@ pub fn set_snapshot_meta(
     note: Option<String>,
     pinned: Option<bool>,
 ) -> Result<SnapshotSummary, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -2605,8 +2745,86 @@ fn preview_ignore_walk(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderEntry {
+    /// Path relative to the folder, `/` separated.
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderListing {
+    pub entries: Vec<FolderEntry>,
+    /// True when the folder had more entries than the listing cap.
+    pub truncated: bool,
+}
+
+const LIST_FILES_CAP: usize = 5000;
+
+fn list_files_walk(dir: &Path, rel_dir: &str, matcher: &IgnoreMatcher, depth: usize, out: &mut Vec<FolderEntry>, truncated: &mut bool) {
+    if depth > MAX_TREE_DEPTH || *truncated {
+        return;
+    }
+    let mut local = matcher.clone();
+    if !rel_dir.is_empty() {
+        local.load_dir(dir, rel_dir);
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if crate::ignore::is_always_ignored_dir(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        if local.is_ignored(&rel, &name, is_dir, false) {
+            continue;
+        }
+        if out.len() >= LIST_FILES_CAP {
+            *truncated = true;
+            return;
+        }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(FolderEntry { path: rel.clone(), name, is_dir, size: if is_dir { 0 } else { meta.len() }, modified_ms });
+        if is_dir {
+            list_files_walk(&entry.path(), &rel, &local, depth + 1, out, truncated);
+        }
+    }
+}
+
+/// The files OAKe tracks in a protected folder (ignore rules applied), for the folder view.
+pub fn list_folder_files(path: String) -> Result<FolderListing, String> {
+    let root = workspace_root(&path)?;
+    let respect = {
+        let _guard = lock_store()?;
+        read_settings(&open_store(&root)?).respect_gitignore
+    };
+    let matcher = IgnoreMatcher::new(&root, respect);
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    list_files_walk(&root, "", &matcher, 0, &mut entries, &mut truncated);
+    Ok(FolderListing { entries, truncated })
+}
+
 pub fn get_folder_ignore_rules(path: String) -> Result<FolderIgnoreInfo, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let settings = read_settings(&store);
@@ -2667,7 +2885,7 @@ pub fn save_folder_ignore_rules(
     respect_gitignore: bool,
 ) -> Result<FolderIgnoreInfo, String> {
     {
-        let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+        let _guard = lock_store()?;
         let root = workspace_root(&path)?;
         let store = open_store(&root)?;
         let mut settings = read_settings(&store);
@@ -2708,7 +2926,7 @@ pub fn export_proof_bundle(
     snapshot_id: String,
     destination_file: String,
 ) -> Result<String, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -2769,7 +2987,7 @@ pub fn export_proof_certificate(
     snapshot_id: String,
     destination_file: String,
 ) -> Result<String, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(&path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -2923,7 +3141,7 @@ pub fn relink_workspace(
     old_path: String,
     new_path: String,
 ) -> Result<crate::oake_core::WorkspaceSummary, String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let new_root = workspace_root(&new_path)?;
     let new_clean = clean_path_string(&new_root);
 
@@ -3076,6 +3294,14 @@ mod tests {
         a.tsa_checked = Some(1);
         append_trusted_anchor(&store, &a).unwrap();
         (wss, a)
+    }
+
+    #[test]
+    fn a_folder_with_a_checked_timestamp_is_not_stamped_again() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (wss, _) = proven_folder(tmp.path());
+        assert!(!anchor_workspace(wss, false).unwrap().anchored);
     }
 
     fn record_json(a: &TrustedAnchor, pubkey: &str, ots: &str, block: Option<u64>) -> String {

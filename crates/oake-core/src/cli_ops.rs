@@ -22,6 +22,9 @@ pub struct InitIdentityResult {
     pub key_path: String,
     pub config_path: String,
     pub created_at: String,
+    /// Where the key that `force` replaced is kept.
+    #[serde(default)]
+    pub old_key_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +37,8 @@ pub struct HashFileResult {
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
     pub target: PathBuf,
+    /// Record the files of this commit instead of the ones in the folder now.
+    pub commit: Option<String>,
     pub canon_override: Option<String>,
     pub capture_source: String,
     pub repo_name: Option<String>,
@@ -93,16 +98,21 @@ pub enum CaptureOutcome {
     DryRun {
         payloads: Vec<DryRunPayload>,
         empty_files: Vec<String>,
+        warnings: Vec<String>,
     },
     RemoteOnly {
         items: Vec<CapturedRemoteItem>,
         empty_files: Vec<String>,
+        warnings: Vec<String>,
     },
     Local {
         items: Vec<CapturedLocalItem>,
         empty_files: Vec<String>,
         warnings: Vec<String>,
         ots_rate_limited_secs: Option<u64>,
+        /// Set when `publish` was asked for and some proofs were not published. They are
+        /// saved and logged all the same.
+        publish_error: Option<String>,
     },
 }
 
@@ -133,6 +143,9 @@ pub struct UpgradeRunResult {
     pub messages: Vec<String>,
     pub submitted: usize,
     pub upgraded: usize,
+    /// Proofs left as they were because they are damaged or couldn't be saved, and why.
+    #[serde(default)]
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +168,7 @@ pub struct StatusInfo {
 }
 
 /// Initializes (or loads, unless `force` is true) the local Ed25519 identity and `config.yaml`.
+/// With `force`, the key that was there is kept under another name.
 pub fn init_identity(force: bool) -> Result<InitIdentityResult, String> {
     let oake_home = get_oake_home()?;
     fs::create_dir_all(&oake_home)
@@ -162,17 +176,32 @@ pub fn init_identity(force: bool) -> Result<InitIdentityResult, String> {
     let key_path = oake_home.join("id_ed25519.json");
     let config_path = oake_home.join("config.yaml");
 
-    if force && key_path.exists() {
-        fs::remove_file(&key_path)
-            .map_err(|e| format!("Failed to remove existing key {}: {}", key_path.display(), e))?;
-    }
+    let old_key = if force && key_path.exists() {
+        let kept = oake_home.join(format!(
+            "id_ed25519.old-{}.json",
+            generate_ulid_at(now_ms()).to_ascii_lowercase()
+        ));
+        fs::rename(&key_path, &kept)
+            .map_err(|e| format!("Failed to set the existing key {} aside: {}", key_path.display(), e))?;
+        Some(kept)
+    } else {
+        None
+    };
 
-    let (stored, _, key_path) = load_or_create_identity_internal()?;
+    let (stored, _, key_path) = load_or_create_identity_internal().map_err(|e| {
+        if let Some(ref kept) = old_key {
+            if !key_path.exists() {
+                let _ = fs::rename(kept, &key_path);
+            }
+        }
+        e
+    })?;
     Ok(InitIdentityResult {
         pubkey: stored.pubkey,
         key_path: clean_path_string(&key_path),
         config_path: clean_path_string(&config_path),
         created_at: stored.created_at,
+        old_key_path: old_key.as_deref().map(clean_path_string),
     })
 }
 
@@ -233,13 +262,223 @@ fn collect_target_files(target: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(Vec::new())
 }
 
-fn witness_bundle_http(client: &Client, zip_bytes: &[u8], endpoint: &str) -> Result<WitnessEndpointResponse, String> {
+/// Files as they are in one commit. Reads only the repository's stored objects, so nothing
+/// in the folder, committed or not, changes the result.
+struct CommitFiles {
+    repo: git2::Repository,
+    /// Where Git LFS keeps its files.
+    lfs_objects: PathBuf,
+    /// Where each file belongs in the folder, and its content's id.
+    files: Vec<(PathBuf, git2::Oid)>,
+}
+
+/// The real path of something that may no longer exist: its nearest existing parent is
+/// resolved and the rest is kept as given.
+fn resolve_maybe_missing(path: &Path) -> (PathBuf, PathBuf) {
+    for parent in path.ancestors() {
+        if let Ok(real) = fs::canonicalize(parent) {
+            let rest = path.strip_prefix(parent).unwrap_or(Path::new(""));
+            let full = if rest.as_os_str().is_empty() { real.clone() } else { real.join(rest) };
+            return (real, full);
+        }
+    }
+    (path.to_path_buf(), path.to_path_buf())
+}
+
+/// A repository to read commits from: its objects, its folder and its shared `.git` folder.
+struct CommitRepo {
+    repo: git2::Repository,
+    workdir: PathBuf,
+    common_dir: PathBuf,
+    /// Set when only the git program can tell which commit a name means.
+    names_from_git: bool,
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // A hook sets these relative to its own folder.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    if !out.status.success() {
+        return Err(one_line(String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Opens the repository `existing` is in. libgit2 refuses formats it doesn't know, such as
+/// reftable. The objects in those are stored as always, so git only has to say where they are.
+fn open_commit_repo(existing: &Path) -> Result<CommitRepo, String> {
+    let refused = match git2::Repository::discover(existing) {
+        Ok(repo) => {
+            let workdir = repo
+                .workdir()
+                .and_then(|w| fs::canonicalize(w).ok())
+                .ok_or_else(|| format!("This git repository has no folder of files: {}", repo.path().display()))?;
+            let common_dir = repo.commondir().to_path_buf();
+            return Ok(CommitRepo { repo, workdir, common_dir, names_from_git: false });
+        }
+        Err(e) => e.message().to_string(),
+    };
+    let dir = if existing.is_dir() { existing } else { existing.parent().unwrap_or(existing) };
+    let ask = |args: &[&str]| run_git(dir, args).map_err(|_| refused.clone());
+    let workdir = fs::canonicalize(ask(&["rev-parse", "--show-toplevel"])?).map_err(|_| refused.clone())?;
+    if ask(&["rev-parse", "--show-object-format"])? != "sha1" {
+        return Err(format!("its object format isn't supported ({refused})"));
+    }
+    let common_dir = PathBuf::from(ask(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
+    let objects = common_dir.join("objects");
+    let odb = git2::Odb::new().map_err(|e| e.message().to_string())?;
+    odb.add_disk_alternate(&objects.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let repo = git2::Repository::from_odb(odb).map_err(|e| e.message().to_string())?;
+    Ok(CommitRepo { repo, workdir, common_dir, names_from_git: true })
+}
+
+/// Whether `capture --commit` can read commits of the repository at `dir`, and if not, why.
+pub fn check_commit_access(dir: &Path) -> Result<(), String> {
+    open_commit_repo(dir).map(|_| ())
+}
+
+fn is_regular_blob(entry: &git2::TreeEntry) -> bool {
+    entry.kind() == Some(git2::ObjectType::Blob) && entry.filemode() != i32::from(git2::FileMode::Link)
+}
+
+/// Finds the files of `rev` under `target`, skipping what a folder capture skips. The
+/// ignore files are the ones in that commit.
+fn collect_commit_files(target: &Path, rev: &str) -> Result<CommitFiles, String> {
+    let (existing, target_real) = resolve_maybe_missing(target);
+    let CommitRepo { repo, workdir, common_dir, names_from_git } = open_commit_repo(&existing)
+        .map_err(|e| format!("No git repository to read here ({}): {}", target.display(), e))?;
+    let rel = target_real
+        .strip_prefix(&workdir)
+        .map_err(|_| format!("{} is outside the git repository", target.display()))?
+        .to_path_buf();
+
+    let mut files = Vec::new();
+    {
+        let id = if names_from_git {
+            let commit = format!("{rev}^{{commit}}");
+            run_git(&workdir, &["rev-parse", "--verify", "--end-of-options", &commit])
+                .map_err(|e| format!("Can't read commit \"{}\": {}", rev, e))?
+        } else {
+            rev.to_string()
+        };
+        let tree = repo
+            .revparse_single(&id)
+            .and_then(|o| o.peel_to_commit())
+            .and_then(|c| c.tree())
+            .map_err(|e| format!("Can't read commit \"{}\": {}", rev, e.message()))?;
+        let in_commit = |e: git2::Error| format!("{} is not in commit \"{}\": {}", target.display(), rev, e.message());
+        let subtree = if rel.as_os_str().is_empty() {
+            Some(tree)
+        } else {
+            let entry = tree.get_path(&rel).map_err(in_commit)?;
+            if is_regular_blob(&entry) {
+                files.push((target_real.clone(), entry.id()));
+                None
+            } else {
+                Some(repo.find_tree(entry.id()).map_err(in_commit)?)
+            }
+        };
+        if let Some(tree) = subtree {
+            let mut matcher = crate::ignore::IgnoreMatcher::without_rules(true);
+            walk_commit_tree(&repo, &tree, &target_real, "", false, &mut matcher, &mut files)?;
+        }
+    }
+    Ok(CommitFiles { repo, lfs_objects: common_dir.join("lfs/objects"), files })
+}
+
+fn walk_commit_tree(
+    repo: &git2::Repository,
+    tree: &git2::Tree,
+    dir: &Path,
+    rel_dir: &str,
+    ancestor_ignored: bool,
+    matcher: &mut crate::ignore::IgnoreMatcher,
+    out: &mut Vec<(PathBuf, git2::Oid)>,
+) -> Result<(), String> {
+    let read_error = |e: git2::Error| format!("Failed to read {} from git: {}", dir.display(), e.message());
+    for name in [".gitignore", ".oakeignore"] {
+        let Some(entry) = tree.get_name(name).filter(is_regular_blob) else {
+            continue;
+        };
+        let blob = repo.find_blob(entry.id()).map_err(read_error)?;
+        if blob.size() as u64 <= crate::ignore::MAX_IGNORE_FILE_BYTES {
+            if let Ok(text) = std::str::from_utf8(blob.content()) {
+                matcher.load_text(name, text, rel_dir);
+            }
+        }
+    }
+    for entry in tree.iter() {
+        let name = String::from_utf8_lossy(entry.name_bytes()).to_string();
+        let path = dir.join(&name);
+        let rel = if rel_dir.is_empty() { name.clone() } else { format!("{}/{}", rel_dir, name) };
+        if entry.kind() == Some(git2::ObjectType::Tree) {
+            let ignored = matcher.is_ignored(&rel, &name, true, ancestor_ignored);
+            if ignored && matcher.can_prune_dir(&rel, &name) {
+                continue;
+            }
+            let subtree = repo.find_tree(entry.id()).map_err(read_error)?;
+            walk_commit_tree(repo, &subtree, &path, &rel, ignored, matcher, out)?;
+        } else if is_regular_blob(&entry)
+            && !matcher.is_ignored(&rel, &name, false, ancestor_ignored)
+            && !should_skip_file(&path)
+        {
+            out.push((path, entry.id()));
+        }
+    }
+    Ok(())
+}
+
+/// If `bytes` is a Git LFS pointer, the fingerprint of the file it stands for.
+fn lfs_pointer_oid(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.starts_with("version https://git-lfs.github.com/spec/v1\n") {
+        return None;
+    }
+    let oid = text.lines().find_map(|l| l.strip_prefix("oid sha256:"))?;
+    (oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit())).then_some(oid)
+}
+
+/// A file's content as committed. Git LFS keeps large files outside the commit, so theirs
+/// comes from its local store. The second value is false when it isn't there.
+fn read_committed(repo: &git2::Repository, lfs_objects: &Path, path: &Path, id: git2::Oid) -> Result<(Vec<u8>, bool), String> {
+    let blob = repo
+        .find_blob(id)
+        .map_err(|e| format!("Failed to read {} from git: {}", path.display(), e.message()))?;
+    let Some(oid) = lfs_pointer_oid(blob.content()) else {
+        return Ok((blob.content().to_vec(), true));
+    };
+    let stored = lfs_objects.join(&oid[..2]).join(&oid[2..4]).join(oid);
+    match fs::read(stored) {
+        Ok(bytes) if hex::encode(sha256_bytes(&bytes)).eq_ignore_ascii_case(oid) => Ok((bytes, true)),
+        _ => Ok((blob.content().to_vec(), false)),
+    }
+}
+
+struct WitnessError {
+    /// True when nothing answered, so the next proof would fail the same way.
+    unreachable: bool,
+    message: String,
+}
+
+fn witness_bundle_http(client: &Client, zip_bytes: &[u8], endpoint: &str) -> Result<WitnessEndpointResponse, WitnessError> {
     let resp = client
         .post(format!("{}/v1/witness", endpoint))
         .header("Content-Type", "application/oake-bundle+zip")
         .body(zip_bytes.to_vec())
         .send()
-        .map_err(|e| format!("POST /v1/witness failed: {}", e))?;
+        .map_err(|e| WitnessError {
+            unreachable: true,
+            message: format!("POST /v1/witness failed: {}", e),
+        })?;
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     let parsed: WitnessEndpointResponse = serde_json::from_str(&text).unwrap_or(WitnessEndpointResponse {
@@ -249,7 +488,10 @@ fn witness_bundle_http(client: &Client, zip_bytes: &[u8], endpoint: &str) -> Res
     });
     if !status.is_success() {
         let msg = parsed.error.unwrap_or_else(|| status.to_string());
-        return Err(format!("POST /v1/witness failed ({}): {}", status.as_u16(), msg));
+        return Err(WitnessError {
+            unreachable: false,
+            message: format!("POST /v1/witness failed ({}): {}", status.as_u16(), msg),
+        });
     }
     Ok(parsed)
 }
@@ -268,7 +510,17 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
     }
 
     let (identity, signing_key, _) = load_or_create_identity_internal()?;
-    let files = collect_target_files(&opts.target)?;
+    let (files, commit_repo) = match opts.commit {
+        Some(ref rev) => {
+            let found = collect_commit_files(&opts.target, rev)?;
+            let files = found.files.into_iter().map(|(path, id)| (path, Some(id))).collect::<Vec<_>>();
+            (files, Some((found.repo, found.lfs_objects)))
+        }
+        None => {
+            let files = collect_target_files(&opts.target)?.into_iter().map(|path| (path, None)).collect();
+            (files, None)
+        }
+    };
     if files.is_empty() {
         return Ok(CaptureOutcome::Empty);
     }
@@ -277,9 +529,23 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
     let mut empty_files = Vec::new();
     let mut payloads: Vec<DryRunPayload> = Vec::with_capacity(files.len());
 
-    for abs_path in &files {
+    let mut warnings = Vec::new();
+
+    for (abs_path, committed) in &files {
         let canon = infer_default_canon(opts.canon_override.as_deref())?;
-        let (artifact_hash, byte_size) = canonicalize_and_hash(abs_path, &canon)?;
+        let (artifact_hash, byte_size) = match (committed, &commit_repo) {
+            (Some(id), Some((repo, lfs_objects))) => {
+                let (bytes, complete) = read_committed(repo, lfs_objects, abs_path, *id)?;
+                if !complete {
+                    warnings.push(format!(
+                        "{} is stored with Git LFS and its content isn't on this computer, so its proof covers only the LFS pointer. Run `git lfs pull`, then capture again.",
+                        one_line(&abs_path.to_string_lossy())
+                    ));
+                }
+                canonicalize_and_hash_bytes(&bytes, abs_path, &canon)?
+            }
+            _ => canonicalize_and_hash(abs_path, &canon)?,
+        };
         if byte_size == 0 {
             let name = abs_path
                 .file_name()
@@ -289,7 +555,11 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         }
         let client_ts = now_iso();
         let signature = sign_artifact_payload(&signing_key, &artifact_hash, &canon, &client_ts);
-        let abs_real = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.clone());
+        // A committed file's path is already resolved, and what is there now may be a link.
+        let abs_real = match committed {
+            Some(_) => abs_path.clone(),
+            None => fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.clone()),
+        };
         let rel_path = match abs_real.strip_prefix(&cwd_real) {
             Ok(p) if !p.as_os_str().is_empty() => normalize_rel_path(p),
             _ => abs_real
@@ -322,6 +592,7 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         return Ok(CaptureOutcome::DryRun {
             payloads,
             empty_files,
+            warnings,
         });
     }
 
@@ -364,7 +635,7 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
                     .map(String::from),
             });
         }
-        return Ok(CaptureOutcome::RemoteOnly { items, empty_files });
+        return Ok(CaptureOutcome::RemoteOnly { items, empty_files, warnings });
     }
 
     // Standalone Local-First Mode (.oake/ repository)
@@ -490,7 +761,6 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         Some(build_http_client(HTTP_TIMEOUT_SECS, false)?)
     };
 
-    let mut warnings = Vec::new();
     let mut ots_rate_limited_secs = None;
     let mut live_ots_result: Option<(String, Option<String>, Vec<u8>)> = None;
 
@@ -516,7 +786,9 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         }
     }
 
-    let publish_client = if opts.publish {
+    let mut unpublished = 0usize;
+    let mut first_publish_error: Option<String> = None;
+    let mut publish_client = if opts.publish {
         Some(build_http_client(15, false)?)
     } else {
         None
@@ -529,7 +801,7 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
                 stamp_digest_external_tsas(http, &plan.entry_id, &plan.stamp_digest);
             if tokens.is_empty() && !errs.is_empty() {
                 warnings.push(format!(
-                    "external RFC 3161 TSAs unreachable ({})",
+                    "no timestamp from the external RFC 3161 TSAs ({})",
                     errs.join("; ")
                 ));
             }
@@ -620,15 +892,9 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         ensure_local_repo_dirs(&project_root)?;
         write_new_file(&bundle_abs_path, &zip_bytes)?;
 
-        let published_to = if let Some(ref phttp) = publish_client {
-            witness_bundle_http(phttp, &zip_bytes, &endpoint)?;
-            Some(endpoint.clone())
-        } else {
-            None
-        };
-
         let rel_bundle_path = format!(".oake/proofs/{}", bundle_filename);
         append_local_index_row(
+            &oake_home,
             &index_path,
             &LocalIndexRow {
                 sequence: plan.sequence,
@@ -640,11 +906,33 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
                 canonicalization: plan.payload.canonicalization,
                 ots_status: ots_record.status.clone(),
                 tsa_count: tsr_blobs.len(),
-                published_to: published_to.clone(),
+                published_to: None,
                 bundle_path: rel_bundle_path.clone(),
                 captured_ts: plan.received_ts,
             },
         )?;
+
+        // Published only once it is saved and logged, so a ledger that can't be reached
+        // costs no proof.
+        let mut published_to = None;
+        if let Some(ref phttp) = publish_client {
+            match witness_bundle_http(phttp, &zip_bytes, &endpoint) {
+                Ok(_) => {
+                    let ids = HashSet::from([plan.entry_id.clone()]);
+                    mark_published(&oake_home, &index_path, &ids, &endpoint)?;
+                    published_to = Some(endpoint.clone());
+                }
+                Err(e) => {
+                    if e.unreachable {
+                        publish_client = None;
+                    }
+                    first_publish_error.get_or_insert(e.message);
+                }
+            }
+        }
+        if opts.publish && published_to.is_none() {
+            unpublished += 1;
+        }
 
         items.push(CapturedLocalItem {
             entry_id: plan.entry_id,
@@ -662,6 +950,12 @@ pub fn capture_target(opts: CaptureOptions) -> Result<CaptureOutcome, String> {
         empty_files,
         warnings,
         ots_rate_limited_secs,
+        publish_error: first_publish_error.map(|e| {
+            format!(
+                "{} proof(s) saved but not published. Publish them later with `oake push`. {}",
+                unpublished, e
+            )
+        }),
     })
 }
 
@@ -771,7 +1065,8 @@ pub fn upgrade_target(
     let oake_dir = project_root.join(".oake");
     let proofs_dir = oake_dir.join("proofs");
     let index_path = oake_dir.join("index.jsonl");
-    let mut index_rows = read_local_index(&index_path)?;
+    // Refuses a linked or unreadable log before anything is changed.
+    let _ = read_local_index(&index_path)?;
 
     let bundle_paths = if let Some(b) = explicit_bundle {
         vec![b]
@@ -784,18 +1079,20 @@ pub fn upgrade_target(
             messages: vec!["No local .oake.zip proof bundles found to upgrade.".to_string()],
             submitted: 0,
             upgraded: 0,
+            failures: Vec::new(),
         });
     }
 
     struct LoadedBundle {
         bundle_path: PathBuf,
         entry: LedgerEntry,
+        stamp_digest: String,
         ots_blob: Option<Vec<u8>>,
         tsr_blobs: Vec<(String, Vec<u8>)>,
     }
 
     let mut loaded: Vec<LoadedBundle> = Vec::with_capacity(bundle_paths.len());
-    for bundle_path in bundle_paths {
+    let load = |bundle_path: PathBuf| -> Result<LoadedBundle, String> {
         refuse_link(&bundle_path)?;
         let zip_bytes = fs::read(&bundle_path)
             .map_err(|e| format!("Failed to read {}: {}", bundle_path.display(), e))?;
@@ -814,17 +1111,28 @@ pub fn upgrade_target(
                 }
             }
         }
-        loaded.push(LoadedBundle {
+        let stamp_digest = stamped_digest(&entry)?;
+        Ok(LoadedBundle {
             bundle_path,
             entry,
+            stamp_digest,
             ots_blob,
             tsr_blobs,
-        });
+        })
+    };
+    // One damaged proof must not keep the others from being upgraded.
+    let mut failures: Vec<String> = Vec::new();
+    for bundle_path in bundle_paths {
+        let shown = bundle_path.display().to_string();
+        match load(bundle_path) {
+            Ok(item) => loaded.push(item),
+            Err(e) => failures.push(format!("Skipped {}: {}", shown, e)),
+        }
     }
 
     let oake_home = get_oake_home()?;
     let client = build_http_client(HTTP_TIMEOUT_SECS, true)?;
-    let mut index_dirty = false;
+    let mut new_status: HashMap<String, &str> = HashMap::new();
     let mut messages = Vec::new();
     let mut submitted = 0usize;
     let mut upgraded = 0usize;
@@ -840,7 +1148,7 @@ pub fn upgrade_target(
     if !provisional_indices.is_empty() {
         let mut stamp_digests = Vec::with_capacity(provisional_indices.len());
         for &idx in &provisional_indices {
-            stamp_digests.push(stamped_digest(&loaded[idx].entry)?);
+            stamp_digests.push(loaded[idx].stamp_digest.clone());
         }
         let (root_hash, merkle_paths) = build_merkle_batch(&stamp_digests)?;
         let mut batch_nonce16 = [0u8; 16];
@@ -878,15 +1186,12 @@ pub fn upgrade_target(
                     }
                     let updated_zip =
                         build_bundle_zip_bytes(&item.entry, &item.tsr_blobs, &new_ots)?;
-                    write_atomic(&item.bundle_path, &updated_zip)?;
-
-                    if let Some(row) = index_rows
-                        .iter_mut()
-                        .find(|r| r.entry_id == item.entry.entry_id)
-                    {
-                        row.ots_status = "pending".to_string();
-                        index_dirty = true;
+                    if let Err(e) = write_atomic(&item.bundle_path, &updated_zip) {
+                        failures.push(e);
+                        continue;
                     }
+
+                    new_status.insert(item.entry.entry_id.clone(), "pending");
                     submitted += 1;
                     messages.push(format!(
                         "Submitted {} to {} (ots=pending, commitment={})",
@@ -922,8 +1227,7 @@ pub fn upgrade_target(
         let Some(ref ots_bytes) = item.ots_blob else {
             continue;
         };
-        let digest = stamped_digest(&item.entry)?;
-        let check = inspect_ots_proof(ots_bytes, &digest);
+        let check = inspect_ots_proof(ots_bytes, &item.stamp_digest);
         let Some(pending_att) = check.pending.iter().find(|p| !p.uri.is_empty()) else {
             continue;
         };
@@ -950,10 +1254,14 @@ pub fn upgrade_target(
                     let Some(ref old_ots) = item.ots_blob else {
                         continue;
                     };
-                    let digest = stamped_digest(&item.entry)?;
-                    let spliced_ots =
-                        ledger::splice_upgrade(old_ots, &commitment_hex, &upgrade_bytes)?;
-                    let check = inspect_ots_proof(&spliced_ots, &digest);
+                    let spliced_ots = match ledger::splice_upgrade(old_ots, &commitment_hex, &upgrade_bytes) {
+                        Ok(spliced) => spliced,
+                        Err(e) => {
+                            failures.push(format!("Skipped {}: {}", item.bundle_path.display(), e));
+                            continue;
+                        }
+                    };
+                    let check = inspect_ots_proof(&spliced_ots, &item.stamp_digest);
                     let btc_att = check.bitcoin.first();
                     item.ots_blob = Some(spliced_ots.clone());
                     item.entry.ots.status = "upgraded".to_string();
@@ -964,15 +1272,12 @@ pub fn upgrade_target(
 
                     let updated_zip =
                         build_bundle_zip_bytes(&item.entry, &item.tsr_blobs, &spliced_ots)?;
-                    write_atomic(&item.bundle_path, &updated_zip)?;
-
-                    if let Some(row) = index_rows
-                        .iter_mut()
-                        .find(|r| r.entry_id == item.entry.entry_id)
-                    {
-                        row.ots_status = "upgraded".to_string();
-                        index_dirty = true;
+                    if let Err(e) = write_atomic(&item.bundle_path, &updated_zip) {
+                        failures.push(e);
+                        continue;
                     }
+
+                    new_status.insert(item.entry.entry_id.clone(), "upgraded");
                     upgraded += 1;
                     messages.push(format!(
                         "Upgraded {} -> ots=upgraded (Bitcoin block #{})",
@@ -1002,14 +1307,24 @@ pub fn upgrade_target(
         }
     }
 
-    if index_dirty && index_path.exists() {
-        write_local_index(&index_path, &index_rows)?;
+    if !new_status.is_empty() && index_path.exists() {
+        update_local_index(&oake_home, &index_path, |rows| {
+            let mut changed = false;
+            for row in rows.iter_mut() {
+                if let Some(status) = new_status.get(&row.entry_id) {
+                    row.ots_status = status.to_string();
+                    changed = true;
+                }
+            }
+            changed
+        })?;
     }
 
     Ok(UpgradeRunResult {
         messages,
         submitted,
         upgraded,
+        failures,
     })
 }
 
@@ -1035,7 +1350,7 @@ pub fn push_target(
 
     let oake_dir = project_root.join(".oake");
     let index_path = oake_dir.join("index.jsonl");
-    let mut rows = read_local_index(&index_path)?;
+    let _ = read_local_index(&index_path)?;
 
     let zip_bytes = fs::read(&bundle_path)
         .map_err(|e| format!("Failed to read {}: {}", bundle_path.display(), e))?;
@@ -1047,10 +1362,11 @@ pub fn push_target(
         .map_err(|e| format!("Invalid entry.json in {}: {}", bundle_path.display(), e))?;
 
     let client = build_http_client(15, false)?;
-    let resp = witness_bundle_http(&client, &zip_bytes, &normalized_endpoint)?;
-    if let Some(row) = rows.iter_mut().find(|r| r.entry_id == entry.entry_id) {
-        row.published_to = Some(normalized_endpoint.clone());
-        write_local_index(&index_path, &rows)?;
+    let resp = witness_bundle_http(&client, &zip_bytes, &normalized_endpoint)
+        .map_err(|e| e.message)?;
+    if index_path.exists() {
+        let ids = HashSet::from([entry.entry_id.clone()]);
+        mark_published(&get_oake_home()?, &index_path, &ids, &normalized_endpoint)?;
     }
 
     Ok(PushSummary {

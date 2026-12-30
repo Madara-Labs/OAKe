@@ -149,6 +149,17 @@ pub(crate) fn checked_token_count(parts: &BundleParts) -> usize {
         .count()
 }
 
+/// Whether the proof has timestamp tokens and every one was checked and refused.
+pub(crate) fn all_tokens_refused(parts: &BundleParts) -> bool {
+    let Ok(digest) = stamped_digest(&parts.entry) else { return false };
+    let digest_hex = digest.trim_start_matches("sha256:");
+    !parts.tokens.is_empty()
+        && parts
+            .tokens
+            .iter()
+            .all(|(_, data)| matches!(verify_tsr_signature(digest_hex, data, None), Some((false, _))))
+}
+
 // ============================================================================
 // Publishing
 // ============================================================================

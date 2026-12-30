@@ -34,7 +34,8 @@ async function world() {
 	const env = {
 		...process.env,
 		OAKE_TEST_TSA_URL: net.tsaUrl,
-		OAKE_TEST_OTS_URL: net.otsUrl
+		OAKE_TEST_OTS_URL: net.otsUrl,
+		OAKE_TEST_TSA_ROOTS: tsa.rootFile
 	};
 	const oldHome = path.join(dir, 'old');
 	const newHome = path.join(dir, 'new');

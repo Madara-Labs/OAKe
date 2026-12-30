@@ -56,6 +56,10 @@ pub struct SuccessionVerifyResult {
     pub ots_present: bool,
     pub ots_valid_header: bool,
     pub ots_digest_matches: bool,
+    /// False when proof.ots is cut short, unreadable or has extra bytes.
+    #[serde(default)]
+    pub ots_well_formed: bool,
+    pub ots_too_long: bool,
     pub tsa_verified_count: usize,
     pub tsa_failed: Vec<String>,
     pub tsa_timestamps: Vec<String>,
@@ -269,7 +273,7 @@ pub fn rotate_key(opts: RotateKeyOptions) -> Result<RotateKeyResult, String> {
         let (tokens, errs) = stamp_digest_external_tsas(http, &succession.entry_id, &digest);
         if tokens.is_empty() && !errs.is_empty() {
             warnings.push(format!(
-                "external RFC 3161 TSAs unreachable ({})",
+                "no timestamp from the external RFC 3161 TSAs ({})",
                 errs.join("; ")
             ));
         }
@@ -405,14 +409,14 @@ pub fn verify_succession_bundle(
     let digest_hex = succession_digest_hex(from_pubkey, to_pubkey, created_ts, from_sig, to_sig);
     let digest_prefixed = format!("sha256:{}", digest_hex);
 
-    let (ots_present, ots_valid_header, ots_digest_matches) = match files.get("proof.ots") {
+    let (ots_present, ots_valid_header, ots_digest_matches, ots_well_formed, ots_too_long) = match files.get("proof.ots") {
         Some(ots_bytes) => {
             let check = inspect_ots_proof(ots_bytes, &digest_prefixed);
-            (true, check.valid_header, check.digest_matches)
+            (true, check.valid_header, check.digest_matches, check.well_formed, check.too_long)
         }
-        None => (false, false, false),
+        None => (false, false, false, false, false),
     };
-    let ots_ok = ots_present && ots_valid_header && ots_digest_matches;
+    let ots_ok = ots_present && ots_valid_header && ots_digest_matches && (ots_well_formed || ots_too_long);
 
     let digest32: Option<[u8; 32]> = hex::decode(&digest_hex)
         .ok()
@@ -488,7 +492,7 @@ pub fn verify_succession_bundle(
     let signatures_ok = handover_ok && accept_ok;
     let verdict = if !signatures_ok || !ots_ok || !tsa_failed.is_empty() || !time_ok {
         "FAILED"
-    } else if verified_times.is_empty() {
+    } else if verified_times.is_empty() || ots_too_long {
         "INCOMPLETE"
     } else {
         "VERIFIED"
@@ -532,6 +536,8 @@ pub fn verify_succession_bundle(
         ots_present,
         ots_valid_header,
         ots_digest_matches,
+        ots_well_formed,
+        ots_too_long,
         tsa_verified_count: verified_times.len(),
         tsa_failed,
         tsa_timestamps: verified_times,
