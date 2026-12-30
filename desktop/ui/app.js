@@ -61,8 +61,10 @@
 		busy: new Set(), // folders with a proof or publish running
 		saving: new Set(), // folders with a snapshot scan currently in flight
 		busyModal: false,
+		driveAdds: new Set(), // Drive folder ids being copied in the background
 		flow: null, // the dialog currently open: { kind, ... }
-		proofDrawerSnapId: null
+		proofDrawerSnapId: null,
+		drive: { status: null } // Google Drive: { configured, connected, email }
 	};
 
 	function readJson(key, fallback) {
@@ -248,10 +250,10 @@
 		rawInvoke('sync_watched_folders', { paths: activePaths }).catch(() => {});
 		const missingCount = folders.filter((f) => f.exists === false).length;
 		const tooltip = offlineNow()
-			? `OAKe · Offline mode (${plural(activePaths.length, 'folder')})`
+			? `OAKe: offline mode (${plural(activePaths.length, 'folder')})`
 			: missingCount
-				? `OAKe · ${plural(activePaths.length, 'folder')} protected · ${missingCount} missing`
-				: `OAKe · ${plural(activePaths.length, 'folder')} protected`;
+				? `OAKe: ${plural(activePaths.length, 'folder')} protected, ${missingCount} missing`
+				: `OAKe: ${plural(activePaths.length, 'folder')} protected`;
 		rawInvoke('set_tray_status', { tooltip }).catch(() => {});
 	}
 
@@ -332,6 +334,23 @@
 			el.classList.add('is-leaving');
 			setTimeout(() => el.remove(), 260);
 		}, ttl);
+	}
+
+	/** A toast that stays until `done()` is called; `update(text)` changes its words. For work running in the background. */
+	function pendingToast(message) {
+		const el = document.createElement('div');
+		el.className = 'toast pending';
+		const icon = document.createElement('span');
+		icon.className = 'toast-spin';
+		icon.setAttribute('aria-hidden', 'true');
+		const text = document.createElement('span');
+		text.textContent = message;
+		el.append(icon, text);
+		$('toasts').appendChild(el);
+		return {
+			update(t) { text.textContent = t; },
+			done() { el.classList.add('is-leaving'); setTimeout(() => el.remove(), 260); }
+		};
 	}
 
 	const ICON = {
@@ -703,7 +722,7 @@
 			<h1 id="dz-title">${compact ? 'Protect another folder' : 'Prove when you made your work'}</h1>
 			${compact ? '' : '<p>Add a folder. OAKe keeps every version of it and gets independent proof of when each version existed. Your files never leave this computer.</p>'}
 			<button class="btn primary large" type="button" data-action="choose-folder">Add a folder</button>
-			<p class="small muted">or drop one here</p>
+			<p class="small muted">or drop one here, or <button class="link" type="button" data-action="drive-add">add one from Google Drive</button></p>
 			${compact ? '' : '<p class="small"><button class="link" type="button" data-action="check-pick">Got a file someone sent you? Check it</button></p>'}
 		</section>`;
 	}
@@ -735,6 +754,44 @@
 		return list.sort((a, b) => attentionRank(a) - attentionRank(b) || latestTime(b) - latestTime(a) || nameOf(a).localeCompare(nameOf(b)));
 	}
 
+	const KEY_HOME_VIEW = 'oake.homeView';
+	const HOME_VIEWS = ['list', 'grid', 'tree'];
+	const homeViewNow = () => { const v = readJson(KEY_HOME_VIEW, 'grid'); return HOME_VIEWS.includes(v) ? v : 'grid'; };
+	const closedGroups = new Set();
+
+	function homeFoldersHtml(folders, view, anim) {
+		if (view !== 'tree') return `<ul class="cards${view === 'list' ? ' as-list' : ''}">${folders.map((f, i) => card(f, i, anim)).join('')}</ul>`;
+		// Tree: folders grouped under the directory that holds them, in the chosen sort order.
+		const groups = new Map();
+		for (const f of folders) {
+			const parent = String(f.path).replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '') || '/';
+			if (!groups.has(parent)) groups.set(parent, []);
+			groups.get(parent).push(f);
+		}
+		return [...groups].map(([parent, list]) => {
+			const open = !closedGroups.has(parent);
+			return `<button class="file-row tree-dir home-dir" type="button" data-action="home-toggle" data-path="${esc(parent)}" aria-expanded="${open}">${DIR_ICON}<span class="file-name">${esc(parent)}</span><span class="small muted">${esc(plural(list.length, 'folder'))}</span></button>
+				${open ? `<ul class="cards as-list in-tree">${list.map((f, i) => card(f, i, anim)).join('')}</ul>` : ''}`;
+		}).join('');
+	}
+
+	// Re-render, then put focus back on the control that was pressed.
+	function rerenderHomeKeepingFocus(selector) {
+		renderHome();
+		[...document.querySelectorAll(selector.query)].find((b) => b.dataset[selector.key] === selector.value)?.focus();
+	}
+
+	function homeSetView(el) {
+		try { localStorage.setItem(KEY_HOME_VIEW, JSON.stringify(el.dataset.view)); } catch { /* the choice just will not persist */ }
+		rerenderHomeKeepingFocus({ query: '[data-action="home-view"]', key: 'view', value: el.dataset.view });
+	}
+
+	function homeToggleGroup(el) {
+		const dir = el.dataset.path;
+		if (!closedGroups.delete(dir)) closedGroups.add(dir);
+		rerenderHomeKeepingFocus({ query: '.home-dir', key: 'path', value: dir });
+	}
+
 	function renderHome(focus = false) {
 		if (focus) animateHome = true;
 		let body;
@@ -755,19 +812,27 @@
 			const provableCount = ordered.filter((f) => !proveNowOf(f.path).disabled).length;
 			const summaryParts = [plural(ordered.length, 'folder')];
 			if (attentionCount) summaryParts.push(`${attentionCount} ${attentionCount === 1 ? 'needs' : 'need'} attention`);
+			const view = homeViewNow();
+			const viewIcon = (paths) => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+			const viewIcons = {
+				list: viewIcon('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
+				grid: viewIcon('<rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/>'),
+				tree: viewIcon('<path d="M5 4v14h6M5 10h6M14 10h6M14 18h6"/>')
+			};
+			const tabs = HOME_VIEWS.map((v) => { const label = `${v[0].toUpperCase()}${v.slice(1)} view`; return `<button class="tl-tab" type="button" data-action="home-view" data-view="${v}" aria-pressed="${v === view}" aria-label="${label}" title="${label}">${viewIcons[v]}</button>`; }).join('');
 			body = `<div class="home-bar">
-					<div><h2 class="section" style="display:inline">Your folders</h2><span class="home-summary">${esc(summaryParts.join(' · '))}</span></div>
+					<div class="home-title"><h2 class="section">Your folders</h2><span class="home-summary">${esc(summaryParts.join(', '))}</span></div>
 					<div class="home-controls">
-						<label class="small muted" for="home-sort">Sort</label>
-						<select class="inline-select" id="home-sort" aria-label="Sort folders">
+						<span class="home-sort"><select class="inline-select" id="home-sort" aria-label="Sort folders" title="Sort folders">
 							<option value="attention" ${state.homeSort === 'attention' ? 'selected' : ''}>Needs attention first</option>
 							<option value="recent" ${state.homeSort === 'recent' ? 'selected' : ''}>Recently updated</option>
 							<option value="name" ${state.homeSort === 'name' ? 'selected' : ''}>Name (A–Z)</option>
-						</select>
+						</select></span>
+						<div class="tl-tabs" role="group" aria-label="How to view folders">${tabs}</div>
 						${provableCount > 0 && !offlineNow() ? `<button class="btn" type="button" data-action="prove-all">Prove all (${esc(provableCount)})</button>` : ''}
 					</div>
 				</div>
-				<ul class="cards">${ordered.map((f, i) => card(f, i, shouldAnim)).join('')}</ul>`;
+				${homeFoldersHtml(ordered, view, shouldAnim)}`;
 			footer = Whimsy.groveFooterHtml(state.folders.length);
 		}
 		const compact = state.folders && state.folders.length > 0;
@@ -796,7 +861,7 @@
 		const f = state.folders?.find((x) => x.path === fv.path);
 		const stage = Whimsy.stageOf({ exists: f ? f.exists : true, snaps: fv.snaps });
 		const busy = state.busy.has(fv.path) || Boolean(infoOf(fv.path).phase);
-		return `<button class="fv-oak-btn" type="button" id="fv-oak" data-action="rustle-oak" title="${esc(stage.label)} · click to rustle" aria-label="${esc(stage.label)}, rustle oak leaves">${Whimsy.stageOakSvg(stage, { large: true, busy })}</button>`;
+		return `<button class="fv-oak-btn" type="button" id="fv-oak" data-action="rustle-oak" title="${esc(stage.label)} (click to rustle)" aria-label="${esc(stage.label)}, rustle oak leaves">${Whimsy.stageOakSvg(stage, { large: true, busy })}</button>`;
 	}
 
 	function renderFolder(focus = false) {
@@ -826,6 +891,7 @@
 			</div>
 			<div id="fv-status" aria-live="polite">${headHtml(fv)}</div>
 			<div id="notices">${noticesHtml(fv)}</div>
+			<div id="files-section">${filesSectionHtml(fv)}</div>
 			<h2 class="section">Versions</h2>
 			<p class="small muted intro">OAKe watches this folder and saves a version whenever files change. Pin or add notes to milestones so they stand out and are never pruned.</p>
 			<div class="tl-bar" id="tl-bar">
@@ -891,6 +957,7 @@
 			<button role="menuitem" type="button" data-action="prove-now" data-path="${esc(path)}"${pn.cooldownUntil ? ` title="${esc(pn.note)}"` : ''} ${pn.disabled ? 'disabled' : ''}>Prove now</button>
 			<button role="menuitem" type="button" data-action="replay-folder" ${state.folder?.snaps?.length ? '' : 'disabled'}>Replay &amp; verify versions</button>
 			<button role="menuitem" type="button" data-action="export-open">Share a replay file…</button>
+			${driveMenuItem(path)}
 			${publishItem}
 			<hr />
 			<button role="menuitem" type="button" data-action="storage-open" data-path="${esc(path)}">Storage &amp; safe pruning…</button>
@@ -905,10 +972,19 @@
 
 	const PUBLIC_SENTENCE = 'A public record of each proof is published at madaralabs.cc. It shows a fingerprint and the time, never your files or the folder’s name, and it can’t be deleted.';
 
+	/** Says which files the newest version leaves out, until the user has dismissed that list. */
+	function unreadableHtml(info) {
+		const paths = info.unreadable || [];
+		if (!paths.length || info.unreadableSeen === paths.join('\n')) return '';
+		const names = paths.slice(0, 3).map(esc).join(', ') + (paths.length > 3 ? ` and ${paths.length - 3} more` : '');
+		return `<div class="notice error" role="alert"><div class="grow"><strong>Some files aren’t being saved.</strong> OAKe couldn’t read ${names}, so new versions don’t include them. Check their permissions.</div><button class="btn ghost" type="button" data-action="dismiss-unreadable">Dismiss</button></div>`;
+	}
+
 	function noticesHtml(fv) {
 		const out = [];
 		const info = infoOf(fv.path);
 		if (fv.notice) out.push(`<div class="notice error" role="alert"><div class="grow">${esc(fv.notice)}</div><button class="btn ghost" type="button" data-action="dismiss-notice">Dismiss</button></div>`);
+		out.push(unreadableHtml(info));
 		if (info.publish === null && !info.phase && fv.snaps?.length) {
 			out.push(`<div class="notice"><div class="grow"><strong>Publish proofs of this folder?</strong> ${esc(PUBLIC_SENTENCE)}</div>
 				<div class="notice-actions"><button class="btn" type="button" data-action="publish-choose" data-value="false">Keep private</button>
@@ -1002,6 +1078,129 @@
 		return list.filter((p) => !p.in_current_store && !activeIds.has(p.entry_id));
 	}
 
+	// ========================================================================
+	// Files in a folder: list, grid or tree
+	// ========================================================================
+
+	const KEY_FILE_VIEW = 'oake.fileView';
+	const FILE_VIEWS = ['list', 'grid', 'tree'];
+	const fileViewNow = () => { const v = readJson(KEY_FILE_VIEW, 'list'); return FILE_VIEWS.includes(v) ? v : 'list'; };
+
+	async function loadFolderFiles(path) {
+		const fv = state.folder;
+		if (!fv || fv.path !== path) return;
+		try {
+			const r = await call('list_folder_files', { path });
+			if (state.folder?.path !== path) return;
+			state.folder.files = { status: 'ready', entries: r.entries, truncated: r.truncated };
+		} catch (err) {
+			if (state.folder?.path !== path) return;
+			state.folder.files = { status: 'error', entries: [], truncated: false, error: err.message };
+		}
+		renderFiles();
+	}
+
+	function renderFiles() {
+		const host = $('files-section');
+		if (host && state.folder) host.innerHTML = filesSectionHtml(state.folder);
+	}
+
+	function fileExt(name) { const i = name.lastIndexOf('.'); return i > 0 ? name.slice(i + 1).toLowerCase() : ''; }
+	const FILE_ICON = '<svg class="file-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>';
+	const DIR_ICON = '<svg class="file-ic dir" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+
+	function filesSectionHtml(fv) {
+		const view = fileViewNow();
+		const fl = fv.files;
+		const tabs = FILE_VIEWS.map((v) => `<button class="tl-tab" type="button" data-action="files-view" data-view="${v}" aria-pressed="${v === view}">${v[0].toUpperCase()}${v.slice(1)}</button>`).join('');
+		let body;
+		if (!fl) body = '<p class="muted small" aria-busy="true">Loading files…</p>';
+		else if (fl.status === 'error') body = `<p class="muted small">Could not list the files: ${esc(fl.error)}</p>`;
+		else {
+			const q = (fv.filesQuery || '').trim().toLowerCase();
+			const all = fl.entries;
+			const files = all.filter((e) => !e.is_dir);
+			const shown = q ? all.filter((e) => !e.is_dir && e.path.toLowerCase().includes(q)) : all;
+			if (!files.length) body = '<p class="muted small">No tracked files yet.</p>';
+			else if (q && !shown.length) body = '<p class="muted small">No files match.</p>';
+			else body = view === 'tree' && !q ? filesTreeHtml(fv, all) : view === 'grid' ? filesGridHtml(fv, shown.filter((e) => !e.is_dir)) : filesListHtml(fv, shown.filter((e) => !e.is_dir));
+			if (fl.truncated) body += `<p class="small muted">Showing the first ${all.length} entries.</p>`;
+		}
+		const count = fl?.entries ? plural(fl.entries.filter((e) => !e.is_dir).length, 'file') : '';
+		return `<h2 class="section">Files</h2>
+			<div class="tl-bar">
+				<div class="tl-tabs" role="group" aria-label="How to view files">${tabs}</div>
+				<input class="tl-search" id="files-search" type="search" value="${esc(fv.filesQuery || '')}" placeholder="Filter files…" aria-label="Filter files" />
+				<span class="small muted">${esc(count)}</span>
+			</div>
+			<div class="files files-${view}" id="files-body">${body}</div>`;
+	}
+
+	function fileRowHtml(fv, e, label) {
+		return `<button class="file-row" type="button" data-action="file-reveal" data-path="${esc(joinPath(fv.path, e.path))}" title="${esc(e.path)}">
+			${FILE_ICON}<span class="file-name">${esc(label)}</span>
+			<span class="file-size small muted">${bytesLabel(e.size)}</span>
+			<span class="file-when small muted">${e.modified_ms ? esc(fmtShort(new Date(e.modified_ms).toISOString())) : ''}</span></button>`;
+	}
+
+	function filesListHtml(fv, files) {
+		return `<div class="file-list">${files.slice(0, 500).map((e) => fileRowHtml(fv, e, e.path)).join('')}</div>${files.length > 500 ? `<p class="small muted">${files.length - 500} more not shown. Use the filter.</p>` : ''}`;
+	}
+
+	function filesGridHtml(fv, files) {
+		return `<div class="file-grid">${files.slice(0, 300).map((e) => `<button class="file-tile" type="button" data-action="file-reveal" data-path="${esc(joinPath(fv.path, e.path))}" title="${esc(e.path)}">
+			${FILE_ICON}<span class="file-ext">${esc(fileExt(e.name) || 'file')}</span><span class="file-name">${esc(e.name)}</span><span class="small muted">${bytesLabel(e.size)}</span></button>`).join('')}</div>${files.length > 300 ? `<p class="small muted">${files.length - 300} more not shown. Use the filter.</p>` : ''}`;
+	}
+
+	function filesTreeHtml(fv, entries) {
+		const out = [];
+		let hiddenUnder = null;
+		for (const e of entries) {
+			if (hiddenUnder && e.path.startsWith(hiddenUnder)) continue;
+			hiddenUnder = null;
+			const depth = e.path.split('/').length - 1;
+			if (e.is_dir) {
+				const open = fv.filesOpen.has(e.path);
+				out.push(`<button class="file-row tree-dir" type="button" style="padding-left:${8 + depth * 18}px" data-action="files-toggle" data-path="${esc(e.path)}" aria-expanded="${open}">${DIR_ICON}<span class="file-name">${esc(e.name)}</span></button>`);
+				if (!open) hiddenUnder = `${e.path}/`;
+			} else {
+				out.push(fileRowHtml(fv, e, e.name).replace('class="file-row"', `class="file-row" style="padding-left:${8 + depth * 18}px"`));
+			}
+		}
+		return `<div class="file-list">${out.join('')}</div>`;
+	}
+
+	function filesSetView(el) {
+		const v = el.dataset.view;
+		if (!FILE_VIEWS.includes(v)) return;
+		try { localStorage.setItem(KEY_FILE_VIEW, JSON.stringify(v)); } catch { /* the choice just will not persist */ }
+		renderFiles();
+	}
+
+	function filesToggle(el) {
+		const fv = state.folder;
+		if (!fv) return;
+		const k = el.dataset.path;
+		if (fv.filesOpen.has(k)) fv.filesOpen.delete(k); else fv.filesOpen.add(k);
+		renderFiles();
+	}
+
+	function filesFilterInput(value) {
+		const fv = state.folder;
+		if (!fv) return;
+		fv.filesQuery = value;
+		const body = $('files-body');
+		const host = $('files-section');
+		if (!host) return;
+		const tmp = document.createElement('div');
+		tmp.innerHTML = filesSectionHtml(fv);
+		const nb = tmp.querySelector('#files-body');
+		if (body && nb) body.replaceWith(nb);
+		const cnt = host.querySelector('.tl-bar > span');
+		const ncnt = tmp.querySelector('.tl-bar > span');
+		if (cnt && ncnt) cnt.textContent = ncnt.textContent;
+	}
+
 	function renderPriorProofs() {
 		const fv = state.folder;
 		const host = $('prior-proofs');
@@ -1022,7 +1221,7 @@
 				const st = p.proof_state === 'timestamped' ? 'timestamped' : 'saved';
 				return `<li class="prior-row">
 					<span class="prior-time">${esc(fmtShort(p.captured_at))}</span>
-					<span class="prior-meta">${esc(kindLabel)} · ${esc(signerLabel)}</span>
+					<span class="prior-meta">${esc(kindLabel)}, ${esc(signerLabel)}</span>
 					${chip(st)}
 					<button class="btn ghost small" type="button" data-action="check-prior-proof" data-bundle="${esc(p.bundle_path)}">Check proof</button>
 				</li>`;
@@ -1173,10 +1372,12 @@
 			priorProofs: state.cards[path]?.priorProofs || null,
 			status: state.cards[path]?.snaps ? 'ready' : 'loading', error: null,
 			tlFilter: 'all', tlQuery: '',
+			files: null, filesOpen: new Set(), filesQuery: '',
 			shownDays: DAYS_PER_PAGE, expanded: null, changes: {}, notice: null, renderedSig: null
 		};
 		render(true);
 		refreshPriorProofs(path);
+		loadFolderFiles(path);
 		await refreshSnaps(path);
 		if (!skipSave) saveQuiet(path);
 	}
@@ -1205,7 +1406,7 @@
 			}
 			state.cards[path] = { ...(state.cards[path] || {}), snaps };
 			const fv = state.folder;
-			if (fv?.path === path) { fv.snaps = snaps; fv.status = 'ready'; fv.error = null; }
+			if (fv?.path === path) { fv.snaps = snaps; fv.status = 'ready'; fv.error = null; loadFolderFiles(path); }
 		} catch (err) {
 			const fv = state.folder;
 			if (fv?.path === path) {
@@ -1227,6 +1428,10 @@
 		if (showPhase) setPhase(path, 'saving');
 		try {
 			const res = await call('snapshot_workspace', { path });
+			const info = infoOf(path);
+			const before = (info.unreadable || []).join('\n');
+			info.unreadable = res.unreadable || [];
+			if (info.unreadable.join('\n') !== before && state.folder?.path === path) refreshHead();
 			if (res.created || showPhase) await refreshSnaps(path);
 			if (state.folder?.path === path && state.folder.notice) { state.folder.notice = null; refreshHead(); }
 		} catch (err) {
@@ -2098,7 +2303,7 @@
 		return `<div class="rp-ticks" role="group" aria-label="Version timeline">${rp.frames.map((f, i) => {
 			const fst = replayProofState(rp, f);
 			const cls = !f.ok ? 'bad' : fst === 'confirmed' ? 'confirmed' : fst === 'timestamped' ? 'proven' : '';
-			const tip = `Version ${f.sequence}${f.taken_at ? ' · ' + fmtShort(f.taken_at) : ''} · ${f.ok ? (fst === 'saved' ? 'Saved' : 'Proven') : 'Failed verification'}`;
+			const tip = `Version ${f.sequence}${f.taken_at ? ', ' + fmtShort(f.taken_at) : ''}, ${f.ok ? (fst === 'saved' ? 'Saved' : 'Proven') : 'Failed verification'}`;
 			return `<button class="rp-tick ${cls} ${i === rp.index ? 'active' : ''}" type="button" data-action="replay-jump" data-idx="${esc(i)}" title="${esc(tip)}" aria-label="${esc(tip)}" ${i === rp.index ? 'aria-current="step"' : ''}></button>`;
 		}).join('')}</div>`;
 	}
@@ -2124,7 +2329,7 @@
 				<span class="rp-frame-num">Version #${esc(frame.sequence)} (${esc(rp.index + 1)} of ${esc(total)})</span>
 				${frame.pinned ? `<span class="snap-pin" title="Pinned">★</span>` : ''}
 				${frame.taken_at ? `<span class="rp-frame-time">${esc(fmtShort(frame.taken_at))}</span>` : ''}
-				<span class="rp-frame-delta">${esc(summarizeFrame(frame))} · ${esc(bytesLabel(frame.total_bytes))}</span>
+				<span class="rp-frame-delta">${esc(summarizeFrame(frame))}, ${esc(bytesLabel(frame.total_bytes))}</span>
 				${frame.note ? `<span class="snap-note-badge">${esc(frame.note)}</span>` : ''}
 				${compareHtml}
 			</div>
@@ -2253,7 +2458,7 @@
 		const hashBar = d.status === 'removed'
 			? `<div class="rp-hashbar"><span>Removed in Version ${esc(frame.sequence)} (was ${esc(bytesLabel(d.prev_size || 0))}).</span></div>`
 			: `<div class="rp-hashbar ${d.hash_ok ? '' : 'bad'}">
-				<div><strong>${d.hash_ok ? 'Recomputed SHA-256 matches manifest' : 'SHA-256 mismatch'}</strong> · <span class="rp-hashcode">${esc(d.recomputed_sha256 || 'Missing')}</span>${d.recomputed_sha256 ? ` <button class="link" type="button" data-action="copy" data-text="${esc(d.recomputed_sha256)}">Copy</button>` : ''}
+				<div><strong>${d.hash_ok ? 'Recomputed SHA-256 matches manifest' : 'SHA-256 mismatch'}</strong> <span class="rp-hashcode">${esc(d.recomputed_sha256 || 'Missing')}</span>${d.recomputed_sha256 ? ` <button class="link" type="button" data-action="copy" data-text="${esc(d.recomputed_sha256)}">Copy</button>` : ''}
 				${!d.hash_ok && d.recorded_sha256 ? `<div>Manifest recorded: <span class="rp-hashcode">${esc(d.recorded_sha256)}</span></div>` : ''}</div>
 				<span>${esc(bytesLabel(d.size))}</span>
 			</div>`;
@@ -2261,7 +2466,7 @@
 		let body;
 		if (d.is_binary) {
 			body = d.image_data_url
-				? `<div class="rp-empty-pane"><img class="rp-img-preview" src="${esc(d.image_data_url)}" alt="${esc(d.path)}" /><span class="small muted">Image file · ${esc(bytesLabel(d.size))}</span></div>`
+				? `<div class="rp-empty-pane"><img class="rp-img-preview" src="${esc(d.image_data_url)}" alt="${esc(d.path)}" /><span class="small muted">Image file, ${esc(bytesLabel(d.size))}</span></div>`
 				: `<div class="rp-empty-pane"><p>Binary file (${esc(bytesLabel(d.size))}). Text diff is not available, but its SHA-256 hash was verified against the manifest.</p></div>`;
 		} else if (mode === 'diff') {
 			if (!d.diff_lines || !d.diff_lines.length) {
@@ -2729,6 +2934,7 @@
 			key: ICON.key,
 			'key-handover': ICON.key,
 			storage: ICON.disk,
+			drive: ICON.disk,
 			updates: ICON.update,
 			shortcuts: ICON.keyboard
 		};
@@ -2854,7 +3060,7 @@
 			const parts = [];
 			if (folderMatches.length) parts.push(plural(folderMatches.length, 'folder'));
 			if (settingMatches.length) parts.push(plural(settingMatches.length, 'setting'));
-			countEl.textContent = parts.join(' · ');
+			countEl.textContent = parts.join(', ');
 		}
 		if (input) input.setAttribute('aria-activedescendant', `sp-opt-${state.spotlight.activeIndex}`);
 	}
@@ -3044,7 +3250,7 @@
 			${resultNotice}
 			<div class="storage-hero">
 				<div><div class="small muted">Total footprint</div><div class="storage-total">${esc(bytesLabel(info.total_bytes))}</div></div>
-				<div class="small muted">${esc(plural(info.snapshot_count, 'version'))}${info.bridge_manifest_count ? ` · ${esc(plural(info.bridge_manifest_count, 'bridge manifest'))}` : ''}</div>
+				<div class="small muted">${esc(plural(info.snapshot_count, 'version'))}${info.bridge_manifest_count ? `, ${esc(plural(info.bridge_manifest_count, 'bridge manifest'))}` : ''}</div>
 			</div>
 			${storageBarHtml(info)}
 			<div class="storage-stats">
@@ -3140,7 +3346,7 @@
 		const f = state.flow;
 		if (!f || f.kind !== 'ignore') return;
 		const samplesHtml = info.sample_ignored_paths?.length
-			? `<details style="margin-top:10px"><summary>Currently excluded (${esc(info.ignored_count)} items skipped · ${esc(info.tracked_count)} tracked)</summary>
+			? `<details style="margin-top:10px"><summary>Currently excluded (${esc(info.ignored_count)} items skipped, ${esc(info.tracked_count)} tracked)</summary>
 				<ul class="ignore-samples">${info.sample_ignored_paths.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>
 			</details>`
 			: `<p class="small muted">Currently tracking ${esc(plural(info.tracked_count, 'file'))} (${esc(info.ignored_count)} excluded).</p>`;
@@ -3343,15 +3549,15 @@
 	function settingsCategories() {
 		const themeMeta = Themes.themeById(Themes.getResolvedTheme());
 		const themePref = Themes.getPreference();
-		const themeSummary = `${themePref === 'system' ? `System (${themeMeta.name})` : themeMeta.name} · Animations ${Whimsy.isEnabled() ? 'on' : 'off'}`;
-		const scheduleSummary = `${intervalLabel(state.hours)}${state.offline ? ' · Offline mode on' : ''}`;
+		const themeSummary = `${themePref === 'system' ? `System (${themeMeta.name})` : themeMeta.name}, animations ${Whimsy.isEnabled() ? 'on' : 'off'}`;
+		const scheduleSummary = `${intervalLabel(state.hours)}${state.offline ? ', offline mode on' : ''}`;
 		const publishSummary = state.publishDefault ? 'Publish new folders by default' : 'Keep new folders private by default';
 		const bgParts = [];
 		bgParts.push(state.desktopPrefs.keep_in_tray ? (isMac ? 'Menu bar on' : 'Tray on') : 'Close quits');
 		if (state.autostart) bgParts.push('Starts at sign-in');
 		bgParts.push(state.desktopPrefs.notifications_enabled ? 'Notifications on' : 'Notifications off');
 		const keySummary = state.identity?.short_fingerprint
-			? `Key ${state.identity.short_fingerprint} · Backup & handover`
+			? `Key ${state.identity.short_fingerprint}, backup & handover`
 			: 'Public key fingerprint, backup & handover';
 		const storageSummary = state.storageOverview
 			? `${bytesLabel(state.storageOverview.total_bytes)} across ${plural((state.storageOverview.folders || []).length, 'folder')}`
@@ -3360,9 +3566,10 @@
 			{ id: 'appearance', title: 'Appearance & Animations', sub: themeSummary },
 			{ id: 'schedule', title: 'Proof Schedule & Offline', sub: scheduleSummary },
 			{ id: 'publishing', title: 'Publishing', sub: publishSummary },
-			{ id: 'background', title: 'Background & Notifications', sub: bgParts.join(' · ') },
+			{ id: 'background', title: 'Background & Notifications', sub: bgParts.join(', ') },
 			{ id: 'key', title: 'Signing Key & Handover', sub: keySummary },
 			{ id: 'storage', title: 'Storage & Safe Pruning', sub: storageSummary },
+			{ id: 'drive', title: 'Google Drive', sub: driveSummary() },
 			{ id: 'updates', title: 'Updates', sub: 'Check for and install signed releases' },
 			{ id: 'shortcuts', title: 'Keyboard Shortcuts', sub: 'Navigation and Replay hotkeys' }
 		];
@@ -3458,6 +3665,12 @@
 					title: 'Storage & Safe Pruning',
 					subtitle: 'Inspect disk usage across protected folders, compact history, or safely prune unproven saves.',
 					body: `<div id="settings-storage"><p class="small muted">Measuring local history size…</p></div>`
+				};
+			case 'drive':
+				return {
+					title: 'Google Drive',
+					subtitle: 'Add folders from Drive, or upload OAKe folders and their proofs to it.',
+					body: `<div id="settings-drive"><p class="small muted">Checking Google Drive…</p></div>`
 				};
 			case 'updates':
 				return {
@@ -3569,7 +3782,7 @@
 				<div class="storage-folder-viz-top">
 					<div class="storage-folder-meta">
 						<div class="storage-folder-name">${esc(f.name)}</div>
-						<div class="storage-folder-sub">${esc(bytesLabel(f.total_bytes))} · ${esc(plural(f.snapshot_count, 'version'))} (${esc(f.proven_count)} proven)${f.prunable_proven_only ? ` · ${esc(f.prunable_proven_only)} prunable` : ''}</div>
+						<div class="storage-folder-sub">${esc(bytesLabel(f.total_bytes))}, ${esc(plural(f.snapshot_count, 'version'))} (${esc(f.proven_count)} proven)${f.prunable_proven_only ? `, ${esc(f.prunable_proven_only)} prunable` : ''}</div>
 					</div>
 					<button class="btn small" type="button" data-action="storage-open" data-from-settings="true" data-path="${esc(f.path)}" ${f.exists ? '' : 'disabled'}>Manage &amp; prune…</button>
 				</div>
@@ -3677,6 +3890,7 @@
 	}
 
 	function hydrateSettingsSection(section) {
+		if (section === 'drive') refreshSettingsDrive();
 		if (!state.identity) {
 			call('get_identity').then((id) => {
 				state.identity = id;
@@ -3818,6 +4032,290 @@
 	}
 
 	// ========================================================================
+	// Google Drive
+	// ========================================================================
+	// All Google traffic happens in Rust. This page only calls the drive_* commands.
+
+	const KEY_DRIVE_MIRRORS = 'oake.driveMirrors';
+	const driveMirrors = new Set(readJson(KEY_DRIVE_MIRRORS, []));
+	const isDriveMirror = (path) => driveMirrors.has(path);
+	function rememberDriveMirror(path) {
+		driveMirrors.add(path);
+		try { localStorage.setItem(KEY_DRIVE_MIRRORS, JSON.stringify([...driveMirrors])); } catch { /* storage full: the backend still refuses uploads of mirrors */ }
+	}
+
+	function driveSummary() {
+		const st = state.drive.status;
+		if (!st) return 'Add Drive folders, upload folders and proofs';
+		if (!st.configured) return 'Not set up in this build';
+		return st.connected ? `Connected as ${st.email || 'your Google account'}` : 'Not connected';
+	}
+
+	async function driveCall(cmd, args = {}) {
+		try {
+			return await rawInvoke(cmd, args);
+		} catch (err) {
+			const raw = String(err?.message || err);
+			if (raw === 'reconnect_google') {
+				state.drive.status = { ...(state.drive.status || { configured: true }), connected: false };
+				throw new Error('Your Google sign-in expired. Connect Google Drive again.');
+			}
+			throw new Error(raw.length < 200 ? raw : 'Google Drive could not finish that. Try again in a moment.');
+		}
+	}
+
+	async function loadDriveStatus() {
+		try { state.drive.status = await rawInvoke('drive_status'); } catch { state.drive.status = { configured: false, connected: false, email: null }; }
+		return state.drive.status;
+	}
+
+	function driveMenuItem(path) {
+		return isDriveMirror(path)
+			? '<button role="menuitem" type="button" data-action="drive-resync-open">Update from Google Drive</button>'
+			: '<button role="menuitem" type="button" data-action="drive-upload-open">Upload to Google Drive…</button>';
+	}
+
+	/** Returns true when Drive can be used now; otherwise explains why or starts sign-in, then continues with `next`. */
+	async function ensureDrive(next) {
+		if (offlineNow()) { toast('Google Drive needs an internet connection.'); return false; }
+		const st = await loadDriveStatus();
+		if (!st.configured) { toast('Google Drive is not set up in this build of OAKe.'); return false; }
+		if (st.connected) return true;
+		showDriveConnect(next);
+		return false;
+	}
+
+	function showDriveConnect(next) {
+		state.flow = { kind: 'drive-connect', next };
+		showModal(dlg('Connect Google Drive',
+			`<p>OAKe will open your browser so you can sign in with Google.</p>
+			<p class="small muted">It asks to read your Drive files, so it can copy a folder you choose, and to create the files it uploads. It never changes or deletes anything you already have in Drive. You can disconnect at any time in Settings.</p>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="drive-connect-run" data-autofocus>Continue in browser</button>`));
+	}
+
+	async function driveConnectRun() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-connect' || state.busyModal) return;
+		state.busyModal = true;
+		const btn = modal().querySelector('[data-action="drive-connect-run"]');
+		if (btn) { btn.disabled = true; btn.textContent = 'Waiting for Google…'; }
+		try {
+			state.drive.status = await driveCall('drive_sign_in');
+		} catch (err) {
+			state.busyModal = false;
+			if (btn) { btn.disabled = false; btn.textContent = 'Continue in browser'; }
+			toast(err.message, 'error');
+			return;
+		}
+		const next = f.next;
+		state.busyModal = false;
+		toast(`Connected to Google Drive${state.drive.status.email ? ` as ${state.drive.status.email}` : ''}.`);
+		// Swap the dialog in place: closing first would fire an async 'close' event that clears the next flow.
+		if (next?.kind === 'add') openDriveBrowser();
+		else if (next?.kind === 'upload') openDriveUpload(next.path);
+		else if (next?.kind === 'settings') showSettings('drive');
+		else closeModal();
+	}
+
+	async function startDriveAdd() {
+		if (await ensureDrive({ kind: 'add' })) openDriveBrowser();
+	}
+
+	function openDriveBrowser() {
+		state.flow = { kind: 'drive-browse', stack: [{ id: null, name: 'My Drive' }], items: null, error: null, busy: null };
+		renderDriveBrowser();
+		loadDriveFolders();
+	}
+
+	async function loadDriveFolders() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-browse') return;
+		const here = f.stack[f.stack.length - 1];
+		f.items = null; f.error = null;
+		renderDriveBrowser();
+		try {
+			const items = await driveCall('drive_list_folders', { parent_id: here.id, offline: offlineNow() });
+			if (state.flow !== f) return;
+			f.items = items;
+		} catch (err) {
+			if (state.flow !== f) return;
+			f.error = err.message;
+		}
+		renderDriveBrowser();
+	}
+
+	function renderDriveBrowser() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-browse') return;
+		const path = f.stack.map((s) => s.name).join(' / ');
+		let list;
+		if (f.busy) list = `<p role="status">Copying “${esc(f.busy)}” from Google Drive. Large folders can take a while. Keep OAKe open.</p>`;
+		else if (f.error) list = `<p class="small" role="alert">${esc(f.error)}</p>`;
+		else if (!f.items) list = '<p class="small muted" role="status">Loading folders…</p>';
+		else if (!f.items.length) list = '<p class="small muted">No folders here.</p>';
+		else list = `<ul class="drive-list">${f.items.map((it, i) => `<li class="drive-row">
+				<button class="link drive-name" type="button" data-action="drive-open" data-idx="${i}">${esc(it.name)}</button>
+				<button class="btn small" type="button" data-action="drive-pick" data-idx="${i}">Add</button></li>`).join('')}</ul>`;
+		const exportBox = f.busy ? '' : `<label class="opt"><input type="checkbox" id="drive-export"${f.exportNative ? ' checked' : ''}> <span>Also save Google Docs, Sheets and Slides once, as Word, Excel and PowerPoint copies<br><span class="small muted">These are exports, labeled “exported copy”. Without this they are left out, because Google stores them as live documents with no fixed file.</span></span></label>`;
+		showModal(dlg('Add a folder from Google Drive',
+			`<p class="small muted">${esc(path)}</p>${list}${exportBox}<p class="small muted">OAKe copies the folder to this computer and protects the copy. Changes made in Drive can be pulled in later with “Update from Google Drive”.</p>`,
+			`${f.stack.length > 1 && !f.busy ? '<button class="btn" type="button" data-action="drive-back">Back</button>' : ''}<button class="btn" type="button" data-action="close-modal"${f.busy ? ' disabled' : ''}>${f.busy ? 'Working…' : 'Close'}</button>`), { wide: true, focus: !f.busy });
+	}
+
+	async function driveBrowseOpen(el) {
+		const f = state.flow;
+		const it = f?.items?.[Number(el.dataset.idx)];
+		if (!it || f.busy) return;
+		f.exportNative = Boolean($('drive-export')?.checked);
+		f.stack.push({ id: it.id, name: it.name });
+		loadDriveFolders();
+	}
+
+	function driveBrowseBack() {
+		const f = state.flow;
+		if (!f || f.busy || f.stack.length < 2) return;
+		f.exportNative = Boolean($('drive-export')?.checked);
+		f.stack.pop();
+		loadDriveFolders();
+	}
+
+	/** Starts copying a Drive folder in the background and closes the dialog. Progress shows as a toast. */
+	async function driveBrowsePick(el) {
+		const f = state.flow;
+		const it = f?.items?.[Number(el.dataset.idx)];
+		if (!it || f.busy) return;
+		const exportNative = Boolean($('drive-export')?.checked);
+		if (state.driveAdds.has(it.id)) { toast(`“${it.name}” is already being copied.`); return; }
+		closeModal();
+		runDriveAdd(it, exportNative);
+	}
+
+	async function runDriveAdd(it, exportNative) {
+		state.driveAdds.add(it.id);
+		const pending = pendingToast(`Adding “${it.name}” from Google Drive. Keep OAKe open.`);
+		let res;
+		try {
+			res = await driveCall('drive_add_folder', { folder_id: it.id, folder_name: it.name, export_native: exportNative, offline: offlineNow() });
+		} catch (err) {
+			pending.done();
+			state.driveAdds.delete(it.id);
+			toast(`Could not add “${it.name}”: ${err.message}`, 'error');
+			return;
+		}
+		rememberDriveMirror(res.path);
+		let isProtected = false;
+		try {
+			await protectInBackground(res.path, state.publishDefault);
+			isProtected = true;
+		} catch (err) {
+			toast(err.message, 'error');
+		} finally {
+			pending.done();
+			state.driveAdds.delete(it.id);
+		}
+		if (isProtected) toast(`“${it.name}” was added from Google Drive and is protected.`);
+		if (res.skipped_native?.length) toast(`${plural(res.skipped_native.length, 'Google document')} left out, because they have no fixed file.`);
+	}
+
+	/** Like protectFolder, but without taking over the screen: the folder just appears in the list. */
+	async function protectInBackground(path, publish) {
+		if (!state.folders?.some((f) => f.path === path)) {
+			await call('add_workspace', { path });
+			await call('set_folder_publish', { path, publish });
+			infoOf(path).publish = publish;
+			await loadFolders();
+		}
+		await saveQuiet(path, { showPhase: true });
+		if (!offlineNow() && (snapsOf(path) || []).length) await proveFolder(path);
+	}
+
+	async function openDriveUpload(path) {
+		const name = baseName(path);
+		state.flow = { kind: 'drive-upload', path };
+		showModal(dlg(`Upload “${name}” to Google Drive?`,
+			`<p>OAKe copies this folder’s files and its proofs into a folder called <strong>OAKe / ${esc(name)}</strong> in your Google Drive. Excluded files stay out. Files already uploaded and unchanged are skipped.</p>
+			<p class="small muted">This sends your files to Google. Nothing is uploaded unless you do this.</p>`,
+			`<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn primary" type="button" data-action="drive-upload-run" data-autofocus>Upload</button>`));
+	}
+
+	async function driveUploadOpen() {
+		const path = state.folder?.path;
+		if (!path) return;
+		state.menuOpen = false;
+		renderFolder();
+		if (await ensureDrive({ kind: 'upload', path })) openDriveUpload(path);
+	}
+
+	async function driveUploadRun() {
+		const f = state.flow;
+		if (!f || f.kind !== 'drive-upload' || state.busyModal) return;
+		state.busyModal = true;
+		const btn = modal().querySelector('[data-action="drive-upload-run"]');
+		if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
+		try {
+			const r = await driveCall('drive_upload_folder', { path: f.path, offline: offlineNow() });
+			closeModal();
+			toast(r.uploaded
+				? `Uploaded ${plural(r.uploaded, 'file')} to OAKe / ${baseName(f.path)} in Google Drive.`
+				: 'Everything is already in Google Drive.');
+		} catch (err) {
+			state.busyModal = false;
+			if (btn) { btn.disabled = false; btn.textContent = 'Upload'; }
+			toast(err.message, 'error');
+		}
+	}
+
+	async function driveResyncOpen() {
+		const path = state.folder?.path;
+		if (!path) return;
+		state.menuOpen = false;
+		renderFolder();
+		if (!(await ensureDrive({ kind: 'settings' }))) return;
+		toast('Checking Google Drive for changes…');
+		try {
+			const r = await driveCall('drive_resync', { path, offline: offlineNow() });
+			await saveQuiet(path, { showPhase: true });
+			toast(`Updated from Google Drive. ${plural(r.files, 'file')} in this folder.`);
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	async function refreshSettingsDrive() {
+		await loadDriveStatus();
+		renderSettingsDrive();
+	}
+
+	function renderSettingsDrive() {
+		const host = $('settings-drive');
+		if (!host) return;
+		const st = state.drive.status || {};
+		if (!st.configured) {
+			host.innerHTML = '<p class="small muted">Google Drive is not set up in this build of OAKe.</p>';
+		} else if (st.connected) {
+			host.innerHTML = `<fieldset><legend>Account</legend>
+				<p>Connected as <strong>${esc(st.email || 'your Google account')}</strong>.</p>
+				<p class="small muted">Use “Add a folder from Google Drive” on the home screen, or “Upload to Google Drive” in a folder’s menu. OAKe only reads Drive when you ask, and only creates files it uploads.</p>
+				<button class="btn" type="button" data-action="drive-disconnect">Disconnect</button></fieldset>`;
+		} else {
+			host.innerHTML = `<fieldset><legend>Account</legend>
+				<p>Not connected.</p>
+				<button class="btn primary" type="button" data-action="drive-settings-connect">Connect Google Drive</button></fieldset>`;
+		}
+	}
+
+	async function driveDisconnect() {
+		try {
+			await driveCall('drive_sign_out');
+			state.drive.status = { ...(state.drive.status || {}), connected: false, email: null };
+			renderSettingsDrive();
+			toast('Disconnected from Google Drive.');
+		} catch (err) {
+			toast(err.message, 'error');
+		}
+	}
+
+	// ========================================================================
 	// Events
 	// ========================================================================
 
@@ -3830,6 +4328,16 @@
 		'rustle-oak': (el) => Whimsy.rustle(el, { count: 8, acorns: 1 }),
 		breeze: (el) => { Whimsy.rustle(el, { count: 4, acorns: 0 }); Whimsy.breezeShower(11); },
 		'choose-folder': chooseFolder,
+		'drive-add': startDriveAdd,
+		'drive-connect-run': driveConnectRun,
+		'drive-open': driveBrowseOpen,
+		'drive-back': driveBrowseBack,
+		'drive-pick': driveBrowsePick,
+		'drive-upload-open': driveUploadOpen,
+		'drive-upload-run': driveUploadRun,
+		'drive-resync-open': driveResyncOpen,
+		'drive-disconnect': driveDisconnect,
+		'drive-settings-connect': () => showDriveConnect({ kind: 'settings' }),
 		'reload-folders': loadFolders,
 		'open-folder': (el) => openFolder(el.dataset.path),
 		'open-missing': (el) => {
@@ -3928,6 +4436,11 @@
 		'interval-save': saveFolderInterval,
 		'ignore-open': () => { state.menuOpen = false; renderFolder(); openIgnoreModal(); },
 		'ignore-save': saveIgnoreRules,
+		'files-view': filesSetView,
+		'home-view': homeSetView,
+		'home-toggle': homeToggleGroup,
+		'files-toggle': filesToggle,
+		'file-reveal': (el) => revealPath(el.dataset.path),
 		'tl-filter': (el) => {
 			if (!state.folder) return;
 			state.folder.tlFilter = el.dataset.filter || 'all';
@@ -3978,6 +4491,7 @@
 		},
 		'check-update': checkForUpdate,
 		'install-update': installUpdate,
+		'dismiss-unreadable': () => { const info = infoOf(state.folder.path); info.unreadableSeen = info.unreadable.join('\n'); refreshHead(); },
 		'dismiss-notice': () => { state.folder.notice = null; refreshHead(); },
 		'reload-timeline': () => { state.folder.status = 'loading'; renderTimeline(true); refreshSnaps(state.folder.path); },
 		'toggle-snap': (el) => toggleSnap(el.dataset.id),
@@ -4074,6 +4588,8 @@
 			state.spotlight.query = t.value;
 			state.spotlight.activeIndex = 0;
 			renderSpotlightResults();
+		} else if (t.id === 'files-search' && state.folder) {
+			filesFilterInput(t.value);
 		} else if (t.id === 'tl-search' && state.folder) {
 			state.folder.tlQuery = t.value;
 			renderTimeline();

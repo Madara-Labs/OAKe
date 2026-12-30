@@ -16,11 +16,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInstallationTokenProvider, verifyWebhookSignature } from './auth.mjs';
 import { buildGitHubAppManifest, renderManifestCallbackPage, renderManifestSetupPage } from './manifest.mjs';
-import { formatCheckRunReport, verifyBundleBuffer } from './verifier.mjs';
+import { applyRequirements, fingerprintFile, formatCheckRunReport, parseTrustedKeys, sanitizeMarkdownCell, verifyBundleBuffer } from './verifier.mjs';
 
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
-const MAX_BUNDLES_PER_CHECK = 25;
+const MAX_BUNDLES_PER_CHECK = 200;
+/** How far back older proofs are searched for those of covered files. */
+const MAX_BUNDLES_SEARCHED = 1000;
+const PARALLEL_VERIFICATIONS = 4;
 const MAX_BLOB_BYTES = 4 * 1024 * 1024;
+const MAX_COVERED_FILES = 50;
+const MAX_COVERED_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_COVERED_BYTES = 200 * 1024 * 1024;
+const SETTINGS_FILE = '.github/oake.json';
 
 function readRequestBody(req, limitBytes) {
 	return new Promise((resolve, reject) => {
@@ -98,14 +105,38 @@ async function githubApiRequest({ apiBaseUrl, token, method = 'GET', endpoint, b
 	const res = await fetchImpl(url, init);
 	if (!res.ok) {
 		const text = await res.text().catch(() => '');
-		throw new Error(`GitHub API ${method} ${endpoint} failed (${res.status}): ${text.slice(0, 200)}`);
+		throw Object.assign(
+			new Error(`GitHub API ${method} ${endpoint} failed (${res.status}): ${text.slice(0, 200)}`),
+			{ status: res.status }
+		);
 	}
 	return res.json();
 }
 
+const decodeBase64 = (content) => Buffer.from(String(content || '').replace(/\s+/g, ''), 'base64');
+
+function parseSettings(text) {
+	const settings = JSON.parse(text);
+	if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+		throw new Error('expected an object');
+	}
+	const { trusted_keys: keys = [], covered_files: files = [], ...unknown } = settings;
+	const [extra] = Object.keys(unknown);
+	if (extra !== undefined) throw new Error(`unknown setting "${extra}"`);
+	if (!Array.isArray(keys)) throw new Error('trusted_keys must be a list');
+	if (!Array.isArray(files) || !files.every((f) => typeof f === 'string' && f !== '')) {
+		throw new Error('covered_files must be a list of paths');
+	}
+	if (files.length > MAX_COVERED_FILES) throw new Error(`covered_files can list ${MAX_COVERED_FILES} files at most`);
+	return { trustedKeys: parseTrustedKeys(keys), coveredFiles: files };
+}
+
 /**
  * Discovers `.oake/proofs/*.oake.zip` bundles at `headSha`, verifies each offline,
- * and posts a GitHub Check Run (`OAKe Provenance`).
+ * and posts a GitHub Check Run (`OAKe Provenance`). Past `maxBundles` only the newest are
+ * checked, and up to `maxSearched` more while a covered file still lacks its proof. If any stay
+ * unchecked, the check never passes. `.github/oake.json` on the default branch can
+ * require trusted keys and covered files.
  */
 export async function runProvenanceCheck({
 	owner,
@@ -115,55 +146,157 @@ export async function runProvenanceCheck({
 	getToken,
 	apiBaseUrl = 'https://api.github.com',
 	fetchImpl = globalThis.fetch,
-	caFile = null
+	caFile = null,
+	maxBundles = MAX_BUNDLES_PER_CHECK,
+	maxSearched = MAX_BUNDLES_SEARCHED,
+	maxCoveredBytes = MAX_COVERED_BYTES
 }) {
 	const token = await getToken(installationId);
+	const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+	const readBlob = async (sha) => {
+		const blob = await githubApiRequest({
+			apiBaseUrl,
+			token,
+			endpoint: `${repoPath}/git/blobs/${encodeURIComponent(sha)}`,
+			fetchImpl
+		});
+		return decodeBase64(blob.content);
+	};
+
+	// Without a ref GitHub answers from the default branch, so a pull request can't change
+	// the rules it is checked by.
+	let settings = { trustedKeys: [], coveredFiles: [] };
+	let settingsError = '';
+	try {
+		const file = await githubApiRequest({
+			apiBaseUrl,
+			token,
+			endpoint: `${repoPath}/contents/${SETTINGS_FILE}`,
+			fetchImpl
+		});
+		try {
+			settings = parseSettings(decodeBase64(file.content).toString('utf8'));
+		} catch (err) {
+			settingsError = `Can't read ${SETTINGS_FILE}: ${sanitizeMarkdownCell(err.message, 150)}.`;
+		}
+	} catch (err) {
+		if (err.status !== 404) throw err;
+	}
 
 	const tree = await githubApiRequest({
 		apiBaseUrl,
 		token,
-		endpoint: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(headSha)}?recursive=1`,
+		endpoint: `${repoPath}/git/trees/${encodeURIComponent(headSha)}?recursive=1`,
 		fetchImpl
 	});
+	const nodes = Array.isArray(tree?.tree) ? tree.tree : [];
+	const listIncomplete = tree?.truncated === true;
 
-	const proofNodes = (Array.isArray(tree?.tree) ? tree.tree : []).filter(
+	const folders = new Map();
+	const listFolder = (sha) => {
+		if (!folders.has(sha)) {
+			const endpoint = `${repoPath}/git/trees/${encodeURIComponent(sha)}`;
+			folders.set(
+				sha,
+				githubApiRequest({ apiBaseUrl, token, endpoint, fetchImpl }).then((t) => (Array.isArray(t?.tree) ? t.tree : []))
+			);
+		}
+		return folders.get(sha);
+	};
+	/** Finds one path, folder by folder if GitHub's full list was cut short. */
+	async function findNode(target) {
+		const listed = nodes.find((n) => n.path === target);
+		if (listed || !listIncomplete) return listed;
+		let node = { type: 'tree', sha: headSha };
+		for (const name of target.split('/')) {
+			if (node?.type !== 'tree') return undefined;
+			node = (await listFolder(node.sha)).find((n) => n.path === name);
+		}
+		return node;
+	}
+	if (listIncomplete) {
+		const proofs = await findNode('.oake/proofs');
+		const known = new Set(nodes.map((n) => n.path));
+		for (const n of proofs?.type === 'tree' ? await listFolder(proofs.sha) : []) {
+			const full = `.oake/proofs/${n.path}`;
+			if (!known.has(full)) nodes.push({ ...n, path: full });
+		}
+	}
+
+	const proofNodes = nodes.filter(
 		(node) =>
 			node.type === 'blob' &&
 			typeof node.path === 'string' &&
 			/(^|\/)\.oake\/proofs\/[^/]+\.oake\.zip$/.test(node.path)
 	);
 
-	const truncated = proofNodes.length > MAX_BUNDLES_PER_CHECK;
-	const selected = proofNodes.slice(0, MAX_BUNDLES_PER_CHECK);
+	// Proof names start with the time they were made, so the last names are the newest.
+	const newestFirst = proofNodes
+		.map((node) => ({ node, name: node.path.slice(node.path.lastIndexOf('/') + 1) }))
+		.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+		.map(({ node }) => node);
 
-	const results = [];
-	for (const node of selected) {
+	async function verifyNode(node) {
 		if (typeof node.size === 'number' && node.size > MAX_BLOB_BYTES) {
-			results.push({
+			return {
 				bundle: node.path,
 				verdict: 'FAILED',
 				exit_code: 1,
 				reason: `Blob exceeds ${MAX_BLOB_BYTES} byte limit`
-			});
-			continue;
+			};
 		}
-		const blob = await githubApiRequest({
-			apiBaseUrl,
-			token,
-			endpoint: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(node.sha)}`,
-			fetchImpl
-		});
-		const zipBuffer = Buffer.from(String(blob.content || '').replace(/\s+/g, ''), 'base64');
-		const result = verifyBundleBuffer(zipBuffer, { bundleName: node.path, caFile });
-		results.push(result);
+		return verifyBundleBuffer(await readBlob(node.sha), { bundleName: node.path, caFile });
 	}
 
-	const report = formatCheckRunReport(results, { headSha, truncated });
+	const verified = [];
+	let next = 0;
+	async function verifyUpTo(end) {
+		async function worker() {
+			while (next < Math.min(end, newestFirst.length)) {
+				const i = next++;
+				verified[i] = await verifyNode(newestFirst[i]);
+			}
+		}
+		await Promise.all(Array.from({ length: PARALLEL_VERIFICATIONS }, worker));
+	}
+	await verifyUpTo(maxBundles);
+
+	// One file at a time, keeping only its fingerprints.
+	const coveredFiles = [];
+	let coveredBytes = 0;
+	for (const file of settings.coveredFiles) {
+		const node = await findNode(file);
+		let problem = '';
+		if (node?.type !== 'blob') problem = 'is missing';
+		else if (node.size > MAX_COVERED_FILE_BYTES) problem = 'is too large to check';
+		else if (coveredBytes + (node.size ?? 0) > maxCoveredBytes) problem = 'was not checked: the covered files are too large in total';
+		if (problem) {
+			coveredFiles.push({ path: file, problem });
+			continue;
+		}
+		coveredBytes += node.size ?? 0;
+		coveredFiles.push({ path: file, ...(await fingerprintFile(await readBlob(node.sha))) });
+	}
+	let applied = applyRequirements(verified, { ...settings, coveredFiles });
+	const searchEnd = Math.min(maxSearched, newestFirst.length);
+	while (next < searchEnd && applied.requirements.uncovered.some((f) => !f.problem)) {
+		await verifyUpTo(Math.min(next + 50, searchEnd));
+		applied = applyRequirements(verified, { ...settings, coveredFiles });
+	}
+	const { results, requirements } = applied;
+
+	const report = formatCheckRunReport(results, {
+		requirements,
+		settingsError,
+		headSha,
+		unchecked: newestFirst.length - verified.length,
+		listIncomplete
+	});
 	const checkRun = await githubApiRequest({
 		apiBaseUrl,
 		token,
 		method: 'POST',
-		endpoint: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/check-runs`,
+		endpoint: `${repoPath}/check-runs`,
 		body: {
 			name: report.name,
 			head_sha: headSha,

@@ -9,7 +9,7 @@ import path from 'node:path';
 
 import { createAppJwt, verifyWebhookSignature } from '../github-app/auth.mjs';
 import { buildGitHubAppManifest, renderManifestSetupPage } from '../github-app/manifest.mjs';
-import { createAppHandler } from '../github-app/server.mjs';
+import { createAppHandler, runProvenanceCheck } from '../github-app/server.mjs';
 import { formatCheckRunReport, verifyBundleBuffer } from '../github-app/verifier.mjs';
 import { runAction } from '../github-app/action-runner.mjs';
 import { getOakeBin } from './helpers/oake-bin.ts';
@@ -271,8 +271,99 @@ describe('OAKe GitHub App check run formatter & webhook server', () => {
 	});
 });
 
+describe('OAKe GitHub App with many proofs', () => {
+	const intact = fs.readFileSync(path.resolve('tests/fixtures/sample.oake.zip'));
+
+	/** Runs the check on a repository holding `names`; those in `broken` hold damaged bytes. */
+	async function check(names: string[], { broken = [] as string[], treeTruncated = false, ...options } = {}) {
+		const posted: Array<Record<string, any>> = [];
+		const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 });
+		const { report } = await runProvenanceCheck({
+			owner: 'alice',
+			repo: 'paper',
+			headSha: 'a'.repeat(40),
+			installationId: 1,
+			getToken: async () => 'token',
+			fetchImpl: async (url: string, init?: { body?: string }) => {
+				if (url.includes('/git/trees/')) {
+					return json({
+						truncated: treeTruncated,
+						tree: names.map((n) => ({ path: `.oake/proofs/${n}.oake.zip`, type: 'blob', sha: n, size: 1000 }))
+					});
+				}
+				if (url.includes('/git/blobs/')) {
+					const bytes = broken.includes(url.split('/').pop()!) ? Buffer.from('damaged') : intact;
+					return json({ encoding: 'base64', content: bytes.toString('base64') });
+				}
+				if (url.includes('/contents/')) return new Response('{}', { status: 404 });
+				posted.push(JSON.parse(String(init?.body)));
+				return json({ id: 1 });
+			},
+			...options
+		});
+		assert.equal(posted.length, 1);
+		assert.equal(posted[0].conclusion, report.conclusion);
+		return { report, posted: posted[0] };
+	}
+	const names = (n: number) => Array.from({ length: n }, (_, i) => `p${String(i).padStart(4, '0')}`);
+
+	it('fails when the 26th proof is broken', async () => {
+		const { report, posted } = await check(names(26), { broken: ['p0025'] });
+		assert.equal(report.conclusion, 'failure');
+		assert.deepEqual(report.counts, { verified: 25, incomplete: 0, failed: 1 });
+		assert.match(posted.output.summary, /p0025/);
+	});
+
+	it('passes when all 26 proofs are intact', async () => {
+		const { report } = await check(names(26));
+		assert.equal(report.conclusion, 'success');
+		assert.equal(report.counts.verified, 26);
+	});
+
+	it('never passes when proofs were left unchecked, and checks the newest ones', async () => {
+		const { report, posted } = await check(names(5), { maxBundles: 3 });
+		assert.equal(report.conclusion, 'neutral');
+		assert.equal(posted.output.title, 'Not every proof was checked: 3 verified, 0 incomplete, 2 unchecked');
+		assert.doesNotMatch(posted.output.summary, /p0001/);
+		assert.match(posted.output.summary, /p0004/);
+	});
+
+	it('fails, not neutral, when trusted keys are required and proofs were left unchecked', () => {
+		const requirements = { trustedKeys: 1, coveredFiles: 0, uncovered: [] };
+		for (const options of [{ unchecked: 1 }, { listIncomplete: true }]) {
+			assert.equal(formatCheckRunReport([], { ...options, requirements }).conclusion, 'failure');
+		}
+	});
+
+	it('never passes when GitHub cut the file list short', async () => {
+		for (const listed of [names(2), []]) {
+			const { report, posted } = await check(listed, { treeTruncated: true });
+			assert.equal(report.conclusion, 'neutral');
+			assert.match(posted.output.title, /^Not every proof was checked/);
+			assert.doesNotMatch(posted.output.summary, /No `.oake/);
+		}
+	});
+
+	it('lists failures first and stays within the size GitHub accepts', () => {
+		const result = (i: number, verdict: string) => ({
+			bundle: `${'folder/'.repeat(20)}${i}.oake.zip`,
+			verdict,
+			signature: { signed: true, valid: true },
+			chain_order: true,
+			rfc3161: { verified_count: 2, total_tokens: 2, timestamps: [{ time: 'T'.repeat(60) }] }
+		});
+		const many = Array.from({ length: 1000 }, (_, i) => result(i, i === 999 ? 'FAILED' : 'VERIFIED'));
+		const { conclusion, output } = formatCheckRunReport(many);
+		assert.equal(conclusion, 'failure');
+		assert.ok(output.summary.length < 65_535, `summary has ${output.summary.length} characters`);
+		const firstRow = output.summary.split('\n').find((line) => line.startsWith('| `'));
+		assert.match(firstRow!, /\*\*FAILED\*\*/);
+		assert.match(output.summary, /800 more/);
+	});
+});
+
 describe('OAKe GitHub Action', () => {
-	it('action.yml is valid YAML and action-runner verifies local .oake/proofs bundles', () => {
+	it('action.yml is valid YAML and action-runner verifies local .oake/proofs bundles', async () => {
 		const actionYaml = fs.readFileSync(path.resolve('action.yml'), 'utf8');
 		assert.match(actionYaml, /^name:\s*"OAKe Provenance"/m);
 		assert.match(actionYaml, /using:\s*"composite"/);
@@ -280,7 +371,7 @@ describe('OAKe GitHub Action', () => {
 		assert.ok(!actionYaml.includes('\t'), 'action.yml must not contain tabs');
 
 		const { workDir, bundleBuf } = captureOfflineFixture();
-		const verified = verifyBundleBuffer(bundleBuf, { bundleName: 'fixture.oake.zip' });
+		const verified = await verifyBundleBuffer(bundleBuf, { bundleName: 'fixture.oake.zip' });
 		assert.equal(verified.verdict, 'INCOMPLETE');
 
 		const permissive = runAction({ mode: 'verify', cwd: workDir, failOnIncomplete: false });

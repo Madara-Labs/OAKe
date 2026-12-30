@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 /// Maximum size of a single `.gitignore` or `.oakeignore` file we will read (1 MiB).
-const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// VCS and OAKe internal directories that must never be snapshotted or negated.
 pub fn is_always_ignored_dir(name: &str) -> bool {
@@ -104,12 +104,17 @@ pub struct IgnoreMatcher {
 
 impl IgnoreMatcher {
     pub fn new(root: &Path, respect_gitignore: bool) -> Self {
-        let mut matcher = Self {
-            respect_gitignore,
-            rules: Vec::new(),
-        };
+        let mut matcher = Self::without_rules(respect_gitignore);
         matcher.load_dir(root, "");
         matcher
+    }
+
+    /// Starts with the built-in defaults only. Add rules with `load_text`.
+    pub(crate) fn without_rules(respect_gitignore: bool) -> Self {
+        Self {
+            respect_gitignore,
+            rules: Vec::new(),
+        }
     }
 
     /// Loads `.gitignore` (if enabled) and `.oakeignore` from `dir` scoped to `rel_dir`.
@@ -131,6 +136,19 @@ impl IgnoreMatcher {
         let Ok(raw) = fs::read_to_string(path) else {
             return;
         };
+        self.add_rules(&raw, base_prefix, layer);
+    }
+
+    /// Adds the rules of a `.gitignore` or `.oakeignore` (`name`) that isn't read from disk.
+    pub(crate) fn load_text(&mut self, name: &str, raw: &str, rel_dir: &str) {
+        match name {
+            ".gitignore" if self.respect_gitignore => self.add_rules(raw, rel_dir, RuleLayer::GitIgnore),
+            ".oakeignore" => self.add_rules(raw, rel_dir, RuleLayer::OakeIgnore),
+            _ => {}
+        }
+    }
+
+    fn add_rules(&mut self, raw: &str, base_prefix: &str, layer: RuleLayer) {
         for raw_line in raw.lines() {
             if let Some(rule) = parse_ignore_line(raw_line, base_prefix, layer) {
                 self.rules.push(rule);

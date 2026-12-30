@@ -329,7 +329,8 @@ describe('OAKe CLI (oake-cli)', () => {
 			digestBytes,
 			Buffer.from([0xf1, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, 0x08, 0x00]),
 			Buffer.from('83dfe30d2ef90c8e', 'hex'),
-			Buffer.from([0x03]),
+			// Payload length, then the address with its own length.
+			Buffer.from([0x04, 0x03]),
 			Buffer.from('cal', 'utf8')
 		]);
 

@@ -49,6 +49,7 @@ const TAG_BITCOIN_ATTESTATION_ALT: [u8; 8] = [0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7
 const OAKE_TRAILER_MARKER: &[u8] = b"\x00OAKE_ANCHOR_META\x00";
 const MAX_OTS_OPERAND_LENGTH: usize = 4096;
 const MAX_OTS_TREE_DEPTH: usize = 256;
+const OTS_TOO_LONG: &str = "OTS proof has too many steps to check";
 
 const OTS_MIN_SUBMIT_INTERVAL_MS: u64 = 60_000;
 const OTS_CIRCUIT_BREAKER_MS: u64 = 600_000;
@@ -274,6 +275,11 @@ pub struct BundleVerifyResult {
     pub ots_present: bool,
     pub ots_header_valid: bool,
     pub ots_digest_matches: bool,
+    /// False when proof.ots is cut short, unreadable or has extra bytes.
+    #[serde(default)]
+    pub ots_well_formed: bool,
+    /// It has too many steps to check here, which is not the same as damaged.
+    pub ots_too_long: bool,
     pub ots_root_matches_entry: bool,
     pub ots_status: String,
     pub ots_steps: usize,
@@ -506,6 +512,13 @@ fn loopback_test_url(var_name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The roots of the local test authority. Ignored unless timestamps come from
+/// `OAKE_TEST_TSA_URL`, which is loopback-only, and never used by `verify`.
+fn test_tsa_roots() -> Option<PathBuf> {
+    loopback_test_url("OAKE_TEST_TSA_URL")?;
+    std::env::var_os("OAKE_TEST_TSA_ROOTS").map(PathBuf::from)
 }
 
 fn build_http_client(timeout_secs: u64, no_redirects: bool) -> Result<Client, String> {
@@ -1150,12 +1163,21 @@ fn canonicalize_and_hash(file_path: &Path, canon_method: &str) -> Result<(String
     validate_canon_method(canon_method)?;
     let raw_bytes = fs::read(file_path)
         .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
+    canonicalize_and_hash_bytes(&raw_bytes, file_path, canon_method)
+}
+
+/// Same as `canonicalize_and_hash`, for content already read. `file_path` only names it in errors.
+fn canonicalize_and_hash_bytes(
+    raw_bytes: &[u8],
+    file_path: &Path,
+    canon_method: &str,
+) -> Result<(String, u64), String> {
     let byte_size = raw_bytes.len() as u64;
 
     match canon_method {
-        "raw-bytes/v1" => Ok((sha256_prefixed(&raw_bytes), byte_size)),
+        "raw-bytes/v1" => Ok((sha256_prefixed(raw_bytes), byte_size)),
         "text-normalized/v1" => {
-            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let raw_text = String::from_utf8_lossy(raw_bytes);
             let normalized_cr = raw_text.replace("\r\n", "\n").replace('\r', "\n");
             let normalized = normalized_cr
                 .split('\n')
@@ -1165,7 +1187,7 @@ fn canonicalize_and_hash(file_path: &Path, canon_method: &str) -> Result<(String
             Ok((sha256_prefixed(normalized.as_bytes()), byte_size))
         }
         "ipynb-cells/v1" => {
-            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let raw_text = String::from_utf8_lossy(raw_bytes);
             let parsed: Value = serde_json::from_str(&raw_text).map_err(|e| {
                 format!("Invalid .ipynb JSON in {}: {}", file_path.display(), e)
             })?;
@@ -1374,13 +1396,60 @@ fn write_local_index(index_path: &Path, rows: &[LocalIndexRow]) -> Result<(), St
     write_atomic(index_path, content.as_bytes())
 }
 
-fn append_local_index_row(index_path: &Path, row: &LocalIndexRow) -> Result<(), String> {
+/// Changes the log as it is now, not as it was when the caller last read it, so rows other
+/// processes added meanwhile are kept. `change` says whether it changed anything.
+fn update_local_index(
+    oake_home: &Path,
+    index_path: &Path,
+    change: impl FnOnce(&mut Vec<LocalIndexRow>) -> bool,
+) -> Result<(), String> {
+    let _lock = lock_home_file(oake_home, "index.lock")?;
+    let mut rows = read_local_index(index_path)?;
+    if change(&mut rows) {
+        write_local_index(index_path, &rows)?;
+    }
+    Ok(())
+}
+
+/// Records in the log that these proofs were published to `endpoint`.
+fn mark_published(
+    oake_home: &Path,
+    index_path: &Path,
+    entry_ids: &HashSet<String>,
+    endpoint: &str,
+) -> Result<(), String> {
+    update_local_index(oake_home, index_path, |rows| {
+        let mut changed = false;
+        for row in rows.iter_mut().filter(|r| entry_ids.contains(&r.entry_id)) {
+            row.published_to = Some(endpoint.to_string());
+            changed = true;
+        }
+        changed
+    })
+}
+
+/// The last row of an open log, or `None` if it is empty or its end can't be read as a row.
+fn last_index_row(file: &mut fs::File) -> Option<LocalIndexRow> {
+    use std::io::{Seek, SeekFrom};
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(16 * 1024))).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    // Without its line break the last row may be incomplete.
+    let rows = tail.strip_suffix(b"\n")?;
+    serde_json::from_slice(rows.rsplit(|b| *b == b'\n').next()?).ok()
+}
+
+/// Adds a row to the log. Rows of one key stay in sequence order even when captures that
+/// reserved their numbers in one order finish in another.
+fn append_local_index_row(oake_home: &Path, index_path: &Path, row: &LocalIndexRow) -> Result<(), String> {
     if let Some(dir) = index_path.parent() {
         ensure_real_dir(dir)?;
     }
+    let _lock = lock_home_file(oake_home, "index.lock")?;
     refuse_link(index_path)?;
     let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     // The check above can race with a link being swapped in, so the open itself refuses one.
     #[cfg(unix)]
     {
@@ -1393,6 +1462,19 @@ fn append_local_index_row(index_path: &Path, row: &LocalIndexRow) -> Result<(), 
     match file.metadata() {
         Ok(m) if m.is_file() => {}
         _ => return Err(format!("{} is not a regular file. Remove it and try again.", index_path.display())),
+    }
+    // Usually the last row is this key's previous one. Only otherwise is the whole log read.
+    let follows_last = last_index_row(&mut file)
+        .is_some_and(|last| last.user_pubkey == row.user_pubkey && last.sequence < row.sequence);
+    if !follows_last {
+        let mut rows = read_local_index(index_path)?;
+        if let Some(at) = rows
+            .iter()
+            .position(|r| r.user_pubkey == row.user_pubkey && r.sequence > row.sequence)
+        {
+            rows.insert(at, row.clone());
+            return write_local_index(index_path, &rows);
+        }
     }
     let line = format!(
         "{}\n",
@@ -1433,8 +1515,14 @@ impl Default for KeyChainStore {
     }
 }
 
-fn open_key_chain_lock(oake_home: &Path) -> Result<fs::File, String> {
-    let lock_path = oake_home.join("key-chains.lock");
+/// Waits for, then holds, a lock that every OAKe process using `oake_home` respects. It is
+/// released when the returned file is dropped, also if the process dies.
+///
+/// Order when more than one is needed: one in `anchor-locks`, then `store.lock`, then `key-chains.lock`, then `index.lock`.
+pub(crate) fn lock_home_file(oake_home: &Path, name: &str) -> Result<fs::File, String> {
+    fs::create_dir_all(oake_home)
+        .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
+    let lock_path = oake_home.join(name);
     refuse_link(&lock_path)?;
     let mut options = fs::OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -1607,7 +1695,7 @@ where
     fs::create_dir_all(oake_home)
         .map_err(|e| format!("Failed to create {}: {}", oake_home.display(), e))?;
     let _mem_guard = KEY_CHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _file_lock = open_key_chain_lock(oake_home)?;
+    let _file_lock = lock_home_file(oake_home, "key-chains.lock")?;
 
     let mut store = load_key_chain_store(oake_home)?;
     let (head_seq, head_hash) = match store.keys.get(pubkey) {
@@ -2256,6 +2344,12 @@ fn request_external_rfc3161_token(
     }
 
     let parsed = parse_rfc3161_timestamp_resp(&resp_bytes, digest32)?;
+    // Verifying would refuse a bad token later, when the moment to get a good one has passed.
+    // One that can't be checked here (no OpenSSL) is kept.
+    let checked = verify_tsr_signature(&hex::encode(digest32), &resp_bytes, test_tsa_roots().as_deref());
+    if let Some((false, why)) = checked {
+        return Err(format!("TSA {}: its timestamp failed its check: {}", tsa.tsa, one_line(&why)));
+    }
     let filename = format!("{}-{}.tsr", entry_id, tsa.tsa);
     let record = Rfc3161TokenRecord {
         tsa: tsa.tsa.to_string(),
@@ -2571,12 +2665,12 @@ fn parse_single_branch(
     merkle_steps: usize,
     depth: usize,
 ) -> OtsTreeParseResult {
-    if depth > MAX_OTS_TREE_DEPTH || offset >= buf.len() {
+    if offset >= buf.len() {
         return OtsTreeParseResult {
             next_offset: offset,
             pending: Vec::new(),
             bitcoin: Vec::new(),
-            error: Some("OTS proof truncated or too deep".to_string()),
+            error: Some("OTS proof truncated".to_string()),
         };
     }
 
@@ -2661,11 +2755,21 @@ fn parse_single_branch(
         }
 
         if tag == TAG_PENDING_ATTESTATION {
-            let uri = if let Some((uri_len, uri_off)) = decode_varint_safe(buf, offset) {
-                let end = (uri_off + uri_len).min(payload_end);
-                String::from_utf8_lossy(&buf[uri_off..end]).to_string()
-            } else {
-                String::from_utf8_lossy(&buf[offset..payload_end]).to_string()
+            // The address must fill the payload exactly; its length is read from inside the
+            // payload, never from the bytes after it.
+            let payload = &buf[..payload_end];
+            let uri = match decode_varint_safe(payload, offset) {
+                Some((uri_len, uri_off)) if uri_len == payload_end - uri_off => {
+                    String::from_utf8_lossy(&payload[uri_off..]).to_string()
+                }
+                _ => {
+                    return OtsTreeParseResult {
+                        next_offset: offset,
+                        pending: Vec::new(),
+                        bitcoin: Vec::new(),
+                        error: Some("Malformed pending attestation".to_string()),
+                    };
+                }
             };
             return OtsTreeParseResult {
                 next_offset: payload_end,
@@ -2682,7 +2786,7 @@ fn parse_single_branch(
         }
 
         if tag == TAG_BITCOIN_ATTESTATION || tag == TAG_BITCOIN_ATTESTATION_ALT {
-            let Some((btc_block, _)) = decode_varint_safe(buf, offset) else {
+            let Some((btc_block, _)) = decode_varint_safe(&buf[..payload_end], offset) else {
                 return OtsTreeParseResult {
                     next_offset: offset,
                     pending: Vec::new(),
@@ -2725,6 +2829,29 @@ fn parse_single_branch(
     }
 }
 
+/// Parses a whole timestamp tree on a thread with room for `MAX_OTS_TREE_DEPTH` levels of
+/// recursion. The main thread on Windows has 1 MB of stack, which a long proof overflows.
+fn parse_timestamp_tree_on_own_stack(
+    buf: &[u8],
+    offset: usize,
+    current: &[u8],
+) -> OtsTreeParseResult {
+    let failed = || OtsTreeParseResult {
+        next_offset: offset,
+        pending: Vec::new(),
+        bitcoin: Vec::new(),
+        error: Some("Could not check the OTS proof".to_string()),
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || parse_timestamp_tree(buf, offset, current, 0, 0))
+            .ok()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_else(failed)
+    })
+}
+
 fn parse_timestamp_tree(
     buf: &[u8],
     offset: usize,
@@ -2737,7 +2864,7 @@ fn parse_timestamp_tree(
             next_offset: offset,
             pending: Vec::new(),
             bitcoin: Vec::new(),
-            error: Some("OTS tree depth exceeded".to_string()),
+            error: Some(OTS_TOO_LONG.to_string()),
         };
     }
 
@@ -2747,7 +2874,7 @@ fn parse_timestamp_tree(
 
     while pos < buf.len() && buf[pos] == OP_FORK {
         pos += 1;
-        let branch = parse_single_branch(buf, pos, current, merkle_steps, depth + 1);
+        let branch = parse_single_branch(buf, pos, current, merkle_steps, depth);
         if branch.error.is_some() {
             return branch;
         }
@@ -2756,7 +2883,7 @@ fn parse_timestamp_tree(
         pos = branch.next_offset;
     }
 
-    let final_res = parse_single_branch(buf, pos, current, merkle_steps, depth + 1);
+    let final_res = parse_single_branch(buf, pos, current, merkle_steps, depth);
     if final_res.error.is_some() {
         return final_res;
     }
@@ -2775,7 +2902,7 @@ fn extract_pending_from_continuation(
     calendar_digest32: &[u8; 32],
     continuation_bytes: &[u8],
 ) -> Vec<OtsPendingAttestation> {
-    let tree = parse_timestamp_tree(continuation_bytes, 0, calendar_digest32, 0, 0);
+    let tree = parse_timestamp_tree_on_own_stack(continuation_bytes, 0, calendar_digest32);
     if tree.error.is_some() || tree.next_offset != continuation_bytes.len() {
         return Vec::new();
     }
@@ -2785,6 +2912,11 @@ fn extract_pending_from_continuation(
 struct OtsInspection {
     valid_header: bool,
     digest_matches: bool,
+    /// The whole file reads as OpenTimestamps steps that end in a calendar or Bitcoin
+    /// attestation, with nothing left over.
+    well_formed: bool,
+    /// It has more steps than are followed here, so its contents weren't checked.
+    too_long: bool,
     steps: usize,
     pending: Vec<OtsPendingAttestation>,
     bitcoin: Vec<OtsBitcoinAttestation>,
@@ -2795,6 +2927,8 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         return OtsInspection {
             valid_header: false,
             digest_matches: false,
+            well_formed: false,
+            too_long: false,
             steps: 0,
             pending: Vec::new(),
             bitcoin: Vec::new(),
@@ -2805,6 +2939,8 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         return OtsInspection {
             valid_header: true,
             digest_matches: false,
+            well_formed: false,
+            too_long: false,
             steps: 0,
             pending: Vec::new(),
             bitcoin: Vec::new(),
@@ -2814,6 +2950,8 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         return OtsInspection {
             valid_header: true,
             digest_matches: false,
+            well_formed: false,
+            too_long: false,
             steps: 0,
             pending: Vec::new(),
             bitcoin: Vec::new(),
@@ -2825,6 +2963,8 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         return OtsInspection {
             valid_header: true,
             digest_matches: false,
+            well_formed: false,
+            too_long: false,
             steps: 0,
             pending: Vec::new(),
             bitcoin: Vec::new(),
@@ -2838,7 +2978,10 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
         .to_ascii_lowercase();
     let digest_matches = hex::encode(initial_digest) == expected_hex;
 
-    let tree = parse_timestamp_tree(ots_bytes, digest_start + 32, initial_digest, 0, 0);
+    let tree = parse_timestamp_tree_on_own_stack(ots_bytes, digest_start + 32, initial_digest);
+    let well_formed = tree.error.is_none()
+        && tree.next_offset == ots_bytes.len()
+        && !(tree.pending.is_empty() && tree.bitcoin.is_empty());
     let steps = tree
         .bitcoin
         .first()
@@ -2849,6 +2992,8 @@ fn inspect_ots_proof(ots_bytes: &[u8], expected_artifact_hash: &str) -> OtsInspe
     OtsInspection {
         valid_header: true,
         digest_matches,
+        well_formed,
+        too_long: tree.error.as_deref() == Some(OTS_TOO_LONG),
         steps,
         pending: tree.pending,
         bitcoin: tree.bitcoin,
@@ -2961,7 +3106,12 @@ fn submit_blinded_digest_to_calendars(
                 let status = resp.status().as_u16();
                 if status == 200 {
                     match resp.bytes() {
-                        Ok(bytes) if !bytes.is_empty() => {
+                        // Anything that isn't a receipt (such as a Wi-Fi sign-in page) would
+                        // make a damaged proof, so it counts as a failed calendar.
+                        Ok(bytes)
+                            if !extract_pending_from_continuation(calendar_digest32, &bytes)
+                                .is_empty() =>
+                        {
                             let resp_vec = bytes.to_vec();
                             let pending = extract_pending_from_continuation(
                                 calendar_digest32,
@@ -2995,7 +3145,7 @@ fn submit_blinded_digest_to_calendars(
                                     last_status: Some(200),
                                 },
                             );
-                            last_error = format!("Empty 200 response from {}", base_url);
+                            last_error = format!("No timestamp receipt in the response from {}", base_url);
                             save_ots_rate_guard(oake_home, &guard);
                         }
                     }
@@ -3631,7 +3781,7 @@ pub(crate) fn anchor_prepared(
                 stamp_digest_external_tsas(http, &entry_id, &stamp_digest);
             if tokens.is_empty() && !tsa_errs.is_empty() {
                 warnings.push(format!(
-                    "External RFC 3161 TSAs unreachable for {}: {}",
+                    "No timestamp from the external RFC 3161 TSAs for {}: {}",
                     item.relative_path,
                     tsa_errs.join("; ")
                 ));
@@ -3739,7 +3889,7 @@ pub(crate) fn anchor_prepared(
             bundle_path: rel_bundle_path.clone(),
             captured_ts: received_ts.clone(),
         };
-        append_local_index_row(&index_path, &index_row)?;
+        append_local_index_row(&oake_home, &index_path, &index_row)?;
 
         anchored_entries.push(AnchoredEntryResult {
             relative_path: item.relative_path.clone(),
@@ -3843,7 +3993,8 @@ fn timestamp_token_der(response: &[u8]) -> Option<&[u8]> {
 
 #[cfg(not(windows))]
 /// LibreSSL, which macOS ships, cannot check certificates as of the signing time and cannot follow
-/// these chains, so it is not used. `OAKE_OPENSSL` names a program to use instead.
+/// these chains, so it is not used. Neither is OpenSSL before 1.1.0, which has no `-attime` here.
+/// `OAKE_OPENSSL` names a program to use instead.
 fn find_openssl() -> Option<String> {
     let candidates = match std::env::var("OAKE_OPENSSL") {
         Ok(explicit) => vec![explicit],
@@ -3855,8 +4006,15 @@ fn find_openssl() -> Option<String> {
         Command::new(bin)
             .arg("version")
             .output()
-            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"OpenSSL"))
+            .is_ok_and(|out| out.status.success() && checks_at_signing_time(&String::from_utf8_lossy(&out.stdout)))
     })
+}
+
+#[cfg(not(windows))]
+fn checks_at_signing_time(version: &str) -> bool {
+    let Some(number) = version.strip_prefix("OpenSSL ") else { return false };
+    let mut parts = number.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (1, 1)
 }
 
 #[cfg(not(windows))]
@@ -3877,10 +4035,14 @@ fn check_token(digest_hex: &str, _digest: &[u8], tsr_bytes: &[u8], signed_at: i6
             .args(["-attime", &at_time])
             .output()
             .ok()
-            .map(|output| {
+            .and_then(|output| {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let ok = output.status.success() && stdout.contains("Verification: OK");
+                // Without this line it never got to checking the token, so it says nothing about it.
+                if !ok && !stdout.contains("Verification: FAILED") && !stderr.contains("Verification: FAILED") {
+                    return None;
+                }
                 let msg = if ok {
                     "Verification: OK".to_string()
                 } else if !stderr.is_empty() {
@@ -3888,7 +4050,7 @@ fn check_token(digest_hex: &str, _digest: &[u8], tsr_bytes: &[u8], signed_at: i6
                 } else {
                     stdout
                 };
-                (ok, msg)
+                Some((ok, msg))
             })
     } else {
         None
@@ -4082,6 +4244,8 @@ pub fn verify_bundle_with_options(
     let (
         ots_header_valid,
         ots_digest_matches,
+        ots_well_formed,
+        ots_too_long,
         ots_steps,
         ots_btc_block,
         ots_btc_root,
@@ -4103,6 +4267,8 @@ pub fn verify_bundle_with_options(
         (
             check.valid_header,
             check.digest_matches,
+            check.well_formed,
+            check.too_long,
             check.steps,
             btc,
             btc_root,
@@ -4110,7 +4276,7 @@ pub fn verify_bundle_with_options(
             pending_uri,
         )
     } else {
-        (false, false, 0, None, None, None, None)
+        (false, false, false, false, 0, None, None, None, None)
     };
 
     let ots_root_matches_entry = match (&ots_btc_root, &entry.ots.btc_merkle_root) {
@@ -4208,16 +4374,24 @@ pub fn verify_bundle_with_options(
     }
 
     let verify_md_present = files.contains_key("VERIFY.md");
-    let (verdict, conclusion) = assess_bundle(
+    let (mut verdict, mut conclusion) = assess_bundle(
         signature_signed,
         signature_valid,
         key_bound,
         file_matches,
-        ots_present && ots_header_valid && ots_digest_matches && ots_root_matches_entry,
+        ots_present
+            && ots_header_valid
+            && ots_digest_matches
+            && (ots_well_formed || ots_too_long)
+            && ots_root_matches_entry,
         !all_tsrs_ok,
         &tsa_tokens,
         ots_btc_block,
     );
+    if ots_too_long && verdict != "failed" {
+        verdict = "incomplete";
+        conclusion.push_str("\nproof.ots is too long to check here.");
+    }
 
     Ok(BundleVerifyResult {
         valid: verdict == "verified",
@@ -4240,6 +4414,8 @@ pub fn verify_bundle_with_options(
         ots_present,
         ots_header_valid,
         ots_digest_matches,
+        ots_well_formed,
+        ots_too_long,
         ots_root_matches_entry,
         ots_status: entry.ots.status,
         ots_steps,
@@ -4318,7 +4494,7 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
 
     let proofs_dir = root_canon.join(".oake").join("proofs");
     let index_path = root_canon.join(".oake").join("index.jsonl");
-    let mut rows = read_local_index(&index_path)?;
+    let rows = read_local_index(&index_path)?;
 
     let mut bundle_paths = Vec::new();
     if fs::symlink_metadata(root_canon.join(".oake")).is_ok_and(|m| m.file_type().is_symlink())
@@ -4359,7 +4535,7 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
     let mut already_published_count = 0usize;
     let mut failed_count = 0usize;
     let mut results = Vec::new();
-    let mut index_dirty = false;
+    let mut published_ids: HashSet<String> = HashSet::new();
 
     for bundle_abs in bundle_paths {
         let entry_opt = read_entry_from_bundle_file(&bundle_abs);
@@ -4375,12 +4551,12 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
             continue;
         };
 
-        let existing_idx = rows.iter().position(|r| r.entry_id == entry.entry_id);
-        if let Some(idx) = existing_idx {
-            if rows[idx].published_to.as_deref() == Some(normalized_endpoint.as_str()) {
-                already_published_count += 1;
-                continue;
-            }
+        if rows.iter().any(|r| {
+            r.entry_id == entry.entry_id
+                && r.published_to.as_deref() == Some(normalized_endpoint.as_str())
+        }) {
+            already_published_count += 1;
+            continue;
         }
 
         let zip_bytes = match fs::read(&bundle_abs) {
@@ -4413,10 +4589,7 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
                 if status.is_success() {
                     let witnessed = parsed.as_ref().map(|p| p.witnessed).unwrap_or(true);
                     let deduplicated = parsed.as_ref().map(|p| p.deduplicated).unwrap_or(false);
-                    if let Some(idx) = existing_idx {
-                        rows[idx].published_to = Some(normalized_endpoint.clone());
-                        index_dirty = true;
-                    }
+                    published_ids.insert(entry.entry_id.clone());
                     pushed_count += 1;
                     if deduplicated {
                         deduplicated_count += 1;
@@ -4455,8 +4628,8 @@ pub fn push_workspace(workspace_path: String, endpoint: String) -> Result<PushSu
         }
     }
 
-    if index_dirty && !rows.is_empty() {
-        write_local_index(&index_path, &rows)?;
+    if !published_ids.is_empty() && index_path.exists() {
+        mark_published(&get_oake_home()?, &index_path, &published_ids, &normalized_endpoint)?;
     }
 
     Ok(PushSummary {
@@ -4594,7 +4767,7 @@ mod verdict_tests {
         // Appending refuses a link too, also in the open itself (see the race note there).
         fs::remove_file(&index).unwrap();
         symlink(&victim, &index).unwrap();
-        assert!(append_local_index_row(&index, &rows[0]).is_err());
+        assert!(append_local_index_row(tmp.path(), &index, &rows[0]).is_err());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
     }
 }
@@ -5095,6 +5268,34 @@ mod key_chain_tests {
         let err = anchor_files(ws.to_string_lossy().into_owned(), vec!["doc.txt".into()], None, None, true)
             .unwrap_err();
         assert!(err.contains("key-chains.json"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rows_added_out_of_turn_are_put_in_sequence_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join(".oake/index.jsonl");
+        let hash = |n: u64| format!("sha256:{:064x}", n);
+        let row = |key: &str, seq: u64| LocalIndexRow {
+            sequence: seq,
+            prev_entry_hash: if seq == 1 { GENESIS_PREV_HASH.to_string() } else { hash(seq - 1) },
+            entry_hash: hash(seq),
+            entry_id: format!("{key}{seq}"),
+            user_pubkey: Some(key.to_string()),
+            artifact_hash: hash(0),
+            canonicalization: "raw-bytes/v1".to_string(),
+            ots_status: "provisional".to_string(),
+            tsa_count: 0,
+            published_to: None,
+            bundle_path: String::new(),
+            captured_ts: String::new(),
+        };
+        for r in [row("a", 1), row("a", 3), row("b", 2), row("a", 2), row("a", 4), row("b", 1)] {
+            append_local_index_row(tmp.path(), &index, &r).unwrap();
+        }
+        let rows = read_local_index(&index).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.entry_id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2", "a3", "b1", "b2", "a4"]);
+        assert!(verify_index_chain(&rows));
     }
 
     #[test]

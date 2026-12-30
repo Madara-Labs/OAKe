@@ -14,14 +14,14 @@
 			name: 'Light',
 			description: 'Crisp slate and ember',
 			scheme: 'light',
-			swatches: Object.freeze(['#f8fafc', '#ffffff', '#0f172a', '#e04528'])
+			swatches: Object.freeze(['#f8fafc', '#ffffff', '#0f172a', '#b8432a'])
 		}),
 		Object.freeze({
 			id: 'dark',
 			name: 'Dark',
 			description: 'Deep obsidian and ember',
 			scheme: 'dark',
-			swatches: Object.freeze(['#0a0c10', '#11141b', '#f0f3f8', '#ff5533'])
+			swatches: Object.freeze(['#0a0c10', '#11141b', '#f0f3f8', '#d4694a'])
 		}),
 		Object.freeze({
 			id: 'parchment',
@@ -35,14 +35,14 @@
 			name: 'Forest',
 			description: 'Deep oak woodland and lichen',
 			scheme: 'dark',
-			swatches: Object.freeze(['#0c1411', '#121e19', '#eef5f0', '#34b378'])
+			swatches: Object.freeze(['#0c1411', '#121e19', '#eef5f0', '#5c9c78'])
 		}),
 		Object.freeze({
 			id: 'midnight',
 			name: 'Midnight',
-			description: 'Nocturnal indigo and violet',
+			description: 'Nocturnal indigo and slate blue',
 			scheme: 'dark',
-			swatches: Object.freeze(['#0d1021', '#141933', '#eef1ff', '#7c6cff'])
+			swatches: Object.freeze(['#0d1021', '#141933', '#eef1ff', '#8593c4'])
 		})
 	]);
 

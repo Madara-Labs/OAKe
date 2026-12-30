@@ -42,7 +42,7 @@ Everything in this crate lives in [`src/main.rs`](src/main.rs) with only three d
 - **Argument parsing:** Lightweight, zero-dependency flag parser (`parse_args`) supporting interleaved flags (`--flag value`, `--flag=value`, `-o`, `-h`, `--`).
 - **Command dispatch:** Maps subcommands directly to `oake_core::cli_ops`, `oake_core::succession`, `oake_core::snapshot`, and `oake_core::verify_bundle_with_options`.
 - **Safe terminal & JSON formatting:** Sanitizes untrusted strings from proof bundles with `oake_core::one_line` so bundle metadata can never forge output lines or verdicts.
-- **Git hook installation:** `oake install --git` writes an executable `.git/hooks/post-commit` wrapper pointing at `oake`.
+- **Git hook installation:** `oake install --git` writes an executable `.git/hooks/post-commit` wrapper pointing at `oake`. It never overwrites a hook it didn't write; it prints the lines to add instead.
 - **Internal JSON RPC bridge (`oake rpc <method>`):** Reads a JSON payload from `stdin`, invokes the corresponding `oake-core` function, and prints JSON to `stdout`. Used by [`desktop/dev-server.mjs`](../../desktop/dev-server.mjs) so local UI preview runs against the exact same Rust core.
 
 ---
@@ -74,9 +74,9 @@ Or install on macOS via the Homebrew formula in [`packaging/homebrew/oake.rb`](.
 
 | Command | Description |
 | --- | --- |
-| `oake init [--force]` / `oake keygen [--force]` | Create (or rotate with `--force`) Ed25519 identity in `$OAKE_HOME/id_ed25519.json` (`0600`) and default `config.yaml`. |
+| `oake init [--force]` / `oake keygen [--force]` | Create Ed25519 identity (`--force` replaces it and keeps the old key next to it as `id_ed25519.old-….json`) in `$OAKE_HOME/id_ed25519.json` (`0600`) and default `config.yaml`. |
 | `oake hash <file> [--canon ...]` | Compute canonical SHA-256 digest (`raw-bytes/v1`, `text-normalized/v1`, or `ipynb-cells/v1`). |
-| `oake capture <file_or_dir> [flags]` | Sign, stamp against dual RFC 3161 TSAs + OpenTimestamps, and write `.oake/proofs/<entry_id>.oake.zip` + hash-chained `.oake/index.jsonl`. Supports `--canon`, `--source`, `--repo`, `--commit`, `--plain-paths`, `--dir`, `--offline`, `--publish`, `--remote-only`, `--endpoint`, `--dry-run`, `--note`. |
+| `oake capture <file_or_dir> [flags]` | Sign, stamp against dual RFC 3161 TSAs + OpenTimestamps, and write `.oake/proofs/<entry_id>.oake.zip` + hash-chained `.oake/index.jsonl`. Supports `--canon`, `--source`, `--repo`, `--commit`, `--plain-paths`, `--dir`, `--offline`, `--publish`, `--remote-only`, `--endpoint`, `--dry-run`, `--note`. With `--commit <sha>` it records the files as they are in that commit (Git LFS files by their real content), whatever is in the folder now. |
 | `oake log [--dir <dir>]` | Print local `.oake/index.jsonl` entries and verify hash-chain integrity. |
 | `oake push [bundle_or_dir] [--endpoint <url>] [--dir <dir>]` | Witness one bundle or all unpublished local bundles to a ledger endpoint (`POST /v1/witness`). |
 | `oake upgrade [bundle_or_dir] [--dir <dir>]` | Flush `provisional` bundles to OpenTimestamps calendars and poll `pending` bundles (strictly against the built-in known-calendar allowlist, redirects disabled) for Bitcoin confirmation. |
@@ -85,7 +85,7 @@ Or install on macOS via the Homebrew formula in [`packaging/homebrew/oake.rb`](.
 | `oake rotate-key --to <new_home> [--offline] [--publish] [--endpoint <url>]` | Create a dual-signed, timestamped `OAKe-succession/v1` key handover bundle. |
 | `oake settle [--poll \| --simulate \| --restamp] [--force] [--endpoint <url>]` | Trigger settlement actions on a remote witness server. |
 | `oake status [--dir <dir>] [--endpoint <url>] [--offline]` | Display local identity, repo summary, and optional remote witness status. |
-| `oake install --git [--dir <repo>]` | Install a non-blocking `.git/hooks/post-commit` capture hook. |
+| `oake install --git [--dir <repo>]` | Install a non-blocking `.git/hooks/post-commit` capture hook. Leaves an existing hook alone and shows the lines to add to it. |
 
 ### Workspace Snapshots & Replays (`oake_core::snapshot`)
 
@@ -128,6 +128,7 @@ Reads a JSON object from `stdin` and writes a JSON response to `stdout`. Support
 | `OAKE_LEDGER` | Public ledger base URL for `sync` (`https://` required, except `http://127.0.0.1` / `localhost` in tests). |
 | `OAKE_BIN` | Override binary path used by helper scripts (`scripts/oake-bin.mjs`, `desktop/dev-server.mjs`, `github-app/verifier.mjs`, `integrations/jupyter/oake_magic.py`). |
 | `OAKE_TEST_TSA_URL` / `OAKE_TEST_OTS_URL` | Loopback-only (`http://127.0.0.1:<port>`) overrides for local black-box integration tests; non-loopback values are ignored by `oake-core`. |
+| `OAKE_TEST_TSA_ROOTS` | Trusted roots for the timestamps of `OAKE_TEST_TSA_URL`. Ignored without it, and never used by `verify`. |
 
 ---
 

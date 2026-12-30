@@ -450,6 +450,7 @@ fn evaluate_snapshot(
     snap: &SessionSnapshot,
     prev_snap: Option<&SessionSnapshot>,
     compare_manifest: Option<&Manifest>,
+    compare_snap: Option<&SessionSnapshot>,
     anchor_cover: Option<&VerifiedAnchor>,
     include_file_entries: bool,
 ) -> EvaluatedSnapshot {
@@ -615,8 +616,22 @@ fn evaluate_snapshot(
         .as_ref()
         .map(|m| m.files.as_slice())
         .unwrap_or(actual_files.as_slice());
+    let current_skipped = parsed_manifest.as_ref().map(|m| m.skipped.as_slice()).unwrap_or_default();
+    let compare_manifest = compare_manifest.zip(compare_snap).map(|(m, c)| {
+        let earlier = session.snapshots.iter().rev().filter(|s| s.sequence < c.sequence);
+        with_last_known(
+            m.clone(),
+            current_skipped,
+            earlier.map_while(|s| serde_json::from_slice(&load_snapshot_manifest_bytes(s).ok()?).ok()),
+        )
+    });
+    let compare_manifest = compare_manifest.as_ref();
     let (added_paths, modified_paths, removed_paths) =
-        diff_manifests(compare_manifest, current_files_for_diff);
+        diff_manifests(
+            compare_manifest,
+            current_files_for_diff,
+            current_skipped,
+        );
 
     // 8. Build detailed per-file entries when requested
     let mut file_entries = Vec::new();
@@ -787,6 +802,7 @@ fn evaluate_all_session_snapshots(
             snap,
             prev_snap,
             prev_manifest.as_ref(),
+            prev_snap,
             anchor_covers.get(&snap.sequence),
             false,
         );
@@ -922,9 +938,7 @@ fn build_file_session(replay_path: &str) -> Result<ReplaySession, String> {
 }
 
 fn build_workspace_session(path: &str) -> Result<ReplaySession, String> {
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| "Snapshot lock poisoned".to_string())?;
+    let _guard = lock_store()?;
     let root = workspace_root(path)?;
     let store = open_store(&root)?;
     let rows = read_rows(&store)?;
@@ -1088,6 +1102,7 @@ pub fn replay_rehash(
             snap,
             prev_snap,
             prev_manifest.as_ref(),
+            prev_snap,
             anchor_covers.get(&snap.sequence),
             false,
         );
@@ -1179,6 +1194,7 @@ pub fn replay_state_compared(
         snap,
         prev_snap,
         compare_manifest.as_ref(),
+        compare_snap,
         anchor_covers.get(&snap.sequence),
         true,
     );

@@ -11,7 +11,7 @@ inputs:
     required: false
     default: "verify"
   path:
-    description: "Target file or directory (defaults to .oake/proofs for verify, or '.' for capture)"
+    description: "Target file or directory (defaults to .oake/proofs for verify, or '.' for capture). Verifying a path without proofs fails"
     required: false
     default: ""
   file:
@@ -32,6 +32,14 @@ inputs:
     default: "false"
   ca-file:
     description: "Optional custom PEM file of trusted RFC 3161 TSA roots"
+    required: false
+    default: ""
+  trusted-keys:
+    description: "Optional public keys (ed25519:...), one per line. Proofs signed by any other key fail"
+    required: false
+    default: ""
+  covered-files:
+    description: "Optional files, one path per line, that must match a verified proof as they are now"
     required: false
     default: ""
 
@@ -83,4 +91,6 @@ runs:
         INPUT_OFFLINE: ${{ inputs.offline }}
         INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
         INPUT_CA_FILE: ${{ inputs.ca-file }}
+        INPUT_TRUSTED_KEYS: ${{ inputs.trusted-keys }}
+        INPUT_COVERED_FILES: ${{ inputs.covered-files }}
       run: node "${{ github.action_path }}/github-app/action-runner.mjs"

@@ -788,6 +788,23 @@ export const mockHandlers = {
 		return result(published, null);
 	},
 
+	async list_folder_files({ path }) {
+		getFolder(path);
+		const names = ['README.md', 'notes/ideas.txt', 'notes/2026/plan.md', 'src/main.rs', 'src/lib.rs', 'src/util/hash.rs', 'assets/logo.png', 'assets/cover.jpg', 'draft.docx', 'budget.xlsx'];
+		const dirs = new Set();
+		const entries = [];
+		for (const n of names) {
+			const parts = n.split('/');
+			for (let i = 1; i < parts.length; i++) {
+				const d = parts.slice(0, i).join('/');
+				if (!dirs.has(d)) { dirs.add(d); entries.push({ path: d, name: parts[i - 1], is_dir: true, size: 0, modified_ms: 0 }); }
+			}
+			entries.push({ path: n, name: parts.at(-1), is_dir: false, size: 1200 + n.length * 3100, modified_ms: Date.now() - n.length * 3_600_000 });
+		}
+		entries.sort((a, b) => a.path.localeCompare(b.path));
+		return { entries, truncated: false };
+	},
+
 	async snapshot_changes({ path, snapshot_id }) {
 		const f = getFolder(path);
 		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');
@@ -1090,6 +1107,65 @@ export const mockHandlers = {
 		return { path: `~/Documents/${name || `New research ${stamp}`}` };
 	}
 };
+
+// ---------------------------------------------------------------------------
+// Google Drive (in-memory): sign-in, folder browsing, mirror, upload
+// ---------------------------------------------------------------------------
+
+const drive = { connected: false, email: null, mirrors: new Map() };
+const DRIVE_TREE = {
+	root: [
+		{ id: 'drv-thesis', name: 'Thesis', mime_type: 'application/vnd.google-apps.folder' },
+		{ id: 'drv-lab', name: 'Lab notebook', mime_type: 'application/vnd.google-apps.folder' }
+	],
+	'drv-thesis': [{ id: 'drv-thesis-figs', name: 'Figures', mime_type: 'application/vnd.google-apps.folder' }]
+};
+
+function driveGuard(offline) {
+	if (offline) throw new Error('Offline mode: Google Drive is unavailable');
+	if (!drive.connected) throw new Error('reconnect_google');
+}
+
+Object.assign(mockHandlers, {
+	async drive_status() {
+		return { configured: true, connected: drive.connected, email: drive.email };
+	},
+	async drive_sign_in() {
+		drive.connected = true;
+		drive.email = 'researcher@example.com';
+		return { configured: true, connected: true, email: drive.email };
+	},
+	async drive_sign_out() {
+		drive.connected = false;
+		drive.email = null;
+		return null;
+	},
+	async drive_list_folders({ parent_id = null, offline = false } = {}) {
+		driveGuard(offline);
+		return (DRIVE_TREE[parent_id || 'root'] || []).map((f) => ({ ...f, md5: null, size: null, parents: [parent_id || 'root'] }));
+	},
+	async drive_add_folder({ folder_id, folder_name, export_native = false, offline = false } = {}) {
+		driveGuard(offline);
+		if (!folder_id) throw new Error('Choose a Drive folder first');
+		const dir = `/mock/oake/drive/${drive.email}/${folder_id}/${folder_name || folder_id}`;
+		if (drive.mirrors.has(dir)) throw new Error('This Google Drive folder is already added');
+		drive.mirrors.set(dir, folder_id);
+		await mockHandlers.add_workspace({ path: dir });
+		return { path: dir, files: 12, skipped_native: export_native ? [] : ['Meeting notes (Google Doc)'] };
+	},
+	async drive_resync({ path, offline = false } = {}) {
+		driveGuard(offline);
+		if (!drive.mirrors.has(path)) throw new Error('This folder is not a Google Drive mirror');
+		return { path, files: 12, skipped_native: [] };
+	},
+	async drive_upload_folder({ path, offline = false } = {}) {
+		driveGuard(offline);
+		if (drive.mirrors.has(path) || String(path).includes('/oake/drive/')) {
+			throw new Error("This folder is a mirror of a Google Drive folder; it can't be uploaded back");
+		}
+		return { drive_folder_id: 'mock-drive-folder', uploaded: 7, unchanged: 0 };
+	}
+});
 
 /** Wraps every mock command with latency and optional forced failures. */
 export function wrapMocks() {

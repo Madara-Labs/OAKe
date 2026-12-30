@@ -43,6 +43,19 @@ OAKe provides verifiable, offline-capable provenance proofs for research artifac
 npm run desktop:preview
 ```
 
+### Google Drive in OAKe Desktop
+
+OAKe Desktop can add a Google Drive folder (it copies the folder to `<OAKE_HOME>/drive/…` and protects the copy; "Update from Google Drive" pulls later changes, one way) and upload a protected folder with its proofs to `OAKe/<name>` in Drive. Google traffic runs in Rust only; the refresh token is kept in the OS keychain.
+
+Build-time configuration: the Google OAuth client (type "Desktop app") comes from `OAKE_GOOGLE_CLIENT_ID` / `OAKE_GOOGLE_CLIENT_SECRET` (GitHub secrets of the same names for releases; a Desktop client's secret is not confidential). Without them the app shows "Google Drive is not set up in this build". Scopes: `drive.readonly`, `drive.file`, `openid`, `email`. `drive.readonly` is a restricted scope, so until Google verifies the app only listed test users can sign in; verification needs a logo, privacy policy URL and a security assessment.
+
+For a local build:
+
+```bash
+source .env.drive.local   # exports OAKE_GOOGLE_CLIENT_ID / OAKE_GOOGLE_CLIENT_SECRET, kept out of git
+cargo build -p oake-desktop
+```
+
 ### Validate Cross-Platform Readiness
 
 Generates missing icons (`scripts/generate-icons.mjs`), verifies RGBA PNG / `.ico` / `.icns` formats, validates `desktop/src-tauri/tauri.conf.json`, Cargo/Rust files, and CI workflows:
