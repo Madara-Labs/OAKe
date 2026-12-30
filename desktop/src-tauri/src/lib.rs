@@ -124,6 +124,11 @@ async fn list_snapshots(path: String) -> Result<Vec<SnapshotSummary>, String> {
 }
 
 #[tauri::command]
+async fn list_folder_files(path: String) -> Result<snapshot::FolderListing, String> {
+    run_on_worker_thread(move || snapshot::list_folder_files(path)).await
+}
+
+#[tauri::command]
 async fn snapshot_changes(path: String, snapshot_id: String) -> Result<SnapshotChanges, String> {
     run_on_worker_thread(move || snapshot::snapshot_changes(path, snapshot_id)).await
 }
@@ -627,6 +632,7 @@ pub fn run() {
             snapshot_workspace,
             list_snapshots,
             snapshot_changes,
+            list_folder_files,
             set_snapshot_meta,
             anchor_workspace,
             restore_snapshot,

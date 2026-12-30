@@ -59,10 +59,10 @@ describe('Desktop Spotlight folder search', () => {
 		{ path: '~/Code/thesis-notes', name: 'thesis-notes', exists: true }
 	];
 	const statusMap: Record<string, string> = {
-		'~/Documents/Thesis drafts': 'Proven 2 Dec · Confirmed on Bitcoin',
-		'~/Documents/Lab notebook 2026': 'Proven 1 Dec · Not published',
+		'~/Documents/Thesis drafts': 'Proven 2 Dec, confirmed on Bitcoin',
+		'~/Documents/Lab notebook 2026': 'Proven 1 Dec, not published',
 		'~/Archive/old-survey-missing': 'Folder not found',
-		'~/Code/thesis-notes': 'Proven 3 Dec · Kept private on this computer'
+		'~/Code/thesis-notes': 'Proven 3 Dec, kept private on this computer'
 	};
 	const opts = { getStatusText: (f: any) => statusMap[f.path] || '' };
 

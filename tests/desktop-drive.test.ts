@@ -101,3 +101,61 @@ describe('Desktop UI keeps Google traffic in Rust', () => {
 		assert.ok(!ui.includes('accounts.google.com'));
 	});
 });
+
+describe('Desktop messages about what was saved', () => {
+	const ui = fs.readFileSync('desktop/ui/app.js', 'utf8');
+	/** One function of the app, run with stand-ins for what it uses. */
+	function load(name: string, deps: Record<string, unknown>) {
+		const source = ui.match(new RegExp(`^\\t(async )?function ${name}\\([\\s\\S]*?^\\t}$`, 'm'))![0];
+		return new Function(...Object.keys(deps), `${source}\nreturn ${name};`)(...Object.values(deps));
+	}
+
+	it('does not call a Drive folder protected when protecting it failed', async () => {
+		for (const fails of [true, false]) {
+			const shown: string[] = [];
+			const add = load('runDriveAdd', {
+				state: { driveAdds: new Set(), publishDefault: false },
+				pendingToast: () => ({ done() {} }),
+				driveCall: async () => ({ path: '/x', skipped_native: ['Notes'] }),
+				offlineNow: () => false,
+				rememberDriveMirror() {},
+				protectInBackground: async () => { if (fails) throw new Error('disk full'); },
+				plural: (n: number, what: string) => `${n} ${what}`,
+				toast: (text: string) => shown.push(text)
+			});
+			await add({ id: '1', name: 'Thesis' }, false);
+			assert.equal(shown.some((t) => /is protected/.test(t)), !fails);
+			assert.equal(shown.includes('disk full'), fails);
+			assert.ok(shown.some((t) => /left out/.test(t)));
+		}
+	});
+
+	it('says which files a version leaves out, until the user has seen it', async () => {
+		const info: any = {};
+		let unreadable = ['sub', '<b>.txt'];
+		const state = { busy: new Set(), saving: new Set(), folder: { path: '/x', notice: null as string | null } };
+		const deps = {
+			state,
+			infoOf: () => info,
+			call: async () => ({ created: false, unreadable }),
+			refreshSnaps: async () => {},
+			refreshHead() {},
+			setPhase() {}
+		};
+		const save = load('saveQuiet', deps);
+		const esc = (t: unknown) => String(t).replaceAll('<', '&lt;');
+		const html = () => load('unreadableHtml', { esc })(info);
+		await save('/x');
+		assert.match(html(), /sub/);
+		assert.match(html(), /&lt;b>\.txt/);
+		info.unreadableSeen = info.unreadable.join('\n');
+		await save('/x');
+		assert.equal(html(), '');
+		unreadable = ['other.txt'];
+		await save('/x');
+		assert.match(html(), /other\.txt/);
+		unreadable = [];
+		await save('/x');
+		assert.equal(html(), '');
+	});
+});

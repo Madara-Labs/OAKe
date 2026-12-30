@@ -29,14 +29,14 @@ describe('Desktop folder status', () => {
 	it('says "Waiting for Bitcoin" once published, and links to the public record', () => {
 		const url = 'https://madaralabs.cc/records/view?seq=9';
 		const st = S.folderStatus({ ...base, snaps: [snap('a', proof('timestamped', { public_seq: 9, public_url: url }))] });
-		assert.match(st.text, /^Proven .* · Waiting for Bitcoin$/);
+		assert.match(st.text, /^Proven .*, waiting for Bitcoin$/);
 		assert.equal(st.link, url);
 		assert.equal(st.sub, '');
 	});
 
 	it('says "Confirmed on Bitcoin" only for a confirmed proof', () => {
 		const confirmed = S.folderStatus({ ...base, snaps: [snap('a', proof('confirmed', { public_seq: 9, public_url: 'u', btc_block: 1 }))] });
-		assert.match(confirmed.text, /Confirmed on Bitcoin$/);
+		assert.match(confirmed.text, /confirmed on Bitcoin$/);
 		for (const state of ['saved', 'timestamped']) {
 			const st = S.folderStatus({ ...base, snaps: [snap('a', proof(state, { btc_block: 925000, public_url: 'u', public_seq: 1 }))] });
 			assert.doesNotMatch(st.text, /Bitcoin.*Confirmed|Confirmed/, state);
@@ -58,9 +58,9 @@ describe('Desktop folder status', () => {
 
 	it('is honest about private, undecided and offline folders', () => {
 		const snaps = [snap('a', proof('timestamped'))];
-		assert.match(S.folderStatus({ ...base, snaps, publish: false }).text, /Kept private on this computer$/);
-		assert.match(S.folderStatus({ ...base, snaps, publish: null }).text, /Not published$/);
-		assert.match(S.folderStatus({ ...base, snaps, offline: true }).text, /Offline: will publish later$/);
+		assert.match(S.folderStatus({ ...base, snaps, publish: false }).text, /kept private on this computer$/);
+		assert.match(S.folderStatus({ ...base, snaps, publish: null }).text, /not published$/);
+		assert.match(S.folderStatus({ ...base, snaps, offline: true }).text, /offline so it will publish later$/);
 		assert.equal(S.folderStatus({ ...base, snaps: [snap('a', proof('saved'))], offline: true }).text, 'Offline: will prove and publish later');
 	});
 
@@ -88,7 +88,7 @@ describe('Desktop folder status', () => {
 			snaps: [snap('a', proof('timestamped', { ots_status: 'pending', public_seq: 6, public_url: url }))]
 		});
 		assert.equal(pending.tone, 'ok');
-		assert.match(pending.text, /^Proven .* · Waiting for Bitcoin$/);
+		assert.match(pending.text, /^Proven .*, waiting for Bitcoin$/);
 
 		const provisionalCooldown = S.folderStatus({
 			...base,
@@ -102,7 +102,7 @@ describe('Desktop folder status', () => {
 			}))]
 		});
 		assert.equal(provisionalCooldown.tone, 'warn');
-		assert.doesNotMatch(provisionalCooldown.text, /Waiting for Bitcoin/);
+		assert.doesNotMatch(provisionalCooldown.text, /waiting for Bitcoin/i);
 		assert.match(provisionalCooldown.text, /Bitcoin proof not sent yet$/);
 		assert.match(provisionalCooldown.sub, /cooldown active \(29s remaining\)/);
 
@@ -118,7 +118,7 @@ describe('Desktop folder status', () => {
 			}))]
 		});
 		assert.equal(provisionalBackoff.tone, 'warn');
-		assert.doesNotMatch(provisionalBackoff.text, /Waiting for Bitcoin/);
+		assert.doesNotMatch(provisionalBackoff.text, /waiting for Bitcoin/i);
 		assert.match(provisionalBackoff.sub, /temporarily in backoff until /);
 
 		const provisionalUnreachable = S.folderStatus({
@@ -132,7 +132,7 @@ describe('Desktop folder status', () => {
 			}))]
 		});
 		assert.equal(provisionalUnreachable.tone, 'warn');
-		assert.match(provisionalUnreachable.text, /Kept private · Bitcoin proof not sent yet$/);
+		assert.match(provisionalUnreachable.text, /kept private, Bitcoin proof not sent yet$/);
 		assert.match(provisionalUnreachable.sub, /HTTP 503 from alice/);
 
 		const upgraded = S.folderStatus({
@@ -141,7 +141,7 @@ describe('Desktop folder status', () => {
 			snaps: [snap('a', proof('confirmed', { ots_status: 'upgraded', public_seq: 6, public_url: url, btc_block: 925000 }))]
 		});
 		assert.equal(upgraded.tone, 'ok');
-		assert.match(upgraded.text, /Confirmed on Bitcoin$/);
+		assert.match(upgraded.text, /confirmed on Bitcoin$/);
 	});
 
 	it('enables "Send to Bitcoin now" only when a provisional proof exists and cooldown/backoff has cleared', () => {

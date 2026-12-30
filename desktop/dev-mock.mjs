@@ -788,6 +788,23 @@ export const mockHandlers = {
 		return result(published, null);
 	},
 
+	async list_folder_files({ path }) {
+		getFolder(path);
+		const names = ['README.md', 'notes/ideas.txt', 'notes/2026/plan.md', 'src/main.rs', 'src/lib.rs', 'src/util/hash.rs', 'assets/logo.png', 'assets/cover.jpg', 'draft.docx', 'budget.xlsx'];
+		const dirs = new Set();
+		const entries = [];
+		for (const n of names) {
+			const parts = n.split('/');
+			for (let i = 1; i < parts.length; i++) {
+				const d = parts.slice(0, i).join('/');
+				if (!dirs.has(d)) { dirs.add(d); entries.push({ path: d, name: parts[i - 1], is_dir: true, size: 0, modified_ms: 0 }); }
+			}
+			entries.push({ path: n, name: parts.at(-1), is_dir: false, size: 1200 + n.length * 3100, modified_ms: Date.now() - n.length * 3_600_000 });
+		}
+		entries.sort((a, b) => a.path.localeCompare(b.path));
+		return { entries, truncated: false };
+	},
+
 	async snapshot_changes({ path, snapshot_id }) {
 		const f = getFolder(path);
 		const s = need(f.snaps.find((x) => x.id === snapshot_id), 'No such snapshot');

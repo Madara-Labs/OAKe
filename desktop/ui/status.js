@@ -166,29 +166,29 @@
 		const base = `Proven ${when(p.anchored_at)}`;
 		const link = p.public_url || null;
 		const isProvisional = p.ots_status === 'provisional';
-		if (p.state === 'confirmed') return { tone: 'ok', text: `${base} · Confirmed on Bitcoin`, sub, link };
+		if (p.state === 'confirmed') return { tone: 'ok', text: `${base}, confirmed on Bitcoin`, sub, link };
 		if (f.publish === false) {
 			if (isProvisional) {
-				return { tone: 'warn', text: `${base} · Kept private · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+				return { tone: 'warn', text: `${base}, kept private, Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
 			}
-			return { tone: 'ok', text: `${base} · Kept private on this computer`, sub, link };
+			return { tone: 'ok', text: `${base}, kept private on this computer`, sub, link };
 		}
 		if (f.publish !== true) {
 			if (isProvisional) {
-				return { tone: 'warn', text: `${base} · Not published · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+				return { tone: 'warn', text: `${base}, not published, Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
 			}
-			return { tone: 'ok', text: `${base} · Not published`, sub, link };
+			return { tone: 'ok', text: `${base}, not published`, sub, link };
 		}
 		if (!link) {
-			if (f.offline) return { tone: 'warn', text: `${base} · Offline: will publish later`, sub: isProvisional ? joinSub(otsProvisionalText(p, now), sub) : sub, link };
+			if (f.offline) return { tone: 'warn', text: `${base}, offline so it will publish later`, sub: isProvisional ? joinSub(otsProvisionalText(p, now), sub) : sub, link };
 			if (f.problem && f.problem.step === 'publish') return { tone: 'warn', text: `${base}, but not published yet`, sub: problemText(f.problem), link };
-			if (isProvisional) return { tone: 'warn', text: `${base} · Publishing soon · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
-			return { tone: 'ok', text: `${base} · Publishing soon`, sub, link };
+			if (isProvisional) return { tone: 'warn', text: `${base}, publishing soon, Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+			return { tone: 'ok', text: `${base}, publishing soon`, sub, link };
 		}
 		if (isProvisional) {
-			return { tone: 'warn', text: `${base} · Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
+			return { tone: 'warn', text: `${base}, Bitcoin proof not sent yet`, sub: joinSub(otsProvisionalText(p, now), sub), link };
 		}
-		return { tone: 'ok', text: `${base} · Waiting for Bitcoin`, sub, link };
+		return { tone: 'ok', text: `${base}, waiting for Bitcoin`, sub, link };
 	}
 
 	/**

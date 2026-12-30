@@ -69,9 +69,9 @@
 					<g class="oak-canopy">
 						<circle class="oak-puff oak-puff-a" cx="31" cy="36" r="14" fill="var(--oak-sage)"/>
 						<circle class="oak-puff oak-puff-b" cx="65" cy="36" r="13.5" fill="var(--oak-sage-deep)"/>
-						<circle class="oak-puff oak-puff-c" cx="48" cy="24" r="17" fill="var(--accent)"/>
+						<circle class="oak-puff oak-puff-c" cx="48" cy="24" r="17" fill="var(--tree-leaf)"/>
 						<circle class="oak-puff oak-puff-d" cx="38" cy="29" r="11.5" fill="var(--oak-gold)" opacity="0.88"/>
-						<circle class="oak-puff oak-puff-e" cx="57" cy="30" r="11" fill="var(--accent)" opacity="0.85"/>
+						<circle class="oak-puff oak-puff-e" cx="57" cy="30" r="11" fill="var(--tree-leaf)" opacity="0.85"/>
 						<g class="oak-acorn-bob">
 							<ellipse cx="62" cy="46.5" rx="2.7" ry="3.3" fill="var(--oak-gold)"/>
 							<path d="M59 45.2C59 43.7 60.4 43 62 43C63.6 43 65 43.7 65 45.2H59Z" fill="var(--oak-bark)"/>
@@ -94,9 +94,9 @@
 				<g class="oak-canopy">
 					<circle class="oak-puff oak-puff-a" cx="55" cy="59" r="22" fill="var(--oak-sage-deep)"/>
 					<circle class="oak-puff oak-puff-b" cx="125" cy="58" r="21" fill="var(--oak-sage)"/>
-					<circle class="oak-puff oak-puff-c" cx="90" cy="39" r="27" fill="var(--accent)"/>
+					<circle class="oak-puff oak-puff-c" cx="90" cy="39" r="27" fill="var(--tree-leaf)"/>
 					<circle class="oak-puff oak-puff-d" cx="69" cy="46" r="19" fill="var(--oak-gold)"/>
-					<circle class="oak-puff oak-puff-e" cx="111" cy="47" r="18.5" fill="var(--accent)" opacity="0.9"/>
+					<circle class="oak-puff oak-puff-e" cx="111" cy="47" r="18.5" fill="var(--tree-leaf)" opacity="0.9"/>
 					<circle class="oak-puff oak-puff-f" cx="90" cy="55" r="17" fill="var(--oak-sage)" opacity="0.82"/>
 					<circle class="oak-highlight" cx="84" cy="29" r="9" fill="#fff" opacity="0.14"/>
 					<g class="oak-acorn-bob">
@@ -111,7 +111,7 @@
 					</g>
 				</g>
 				<g class="oak-drifter oak-drifter-1">
-					<path d="M31 44C33 41 37 41 38 44C36 47 33 47 31 44Z" fill="var(--accent)" opacity="0.8"/>
+					<path d="M31 44C33 41 37 41 38 44C36 47 33 47 31 44Z" fill="var(--tree-leaf)" opacity="0.8"/>
 				</g>
 				<g class="oak-drifter oak-drifter-2">
 					<path d="M145 36C147 33.5 151 34 151.5 37C149 39.5 146 39 145 36Z" fill="var(--oak-gold)" opacity="0.85"/>
@@ -127,7 +127,7 @@
 			<g class="oak-canopy">
 				<circle class="oak-puff oak-puff-a" cx="38" cy="38" r="14" fill="var(--oak-sage)"/>
 				<circle class="oak-puff oak-puff-b" cx="74" cy="38" r="14" fill="var(--oak-sage-deep)"/>
-				<circle class="oak-puff oak-puff-c" cx="56" cy="28" r="17" fill="var(--accent)"/>
+				<circle class="oak-puff oak-puff-c" cx="56" cy="28" r="17" fill="var(--tree-leaf)"/>
 				<circle class="oak-puff oak-puff-d" cx="48" cy="34" r="11" fill="var(--oak-gold)" opacity="0.88"/>
 			</g>
 			<path d="M56 64V44M56 53L46 45M56 51L66 44" stroke="var(--oak-bark)" stroke-width="3.2" stroke-linecap="round"/>
@@ -163,7 +163,7 @@
 			art = `
 				<ellipse cx="22" cy="37" rx="12" ry="2.4" fill="var(--oak-ground)"/>
 				<path d="M22 36V18M22 25L14 19M22 23L30 17M17 21L14 15M27 19L30 13" stroke="var(--ink-3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-				<path class="oak-cling-leaf" d="M29.5 13C32 12 34 13.5 33 15.8C31 16.5 29.2 15.2 29.5 13Z" fill="var(--accent)" opacity="0.8"/>`;
+				<path class="oak-cling-leaf" d="M29.5 13C32 12 34 13.5 33 15.8C31 16.5 29.2 15.2 29.5 13Z" fill="var(--tree-leaf)" opacity="0.8"/>`;
 		} else if (stage.key === 'acorn') {
 			art = `
 				<ellipse cx="22" cy="36" rx="11" ry="2.4" fill="var(--oak-ground)"/>
@@ -178,7 +178,7 @@
 				<path d="M22 36C22 29 22 24 22 19" stroke="var(--oak-bark)" stroke-width="2.4" stroke-linecap="round"/>
 				<g class="oak-canopy">
 					<path class="oak-puff oak-puff-a" d="M22 25C15 24 11 19 13 14.5C17.5 14 21.5 18 22 25Z" fill="var(--oak-sage)"/>
-					<path class="oak-puff oak-puff-c" d="M22 22C29 20.5 32.5 15.5 30 11.5C25.5 11.5 22 15.5 22 22Z" fill="var(--accent)"/>
+					<path class="oak-puff oak-puff-c" d="M22 22C29 20.5 32.5 15.5 30 11.5C25.5 11.5 22 15.5 22 22Z" fill="var(--tree-leaf)"/>
 				</g>`;
 		} else if (stage.key === 'young') {
 			art = `
@@ -187,21 +187,21 @@
 				<g class="oak-canopy">
 					<circle class="oak-puff oak-puff-a" cx="15.5" cy="20" r="6.8" fill="var(--oak-sage)"/>
 					<circle class="oak-puff oak-puff-b" cx="28.5" cy="20" r="6.5" fill="var(--oak-sage-deep)"/>
-					<circle class="oak-puff oak-puff-c" cx="22" cy="14" r="8" fill="var(--accent)"/>
+					<circle class="oak-puff oak-puff-c" cx="22" cy="14" r="8" fill="var(--tree-leaf)"/>
 					<circle class="oak-puff oak-puff-d" cx="19" cy="17" r="5" fill="var(--oak-gold)" opacity="0.82"/>
 				</g>`;
 		} else {
 			art = `
-				${stage.confirmed ? '<circle class="oak-halo" cx="22" cy="21" r="19" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.45"/>' : ''}
+				${stage.confirmed ? '<circle class="oak-halo" cx="22" cy="21" r="19" stroke="var(--tree-leaf)" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.45"/>' : ''}
 				<ellipse cx="22" cy="37.5" rx="15" ry="2.8" fill="var(--oak-ground)"/>
 				<path d="M20.2 37C20.5 31 20.8 26 20.5 21H23.5C23.2 26 23.5 31 23.8 37Z" fill="var(--oak-bark)"/>
 				<path d="M22 26L14 20M22 25L30 19M19.5 36.5L15 37.5M24.5 36.5L29 37.5" stroke="var(--oak-bark)" stroke-width="2" stroke-linecap="round"/>
 				<g class="oak-canopy">
 					<circle class="oak-puff oak-puff-a" cx="12.5" cy="20" r="7.5" fill="var(--oak-sage-deep)"/>
 					<circle class="oak-puff oak-puff-b" cx="31.5" cy="20" r="7.2" fill="var(--oak-sage)"/>
-					<circle class="oak-puff oak-puff-c" cx="22" cy="12.5" r="9.5" fill="var(--accent)"/>
+					<circle class="oak-puff oak-puff-c" cx="22" cy="12.5" r="9.5" fill="var(--tree-leaf)"/>
 					<circle class="oak-puff oak-puff-d" cx="16.5" cy="15.5" r="6.5" fill="var(--oak-gold)" opacity="0.9"/>
-					<circle class="oak-puff oak-puff-e" cx="27.5" cy="16" r="6.3" fill="var(--accent)" opacity="0.88"/>
+					<circle class="oak-puff oak-puff-e" cx="27.5" cy="16" r="6.3" fill="var(--tree-leaf)" opacity="0.88"/>
 					<circle cx="29.5" cy="24.5" r="1.7" fill="var(--oak-gold)"/>
 				</g>`;
 		}
@@ -241,7 +241,7 @@
 			<ellipse cx="40" cy="56" rx="26" ry="5" fill="var(--oak-ground)"/>
 			<g class="oak-acorn-bob">
 				<path d="M40 31C40 23 40 19 44 15" stroke="var(--oak-sage)" stroke-width="2.2" stroke-linecap="round"/>
-				<path class="oak-puff oak-puff-c" d="M43 17C49 14 53 16.5 51 21C47 22.5 43.5 20.5 43 17Z" fill="var(--accent)"/>
+				<path class="oak-puff oak-puff-c" d="M43 17C49 14 53 16.5 51 21C47 22.5 43.5 20.5 43 17Z" fill="var(--tree-leaf)"/>
 				<path class="oak-puff oak-puff-a" d="M40 22C34 19 30 21 32 25.5C35.5 26.8 39 25 40 22Z" fill="var(--oak-sage)"/>
 				<path d="M31 38C31 46 35 51.5 40 54C45 51.5 49 46 49 38H31Z" fill="var(--oak-gold)"/>
 				<path d="M29 37.8C29 34 33.8 32 40 32C46.2 32 51 34 51 37.8C51 39.2 49.9 40 48.5 40H31.5C30.1 40 29 39.2 29 37.8Z" fill="var(--oak-bark)"/>
