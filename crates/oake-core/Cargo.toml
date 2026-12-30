@@ -36,6 +36,8 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+# Build libdbus into OAKe, so building it on Linux needs no system packages.
+libdbus-sys = { version = "0.2", features = ["vendored"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
